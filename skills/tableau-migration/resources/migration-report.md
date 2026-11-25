@@ -247,6 +247,15 @@ manual M partition completion** section in `summary.md`. Auto-emitted custom SQL
 family and the catalog-drill `Value.NativeQuery` for verified connectors (Databricks) — reports
 `partitions_stubbed: 0`.
 
+For model-bound workbook reports, **Re-validate report bindings after completing partition
+scaffolds** in `summary.md` names the tables and directly referenced columns whose M partition
+is still a placeholder. Each workbook's `pbip_stub_column_bindings` in `report.json` records the
+affected PBIR `part`, `table` and `columns`. A needs-review message on a real query is not a
+placeholder. When completing M, preserve the model column names and map `sourceColumn` to the
+actual query headers. If model columns change, update the PBIR references and verify the affected
+visuals after refresh. This handoff does not infer upstream casing or track indirect measure
+dependencies.
+
 ---
 
 ## Format

@@ -2724,6 +2724,49 @@ def test_summary_counts_consolidated_workbooks():
         assert s["workbooks_pbip_built"] == 2
 
 
+def test_workbook_handoff_names_columns_bound_to_a_partition_scaffold(tmp_path):
+    hana_ds = _viz_ds("Hana Source", "federated.hana", "saphana.bb22", "saphana",
+                      "Stock (custom SQL)").replace("Amount", "StockAmount").replace(
+        "table='[dbo].[Stock (custom SQL)]' type='table' />",
+        "type='text'>SELECT Category, Amount AS StockAmount FROM Stock</relation>",
+    )
+    hana_ws = _viz_ws("Stock by Category", "federated.hana", "Hana Source").replace(
+        "Amount", "StockAmount")
+    source = _viz_wb(
+        _viz_ds("Sales Source", "federated.s1", "sqlserver.s1", "sqlserver", "Sales") + hana_ds,
+        _viz_ws("Sales by Category", "federated.s1", "Sales Source") + hana_ws)
+
+    # The same report columns against a real native-query partition are not at risk.
+    for label, twb in (("scaffold", source), ("live", source.replace("saphana", "sqlserver"))):
+        out = tmp_path / label
+        migrate_estate(InMemoryTableauSource(workbooks={"Stock workbook": twb}), str(out))
+        wb = json.loads((out / "report.json").read_text(encoding="utf-8-sig"))["workbooks"][0]
+        project = out / wb["pbip_folder"]
+        assert project.is_file()
+        [report_dir] = project.parent.glob("*.Report")
+        by_path = json.loads((report_dir / "definition.pbir").read_text(encoding="utf-8-sig"))
+        model = (report_dir / by_path["datasetReference"]["byPath"]["path"]).resolve()
+        table = (model / "definition" / "tables" / "Stock (custom SQL).tmdl").read_text(
+            encoding="utf-8-sig")
+        assert ("#table(type table [], {})" in table) == (label == "scaffold")
+        assert (".NativeQuery(" in table) == (label == "live")
+        parts = sorted(p for p in report_dir.rglob("visual.json") if '"StockAmount"' in
+                       p.read_text(encoding="utf-8-sig"))
+        assert len(parts) == 1
+        summary = (out / "summary.md").read_text(encoding="utf-8-sig")
+        if label == "scaffold":
+            assert wb["pbip_stub_column_bindings"] == [{
+                "part": parts[0].relative_to(report_dir).as_posix(),
+                "table": "Stock (custom SQL)",
+                "columns": ["Category", "StockAmount"],
+            }]
+            assert "Re-validate report bindings after completing partition scaffolds" in summary
+            assert "`Stock (custom SQL)` — `Category`, `StockAmount`" in summary
+        else:
+            assert "pbip_stub_column_bindings" not in wb
+            assert "Re-validate report bindings after completing partition scaffolds" not in summary
+
+
 def test_summary_consolidated_mixed_connector_workbook_still_builds():
     # A workbook mixing a mapped and an unmapped connector still consolidates into one BUILT project
     # (the unmapped island is stubbed, not dropped), and is flagged as multi-datasource.

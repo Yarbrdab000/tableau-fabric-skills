@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.382.0` -> `2.383.0`): name report bindings that need
+  re-validation when a placeholder partition is replaced (#166 Case B).** The migration
+  summary identifies the affected tables and columns; `report.json` also names the exact
+  PBIR parts. A needs-review note on a real query does not trigger this warning. No report
+  bindings, upstream identifier casing, or model definitions are changed.
+
 - **`tableau-migration` (skill `2.381.0` -> `2.382.0`): preserve raw coordinate pairs on plain
   Circle scatter plots (#197).** Put one unaggregated numeric column on each native scatter
   axis rather than summing them into a card. Exclude blank coordinates without dropping real

@@ -3770,6 +3770,32 @@ def _phantom_published_proxy_tables(model_parts):
     return out
 
 
+def _pbip_stub_column_bindings(model_parts, report_parts):
+    """Declared columns referenced directly by PBIR while their M partition is a scaffold."""
+    from assemble_model import emitted_partition_is_stub
+    from pbir_lint import _iter_model_refs
+    from reference_gate import build_model_surface
+
+    stubs = {path: text for path, text in model_parts.items()
+             if path.startswith("definition/tables/") and path.endswith(".tmdl")
+             and emitted_partition_is_stub(text)}
+    if not stubs:
+        return []
+    columns = build_model_surface(tmdl_parts=stubs)["columns"]
+    bindings = {}
+    for path, text in sorted(report_parts.items()):
+        if path.rsplit("/", 1)[-1] not in ("visual.json", "page.json", "report.json"):
+            continue
+        for kind, entity, prop in _iter_model_refs(json.loads(text)):
+            if kind != "Column":
+                continue
+            col = columns.get(entity.lower(), {}).get(prop.lower())
+            if col is not None:
+                bindings.setdefault((path, col["table"]), set()).add(col["name"])
+    return [{"part": path, "table": table, "columns": sorted(names)}
+            for (path, table), names in sorted(bindings.items())]
+
+
 def _visuals_projecting_stub_measures(model_parts, report_parts):
     """Visuals that project a measure whose whole expression is an inert ``BLANK()`` stub.
 
@@ -4518,6 +4544,9 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     _needs_review = res_report.get("partitions_needs_review")
     if _needs_review:
         entry["partitions_needs_review"] = _needs_review
+    stub_bindings = _pbip_stub_column_bindings(model_parts, report_parts or {})
+    if stub_bindings:
+        entry["pbip_stub_column_bindings"] = stub_bindings
 
 
 def _connection_facts(descriptor):
@@ -6692,6 +6721,27 @@ def _render_summary_md(report):
             lines.append(
                 f"| {p.get('datasource')} | {p.get('table')} | {p.get('reason') or '-'} |"
             )
+
+    stub_bindings = {}
+    for workbook in report["workbooks"]:
+        for binding in workbook.get("pbip_stub_column_bindings", []):
+            key = (workbook["name"], binding["table"])
+            stub_bindings.setdefault(key, set()).update(binding["columns"])
+    if stub_bindings:
+        lines += [
+            "",
+            "## Re-validate report bindings after completing partition scaffolds",
+            "",
+            "These columns bind to the placeholder model schema. When completing the M partition, "
+            "preserve the model column names and map `sourceColumn` to the actual query headers. "
+            "If model columns must change, update the report bindings. Refresh in Power BI Desktop "
+            "and verify the affected visuals with data. `report.json` lists the affected PBIR parts "
+            "under each workbook's `pbip_stub_column_bindings`.",
+            "",
+        ]
+        for (workbook, table), names in sorted(stub_bindings.items()):
+            columns = ", ".join(f"`{name}`" for name in sorted(names))
+            lines.append(f"- **{workbook}**: `{table}` — {columns}")
 
     if report["fallbacks"]:
         lines += ["", "## Fallbacks (need a storage decision -- Import default / DirectLake opt-in)", ""]
