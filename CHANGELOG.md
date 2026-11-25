@@ -14,6 +14,11 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.377.0` -> `2.378.0`): retain otherwise empty dashboards when
+  Measure Values has no member list (#202).** The authored page displays a static notice
+  explaining how to supply a Measure Names inclusion list in Tableau. The worksheet stays
+  warned and unsupported; no member binding is inferred.
+
 - **`tableau-migration` (skill `2.376.0` -> `2.377.0`): accept caller-supplied short physical
   names for local estate assets (#205).** `--physical-names` validates a complete map before
   writing and uses the IDs for generated artifact paths, while preserving report/model display

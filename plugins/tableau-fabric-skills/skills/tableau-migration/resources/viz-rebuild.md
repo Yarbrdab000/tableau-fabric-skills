@@ -223,8 +223,12 @@ pseudo-fields.
 
 The ordered member list comes from the worksheet's categorical filter on `[:Measure Names]`
 (its `member` entries are in document = shelf order); a `<manual-sort>` dictionary is the
-fallback when no such filter is present. Routing by mark + where the (implicit) `Measure Names`
-pill sits:
+fallback when no such filter is present. If no member list can be recovered, the worksheet
+remains unsupported; the converter does not guess the measures. A dashboard that would
+otherwise be dropped for lack of rebuilt visuals keeps its original name and displays a notice:
+add an explicit Measure Names filter in Tableau, select the measures to keep, and migrate again.
+The notice is not a data visual. Routing depends on the mark and where the (implicit)
+`Measure Names` pill sits:
 
 | Tableau pattern                                                        | Result                                  |
 | ---------------------------------------------------------------------- | --------------------------------------- |

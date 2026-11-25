@@ -5778,6 +5778,52 @@ def test_measure_values_no_dimension_names_on_cols_is_card():
     assert vrefs == ["Sum(Orders.Sales_Amount)", "Sum(Orders.Profit)"]
 
 
+@pytest.mark.parametrize("member_list", ["absent", "explicit", "exclude"])
+def test_measure_values_preserves_dashboard_without_inventing_members(member_list):
+    filters = {
+        "absent": "",
+        "explicit": _mv_filter(["sum:Sales:qk", "sum:Profit:qk"]),
+        "exclude": """<filter class='categorical' column='[federated.abc].[:Measure Names]'>
+          <groupfilter function='except' /></filter>""",
+    }
+    ws = _worksheet(
+        "KPI strip", "Text", rows="", cols="[federated.abc].[:Measure Names]",
+        deps_extra=_INST,
+        encodings="<encodings><text column='[federated.abc].[Multiple Values]' /></encodings>",
+        filters=filters[member_list],
+    )
+    dashboard = """<dashboard name='KPI Overview'>
+      <size maxheight='600' maxwidth='900' />
+      <zones><zone h='100000' w='100000' x='0' y='0'>
+        <zone h='90000' w='90000' x='5000' y='5000' name='KPI strip' id='2' />
+      </zone></zones>
+    </dashboard>"""
+    result = migrate_twb_to_pbir(_workbook(ws, dashboard))
+    parts = result["parts"]
+    pages = json.loads(parts["definition/pages/pages.json"])["pageOrder"]
+    displays = [json.loads(parts[f"definition/pages/{p}/page.json"])["displayName"]
+                for p in pages]
+    if member_list == "exclude":
+        assert displays == ["No visuals rebuilt"]
+        assert _visual_parts(parts) == {}
+        assert any("Exclude" in w["reason"] for w in result["warnings"])
+        return
+    assert displays == ["KPI Overview"]
+    [visual] = [v["visual"] for v in _visual_parts(parts).values()]
+    if member_list == "explicit":
+        assert visual["visualType"] == "multiRowCard"
+        projections = visual["query"]["queryState"]["Values"]["projections"]
+        assert [p["queryRef"] for p in projections] == ["Sum(Orders.Sales_Amount)",
+                                                         "Sum(Orders.Profit)"]
+    else:
+        assert visual["visualType"] == "textbox"
+        assert "query" not in visual
+        assert "explicit Measure Names" in json.dumps(visual["objects"])
+        assert result["ir"]["worksheets"][0]["visual_type"] == "unsupported"
+        assert not result["candidate_records"]
+        assert any("could not be enumerated" in w["reason"] for w in result["warnings"])
+
+
 def test_measure_values_parameter_swap_members_are_deferred_with_warning():
     ws = _worksheet("Param Swap", "Bar",
                     rows="[federated.abc].[Multiple Values]",

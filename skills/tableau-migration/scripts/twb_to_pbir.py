@@ -5617,6 +5617,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     lollipop = False
     lollipop_color = None
     mv_color_scales = []
+    mv_status = None
     if uses_mv:
         # Measure Values/Names (M1.0): expand [Measure Values] to its ordered member measures in
         # the value well and route by mark + where the (implicit) Measure Names pill sits. The
@@ -6265,6 +6266,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "rows": rows,
         "cols": cols,
         "uses_measure_values": uses_mv,
+        **({"measure_values_unenumerated": True} if mv_status == "none" else {}),
         "encodings": encodings,
         "filters": filters,
         "table_calc_filters": _tc_filters,
@@ -15149,6 +15151,17 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     "image object '%s' has a click-through URL that is not rebuilt as a link action "
                     "(image placed faithfully; interactivity deferred)"
                     % _resource_basename(iz.get("image"))))
+        if not visuals and any(ws.get("measure_values_unenumerated") for ws in card_ws):
+            # Retain the authored page without treating the notice as a rebuilt worksheet.
+            margin = min(24, _page_w() / 16, _page_h() / 16)
+            visuals.append(_text_object_textbox_visual(
+                _sanitize(f"v-{page_name}-measure-values-notice"),
+                _position(margin, margin, _page_w() - 2 * margin,
+                          min(160, _page_h() - 2 * margin)),
+                {"text": "Measure Values was not rebuilt: no member list was found.\n"
+                         "Add an explicit Measure Names filter in Tableau, select the measures "
+                         "to keep, then save and migrate the workbook again.",
+                 "fill": "#FFFFFF", "font_size": 12}))
         if not visuals:
             warnings.append(_warn_no_page("dashboard", db["name"],
                                           "no supported visuals on this dashboard"))
