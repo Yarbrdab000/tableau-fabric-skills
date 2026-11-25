@@ -138,7 +138,16 @@ to match a workbook to a published datasource. Display names remain those of the
 single-datasource workbook models use the original datasource name, consolidated models use the
 workbook name. Keep `.tableau-use-platform-name` with a mapped model to preserve `.platform`
 name inference when deploying the folder; `--model-name` still overrides it. The marker is not
-sent to Fabric. Unmapped models retain legacy deploy naming.
+sent to Fabric. Without a map, the inferred Fabric name stays the same even if the converter
+shortens the model folder.
+
+On Windows, a workbook without an explicit map may get a `model.SemanticModel` folder if that
+change alone clears the projected Desktop path limits. The `.pbip` and `.Report` names, table
+names and inferred Fabric item name stay the same. `report.json` records the decision under
+`workbooks[].pbip_desktop_path`, and the CLI and `summary.md` name the original offending paths.
+Use the generated `.pbip`; keep both sibling folders with it and do not rename them manually.
+If paths are still over budget, the bundle can be written but Desktop may refuse to open or save
+it. Rebuild under a shorter root or use an explicit map and verify both Open and Save before handoff.
 
 `report.json` records per-asset `physical_name` and top-level map schema and SHA-256.
 `migrate_estate.py --capabilities` prints the engine version and `physical_names: 1` without

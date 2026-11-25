@@ -1938,6 +1938,8 @@ def test_pbip_write_error_helpers_classify_and_record():
     import errno
     # classification matrix: projected over budget, WinError 206/3, POSIX ENAMETOOLONG -> path-length.
     assert me._classify_pbip_write_error(projected="x" * 260) == "path_too_long"
+    assert me._classify_pbip_write_error(projected="x" * 258 + "\U0001f600") == "path_too_long"
+    assert me._classify_pbip_write_error(projected="x" * 257 + "\U0001f600") == "write_error"
     assert me._classify_pbip_write_error(projected="x" * 100) == "write_error"
     e206 = OSError("too long"); e206.winerror = 206
     assert me._classify_pbip_write_error(e206, projected="x" * 50) == "path_too_long"
@@ -1969,6 +1971,77 @@ def test_longest_projected_path_matches_writer_layout(tmp_path):
     assert longest.endswith(os.path.join(
         "MyReport.Report", "definition", "pages", "p", "visuals", "v", "visual.json"))
     assert "MyModel.SemanticModel" not in longest  # a shorter model path is never the longest
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Desktop path budgets are Windows-only")
+def test_workbook_compacts_only_over_budget_model_folder(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    from deploy_to_fabric import _model_name_from_folder
+
+    workbook = "Sales Review"
+    source_model = "Regional Sales Performance and Inventory Turnover Consolidated"
+    source = InMemoryTableauSource(workbooks={
+        workbook: SUPERSTORE_DASHBOARD_TWB.replace("caption='Superstore'", f"caption='{source_model}'")
+    })
+    first = migrate_estate(source, str(tmp_path / "base"))
+    out, = first["openable_outputs"]
+    baseline_parts = {
+        p.relative_to(Path(out["model_folder"])).as_posix(): p.read_bytes()
+        for p in Path(out["model_folder"]).rglob("*") if p.is_file()
+    }
+    assert "definition/tables/Orders.tmdl" in baseline_parts
+    legacy_name = _model_name_from_folder(out["model_folder"])
+    assert legacy_name.startswith("Regional Sales Performance")
+    legacy_length = max(me._windows_path_units(str(Path(out["model_folder"]) / name))
+                        for name in baseline_parts if name.endswith(".tmdl"))
+    assert first["workbooks"][0]["bound_model"] == legacy_name
+    assert "pbip_desktop_path" not in first["workbooks"][0]
+    # Crossing only the Save limit is sufficient: Desktop could open this tree before the fix.
+    monkeypatch.setattr(me, "DESKTOP_MODEL_SAVE_MAX", legacy_length - 1, raising=False)
+    result = migrate_estate(source, str(tmp_path / "next"))
+    outcome, = result["openable_outputs"]
+    assert result["workbooks"][0]["bound_model"] == "model"
+    assert Path(outcome["model_folder"]).name == "model.SemanticModel"
+    assert Path(outcome["pbip"]).name == Path(out["pbip"]).name
+    assert Path(outcome["report_folder"]).name == Path(out["report_folder"]).name
+    pbir = json.loads((Path(outcome["report_folder"]) / "definition.pbir").read_text("utf-8"))
+    assert pbir["datasetReference"]["byPath"]["path"] == "../model.SemanticModel"
+    assert _model_name_from_folder(outcome["model_folder"]) == legacy_name
+    for rel in (".platform", "definition/tables/Orders.tmdl"):
+        assert (Path(outcome["model_folder"]) / rel).read_bytes() == baseline_parts[rel]
+    entry, = result["workbooks"]
+    notice = entry["pbip_desktop_path"]
+    assert notice["status"] == "model_folder_shortened"
+    assert "Desktop model Save file:" in notice["message"]
+    assert "Desktop open file" not in notice["message"]
+    assert f"{legacy_length} UTF-16 units (limit {legacy_length - 1})" in notice["message"]
+    assert entry["pbip_warnings"][-1].endswith(notice["message"])
+    assert notice["message"] in (tmp_path / "next" / "summary.md").read_text("utf-8")
+
+    # A separately run CLI build must emit the warning next to the actual generated path.
+    inp = tmp_path / "in"
+    inp.mkdir()
+    (inp / f"{workbook}.twb").write_text(source.read_workbook(workbook), encoding="utf-8")
+    cli = tmp_path / "cli-"
+    assert me.main(["-i", str(inp), "-o", str(cli)]) == 0
+    stdout = capsys.readouterr().out
+    cli_report = json.loads((cli / "report.json").read_text("utf-8"))
+    assert f"[WARN] {workbook}: {cli_report['workbooks'][0]['pbip_desktop_path']['message']}" in stdout
+    assert cli_report["openable_outputs"][0]["pbip"] in stdout
+
+
+def test_pbip_directory_budget_is_checked_independently(tmp_path):
+    dest = str(tmp_path)
+    report_dir = os.path.join(dest, "Report.Report")
+    # The file is 250 UTF-16 units but its parent is 248. Counting code points
+    # or checking only the file limit misses it.
+    subdir = "a" * (248 - len(report_dir) - 1 - 2) + "\U0001f600"
+    issues = me._desktop_pbip_path_issues(dest, "Model", {}, "Report", {subdir + "/x": ""})
+    assert issues == [f"Desktop open directory: 248 UTF-16 units (limit 247) at "
+                      f"{os.path.join(report_dir, subdir)}"]
+    assert me._desktop_pbip_path_issues(dest, "Model", {}, "Report",
+                                        {subdir[1:] + "/x": ""}) == []
 
 
 def test_definition_of_done_write_failure_not_masked_by_published_carveout():
@@ -2037,7 +2110,14 @@ def test_pbip_long_path_downgraded_to_warning_still_builds(tmp_path, monkeypatch
     assert wb["pbip_status"] == "built"          # built, NOT "failed"/"skipped"
     assert "pbip_write_error" not in wb          # a warning, not a recorded failure
     assert any("MAX_PATH" in w for w in wb.get("pbip_warnings", []))
-    assert report["definition_of_done"]["status"] in ("pass", "warn")  # never "failed"
+    notice = wb["pbip_desktop_path"]
+    assert notice["status"] == "over_budget"
+    assert any(w.endswith(notice["message"]) for w in wb["pbip_warnings"])
+    assert "--physical-names" in notice["message"]
+    assert report["definition_of_done"]["status"] == "warn"
+    summary = (tmp_path / "b" / "summary.md").read_text(encoding="utf-8")
+    assert "Desktop may refuse to open or save" in summary
+    assert "The report opens" not in summary
 
 
 # A workbook whose only date column (Order Date) becomes the model's ACTIVE calendar date. The

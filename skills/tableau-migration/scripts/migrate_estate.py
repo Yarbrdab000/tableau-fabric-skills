@@ -3393,14 +3393,14 @@ def _field_map_from_model(res_report):
 
 
 # -- Windows MAX_PATH guard for the openable .pbip write ----------------------------------------
-# A PBIR report nests deeply (``.Report/definition/pages/<page>/visuals/<visual>/visual.json``), so a
-# long output root can push a file path past the Windows MAX_PATH (260) limit -- where the OS raises a
-# cryptic ``WinError 3`` mid-write and the project lands half-written. We PROJECT the longest path
-# ``write_local_pbip`` will create and fail fast with an actionable message BEFORE writing, and we
-# CLASSIFY a write-time ``OSError`` as a path-length cause so a real failure is reported LOUD (failed),
-# never masked as a benign skip. (The ``\\?\`` long-path writer that would REMOVE the limit outright is
-# deliberately out of scope for this change -- the writer stays untouched here.)
-MAX_PATH = 260  # Windows limit incl. the terminating null -> a usable path length is 259 chars.
+# Desktop can refuse a path that the extended-length writer successfully creates.
+MAX_PATH = 260  # Windows limit including the terminating null: 259 usable UTF-16 units.
+DESKTOP_OPEN_DIR_MAX = 247
+DESKTOP_MODEL_SAVE_MAX = 256  # Observed on Desktop's TMDL Save, separate from the Open limit.
+
+
+def _windows_path_units(path):
+    return len(path.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def _projected_pbip_paths(dest, model_name, parts, report_name, report_parts):
@@ -3422,12 +3422,36 @@ def _projected_pbip_paths(dest, model_name, parts, report_name, report_parts):
 
 
 def _longest_projected_path(dest, model_name, parts, report_name, report_parts):
-    """The single longest projected ``.pbip`` file path (the MAX_PATH budget proxy). Never raises."""
-    longest = os.path.abspath(dest)
-    for p in _projected_pbip_paths(dest, model_name, parts, report_name, report_parts):
-        if len(p) > len(longest):
-            longest = p
-    return longest
+    """The longest projected ``.pbip`` file path in Windows UTF-16 units."""
+    return max(_projected_pbip_paths(dest, model_name, parts, report_name, report_parts),
+               key=_windows_path_units)
+
+
+def _desktop_pbip_path_issues(dest, model_name, parts, report_name, report_parts):
+    """Report the longest offending file, directory and model Save path independently."""
+    paths = list(_projected_pbip_paths(dest, model_name, parts, report_name, report_parts))
+    model_dir = os.path.join(os.path.abspath(dest), model_name + ".SemanticModel")
+    tmdl_paths = (os.path.join(model_dir, rel.replace("/", os.sep)) for rel in parts
+                  if rel.startswith("definition/") and rel.endswith(".tmdl"))
+    issues = []
+    for check, candidates, limit in (
+        ("Desktop open file (Windows MAX_PATH)", paths, MAX_PATH - 1),
+        ("Desktop open directory", map(os.path.dirname, paths), DESKTOP_OPEN_DIR_MAX),
+        ("Desktop model Save file", tmdl_paths, DESKTOP_MODEL_SAVE_MAX),
+    ):
+        longest = max(candidates, key=_windows_path_units, default="")
+        length = _windows_path_units(longest)
+        if length > limit:
+            issues.append(f"{check}: {length} UTF-16 units (limit {limit}) at {longest}")
+    return issues
+
+
+def _model_platform_uses_name(parts, name):
+    # With the marker, Fabric name inference uses .platform instead of the folder stem.
+    try:
+        return json.loads(parts.get(".platform", "{}"))["metadata"]["displayName"] == name
+    except (TypeError, ValueError, KeyError):
+        return False
 
 
 def _classify_pbip_write_error(exc=None, projected=None):
@@ -3437,7 +3461,7 @@ def _classify_pbip_write_error(exc=None, projected=None):
     (ERROR_FILENAME_EXCED_RANGE) / 3 (ERROR_PATH_NOT_FOUND -- the symptom of a too-long path once the
     parent dirs already exist), or a POSIX ``ENAMETOOLONG`` -> path-length. Anything else -> generic.
     """
-    if projected is not None and len(projected) >= MAX_PATH:
+    if projected is not None and _windows_path_units(projected) >= MAX_PATH:
         return "path_too_long"
     if getattr(exc, "winerror", None) in (3, 206):
         return "path_too_long"
@@ -3457,10 +3481,9 @@ def _record_pbip_write_failure(entry, warns, *, cause, dest, projected=None, exc
     cause and remedy. Additive: ``pbip_write_error`` is a new key; the ``pbip_warnings`` note is kept.
     """
     if cause == "path_too_long":
-        loc = f" ({len(projected)} chars: {projected})" if projected else ""
+        loc = f" ({_windows_path_units(projected)} UTF-16 units: {projected})" if projected else ""
         message = ("workbook .pbip output path exceeds the Windows MAX_PATH (260) limit" + loc +
-                   " -- re-run with a shorter output root (e.g. -o C:\\tfmig) or enable Windows long "
-                   "paths")
+                   " -- re-run with a shorter output root (e.g. -o C:\\tfmig)")
     elif exc is not None:
         message = f"workbook .pbip write failed ({exc})"
     else:
@@ -3468,7 +3491,7 @@ def _record_pbip_write_failure(entry, warns, *, cause, dest, projected=None, exc
     err = {"cause": cause, "message": message, "path": os.path.abspath(dest)}
     if projected is not None:
         err["projected_path"] = projected
-        err["projected_length"] = len(projected)
+        err["projected_length"] = _windows_path_units(projected)
     winerr = getattr(exc, "winerror", None)
     if winerr is not None:
         err["winerror"] = winerr
@@ -4426,17 +4449,35 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     model_parts = res["parts"]
     if model_display_name is not None:
         model_parts = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
+    path_notice = None
+    if os.name == "nt":
+        issues = _desktop_pbip_path_issues(dest, model_safe, model_parts, report_base, report_parts)
+        if issues:
+            compact = "model"
+            compact_model = None
+            compact_report = None
+            if (model_display_name is None and _windows_path_units(model_safe) > len(compact)
+                    and _model_platform_uses_name(model_parts, model_safe)):
+                compact_model = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
+                compact_report = _rebind_report_byPath(report_parts, compact)
+            if compact_report is not None and not _desktop_pbip_path_issues(
+                    dest, compact, compact_model, report_base, compact_report):
+                message = (
+                    f"Shortened the inner semantic-model folder from {model_safe}.SemanticModel "
+                    f"to {compact}.SemanticModel because the original paths exceed Power BI Desktop "
+                    f"limits ({'; '.join(issues)}). The report now binds to the shorter folder; "
+                    f"project, report, table and Fabric item names are unchanged. Open the "
+                    f".pbip and keep its sibling folders together; do not rename them by hand.")
+                path_notice = {"status": "model_folder_shortened", "message": message}
+                model_safe, model_parts, report_parts = compact, compact_model, compact_report
+            else:
+                path_notice = {"status": "over_budget", "message": (
+                    f"Power BI Desktop can refuse to open or save this project even though the bundle "
+                    f"can be written ({'; '.join(issues)}). No automatic folder change was applied. "
+                    f"Re-run with a shorter output root (e.g. -o C:\\tfmig) or use --physical-names "
+                    f"for shorter project folders. Enabling Windows long paths alone is not a reliable "
+                    f"fix. Verify open and Save in Desktop before handing off the project.")}
     projected = _longest_projected_path(dest, model_safe, model_parts, report_base, report_parts)
-    if os.name == "nt" and len(projected) >= MAX_PATH:
-        # 1a (long-path era): the writer lifts MAX_PATH via ``\\?\`` so the build no longer FAILS on a
-        # long path -- but a LOCAL .pbip nested this deep may not OPEN in Power BI Desktop unless Windows
-        # long paths are enabled. Warn (non-fatal) and proceed; a shorter -o yields a locally-openable
-        # project. A genuine write failure is still caught + reported LOUD below.
-        warns.append(_PBIP_WARN + (
-            f"workbook .pbip output path is {len(projected)} chars, at/over the Windows MAX_PATH "
-            f"({MAX_PATH}) limit -- the build proceeds via long-path (\\\\?\\) writes, but to OPEN this "
-            f".pbip locally in Power BI Desktop re-run with a shorter output root (e.g. -o C:\\tfmig) or "
-            f"enable Windows long paths"))
     try:
         if os.path.isdir(dest):
             shutil.rmtree(_win_long_path(dest))
@@ -4455,6 +4496,9 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                   bound_model=model_safe,
                   column_prune=res_report.get("column_prune"),
                   model_translation_handoff=res_report.get("translation_handoff"))
+    if path_notice:
+        entry["pbip_desktop_path"] = path_notice
+        warns.append(_PBIP_WARN + path_notice["message"])
     # How many pages the emitted report declares. A report is only openable if it declares at least
     # one -- Desktop crashes on an empty ``pageOrder`` rather than opening an empty report -- so this
     # feeds the definition-of-done's loud openability gate. Additive; read from the written PBIR so
@@ -6004,7 +6048,7 @@ def _dod_fail_reason(w):
 
 
 def _dod_warn_reasons(w):
-    """Concise fidelity concerns for a workbook that built an openable ``.pbip`` but is NOT faithful.
+    """Concise fidelity and Desktop path concerns for a workbook with a bound ``.pbip``.
 
     A built ``.pbip`` is not the same as a faithful one: a stubbed calculated field, a warned or
     reference-dropped visual, or a review-stub table partition all mean the report opens but
@@ -6013,6 +6057,8 @@ def _dod_warn_reasons(w):
     Read-only; never raises; returns ``[]`` for a clean, fully-faithful build.
     """
     reasons = []
+    if (w.get("pbip_desktop_path") or {}).get("status") == "over_budget":
+        reasons.append("Power BI Desktop path limits exceeded; see Desktop path warnings")
     summary = (w.get("model_translation_handoff") or {}).get("summary") or {}
     needs_review = summary.get("needs_review") or 0
     if needs_review:
@@ -6148,8 +6194,8 @@ def _definition_of_done(wb_details, pbip_enabled):
 
     - **pass** -- an openable, model-bound report was produced AND it is fully faithful (no stubbed
       calc, no warned/reference-dropped visual, no review-stub partition).
-    - **warn** -- an openable, model-bound report was produced but with fidelity gaps that need review
-      before the migration is trusted (see ``_dod_warn_reasons``). Soft: exit status is unchanged.
+    - **warn** -- a model-bound report was produced but has fidelity or Desktop path concerns
+      (see ``_dod_warn_reasons``). Soft: exit status is unchanged.
     - **skipped** -- either openable projects were disabled (``--no-pbip``), or the workbook connects
       to a *published* Tableau datasource that was not co-migrated in the same run (the one honest
       carve-out: its ``.tds`` must be in scope to bind an openable report).
@@ -6229,7 +6275,7 @@ def _definition_of_done(wb_details, pbip_enabled):
     }
 
 
-def _dod_banner(dod):
+def _dod_banner(dod, *, desktop_path_warning=False):
     """Render the definition-of-done section for ``summary.md`` as a list of lines.
 
     Returns ``[]`` for a run with no workbook inputs, so a pure datasource run's summary head stays
@@ -6256,13 +6302,19 @@ def _dod_banner(dod):
         return out
     if status == "warn":
         warned = [w for w in dod.get("workbooks", []) if w.get("status") == "warn"]
+        if desktop_path_warning:
+            detail = (f"{len(warned)} of {total} workbook report(s) were rebuilt and bound into a "
+                      "`.pbip`, but need review before handoff. Power BI Desktop may refuse to open "
+                      "or save a project with a path warning (see the warnings below).")
+        else:
+            detail = (f"{len(warned)} of {total} workbook report(s) were rebuilt and bound into an "
+                      "openable `.pbip`, but with fidelity gaps that need review before the migration "
+                      "is trusted. The report opens, but under-represents the source until these are "
+                      "resolved (see the Workbooks table below).")
         out = [
             "## \u26a0\ufe0f DEFINITION OF DONE: WARN",
             "",
-            (f"{len(warned)} of {total} workbook report(s) were rebuilt and bound into an openable "
-             "`.pbip`, but with fidelity gaps that need review before the migration is trusted. The "
-             "report opens, but under-represents the source until these are resolved (see the "
-             "Workbooks table below)."),
+            detail,
             "",
         ]
         out += [f"- **{w.get('workbook')}** -- {w.get('reason')}" for w in warned]
@@ -6441,20 +6493,29 @@ def _openable_outputs(report, output_dir):
     return out
 
 
-def _openable_outputs_md(outs):
+def _desktop_path_notices(report):
+    return [(w["name"], w["pbip_desktop_path"]) for w in report.get("workbooks") or []
+            if w.get("pbip_desktop_path")]
+
+
+def _openable_outputs_md(outs, notices=()):
     """Render the top-of-summary 'Openable output(s)' section listing each absolute ``.pbip`` path;
     ``[]`` when none, so a ``--no-pbip`` run's summary head stays byte-identical."""
     if not outs:
         return []
-    lines = [
-        "## Openable output(s)",
-        "",
-        ("Open in Power BI Desktop by **double-clicking the `.pbip`** below (it is a small JSON "
-         "pointer -- correct and complete; never zip it). Absolute paths, copy-pasteable as-is:"),
-        "",
-    ]
+    over_budget = any(n["status"] == "over_budget" for _, n in notices)
+    lines = ["## " + ("Generated PBIP output(s)" if over_budget else "Openable output(s)"), ""]
+    lines += [("Double-click the `.pbip` in Power BI Desktop; see the path warnings below before "
+               "handing these projects off." if over_budget else
+               "Open in Power BI Desktop by **double-clicking the `.pbip`** below (it is a small JSON "
+               "pointer -- correct and complete; never zip it). Absolute paths, copy-pasteable as-is:"),
+              ""]
     lines += [f"- **{o['name']}** ({o['kind']}): `{o['pbip']}`" for o in outs]
     lines.append("")
+    if notices:
+        lines += ["### Power BI Desktop path warnings", ""]
+        lines += [f"- **{name}**: {notice['message']}" for name, notice in notices]
+        lines.append("")
     return lines
 
 
@@ -6514,17 +6575,19 @@ def _input_collision_banner(report):
 def _render_summary_md(report):
     """Render the human-readable ``summary.md`` from the report dict."""
     s = report["summary"]
+    path_notices = _desktop_path_notices(report)
     lines = [
         "# Tableau -> Fabric Estate Migration Report",
         "",
         f"_Generated {report['generated_at']} by `{report['tool']}` "
         f"from {report['source'].get('kind')}._",
         "",
-        *_dod_banner(report.get("definition_of_done")),
+        *_dod_banner(report.get("definition_of_done"),
+                     desktop_path_warning=any(n["status"] == "over_budget" for _, n in path_notices)),
         *_environment_banner(report.get("environment")),
         *_pending_gates_banner(report.get("pending_gates")),
         *_input_collision_banner(report),
-        *_openable_outputs_md(report.get("openable_outputs")),
+        *_openable_outputs_md(report.get("openable_outputs"), path_notices),
         "## Summary",
         "",
         f"- **Datasources:** {s['datasources_total']} total -> "
@@ -7074,22 +7137,18 @@ def main(argv=None):
         print(f"[WARN] Nothing to migrate: no .twb/.twbx/.tds/.tdsx found under "
               f"{os.path.abspath(args.input)} (searched recursively). The bundle is empty.")
     openable = report.get("openable_outputs") or []
+    path_notices = _desktop_path_notices(report)
     if openable:
         # Emit REAL absolute paths automatically -- the agent should never have to be asked for the
         # output filepath, and can copy these straight to the user.
-        print(f"Openable projects: {len(openable)} (double-click the .pbip in Power BI Desktop)")
+        if any(n["status"] == "over_budget" for _, n in path_notices):
+            print(f"Generated PBIP projects: {len(openable)} (see Desktop path warnings below)")
+        else:
+            print(f"Openable projects: {len(openable)} (double-click the .pbip in Power BI Desktop)")
         for o in openable:
             print(f"  {o['name']} ({o['kind']}): {o['pbip']}")
-        # A project whose deepest file sits past the Windows MAX_PATH budget is written correctly
-        # (the writer uses ``\\?\``) but Power BI Desktop CANNOT READ it -- it opens showing an empty
-        # canvas, with every artifact present and correct on disk. Calling that "openable" on stdout
-        # while the explanation sits buried in report.json is the worst of both worlds, so surface it
-        # here, next to the claim it contradicts.
-        _too_long = [w for wb in (report.get("workbooks") or [])
-                     for w in (wb.get("pbip_warnings") or [])
-                     if "MAX_PATH" in w]
-        for w in _too_long:
-            print(f"[WARN] {w}")
+    for name, notice in path_notices:
+        print(f"[WARN] {name}: {notice['message']}")
     if s.get("needs_review_total"):
         print(f"Next step: OFFER the second-compiler pass -- {s['needs_review_total']} calculation(s) "
               f"stubbed -> present them to the user and run the second compiler only on an explicit GO "

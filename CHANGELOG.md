@@ -12,6 +12,15 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.380.0` -> `2.381.0`): shorten the workbook model folder when
+  that alone clears Power BI Desktop path limits (#194).** On Windows, the converter checks
+  Desktop's Open and model Save path budgets separately. It can bind the report to a shorter
+  `model.SemanticModel` folder without changing the `.pbip`, report, table, or inferred Fabric item
+  names. The CLI and migration summary explain any rename or remaining path problem; a bundle
+  that was written but is still over budget is not presented as ready to open.
+
 ### Added
 
 - **`tableau-migration` (skill `2.379.0` -> `2.380.0`): document the interactive row-date grain
