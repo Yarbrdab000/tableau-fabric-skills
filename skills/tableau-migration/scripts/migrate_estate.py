@@ -57,7 +57,7 @@ try:  # works whether imported as a package or run with scripts/ on sys.path
     from .assemble_model import (assemble_import_model, assemble_local_import_model,
                                  materialize_bundled_flatfile_data, write_model_folder,
                                  write_local_pbip, migrate_datasource, list_workbook_datasources,
-                                 _extract_is_only_data, _win_long_path)
+                                 _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
     from .parameters import parse_parameters
     from .workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from .workbook_calc_usage import workbook_calc_usage
@@ -71,7 +71,7 @@ except ImportError:
     from assemble_model import (assemble_import_model, assemble_local_import_model,
                                 materialize_bundled_flatfile_data, write_model_folder,
                                 write_local_pbip, migrate_datasource, list_workbook_datasources,
-                                _extract_is_only_data, _win_long_path)
+                                _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
     from parameters import parse_parameters
     from workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from workbook_calc_usage import workbook_calc_usage
@@ -196,6 +196,69 @@ class LocalFilesSource(TableauSource):
 
     def describe(self):
         return {"kind": type(self).__name__, "root": str(self.root)}
+
+
+class PhysicalNamesError(ValueError):
+    pass
+
+
+def _validate_physical_name(name):
+    if (not isinstance(name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", name) is None
+            or name.upper() in {"CON", "PRN", "AUX", "NUL"}
+            or re.fullmatch(r"(?:COM|LPT)[1-9]", name.upper())):
+        raise PhysicalNamesError(
+            "physical_names_invalid_name: expected a safe 1-32 character path component, "
+            "not a Windows device name")
+    return name
+
+
+def _load_physical_names(source, path, ds_ids, wb_ids):
+    """Validate the complete map against the adapter's deduplicated conversion population."""
+    if not isinstance(source, LocalFilesSource):
+        raise PhysicalNamesError("physical_names_invalid_source: requires LocalFilesSource")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise PhysicalNamesError(f"physical_names_invalid_map: {exc}") from exc
+    if (not isinstance(doc, dict) or set(doc) != {"schema", "assets"}
+            or doc["schema"] != "physical-names/1" or not isinstance(doc["assets"], list)):
+        raise PhysicalNamesError("physical_names_invalid_map: expected physical-names/1 schema and assets")
+    expected = {}
+    for kind, ids in (("datasource", ds_ids), ("workbook", wb_ids)):
+        for asset_id in ids:
+            rel = os.path.relpath(asset_id, source.root)
+            expected[(kind, os.path.normcase(rel))] = str(asset_id)
+    requested, used = {}, set()
+    for entry in doc["assets"]:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"kind", "input_relpath", "physical_name"}
+                or entry["kind"] not in ("datasource", "workbook")):
+            raise PhysicalNamesError("physical_names_invalid_map: invalid asset record")
+        rel = entry["input_relpath"]
+        if (not isinstance(rel, str) or not rel
+                or re.match(r"^(?:[A-Za-z]:|[/\\])", rel)
+                or any(p in ("", ".", "..") for p in rel.replace("\\", "/").split("/"))):
+            raise PhysicalNamesError("physical_names_invalid_map: input_relpath must be a relative asset path")
+        key = (entry["kind"], os.path.normcase(os.path.normpath(rel)))
+        if key in requested:
+            raise PhysicalNamesError("physical_names_duplicate_asset: an asset is mapped more than once")
+        physical = _validate_physical_name(entry["physical_name"])
+        if physical.lower() in used:
+            raise PhysicalNamesError("physical_names_duplicate_name: names must be case-insensitively unique")
+        used.add(physical.lower())
+        requested[key] = physical
+    unknown = sorted(set(requested) - set(expected))
+    if unknown:
+        raise PhysicalNamesError(f"physical_names_unknown_asset: {unknown}")
+    missing = sorted(set(expected) - set(requested))
+    if missing:
+        raise PhysicalNamesError(f"physical_names_unmapped_asset: {missing}")
+    names = {(kind, asset_id): requested[(kind, rel)]
+             for (kind, rel), asset_id in expected.items()}
+    return names, {"schema": doc["schema"], "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 class InMemoryTableauSource(TableauSource):
@@ -776,7 +839,7 @@ def _resolve_viz_stage(injected, layout=None):
 
 
 def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, ds_catalog=None,
-                            approved_calc_dax=None, storage_decisions=None):
+                            approved_calc_dax=None, storage_decisions=None, physical_name=None):
     """Drive the full per-datasource pipeline. Returns a report detail dict (never raises).
 
     When ``ds_catalog`` is given, a successfully migrated datasource records its source text +
@@ -785,6 +848,8 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
     """
     name = source.asset_name(ds_id)
     detail = {"name": name, "source_id": str(ds_id)}
+    if physical_name is not None:
+        detail["physical_name"] = physical_name
 
     try:
         text = source.read_datasource(ds_id)
@@ -840,7 +905,7 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
     # SQL Server/...) carries no flatfile_filename -> no-op; its connection string is left as-is.
     # Resolve the output folder name up-front (mutates used_folders -> call exactly once) so flat-file
     # data can land INSIDE the .pbip project below.
-    safe_base = _safe_folder(name, used_folders)
+    safe_base = physical_name if physical_name is not None else _safe_folder(name, used_folders)
 
     flatfile_path = None
     table_csv_paths = None
@@ -854,7 +919,8 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
             data_dir = os.path.join(pbip_dir, safe_base, safe_base + ".Data")
         else:
             data_dir = os.path.join(os.path.dirname(os.path.abspath(sm_dir)), "data",
-                                    re.sub(r"[^\w.-]+", "_", name) or "ds")
+                                    physical_name if physical_name is not None
+                                    else re.sub(r"[^\w.-]+", "_", name) or "ds")
         try:
             if os.path.isdir(data_dir):
                 shutil.rmtree(data_dir)  # clean rerun: never mix stale data files
@@ -911,12 +977,15 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
                       error=f"{type(exc).__name__}: {exc}")
         return detail
 
+    model_parts = out["parts"]
+    if physical_name is not None:
+        model_parts = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
     folder = safe_base + ".SemanticModel"
     dest = os.path.join(sm_dir, folder)
     try:
         if os.path.isdir(dest):
             shutil.rmtree(_win_long_path(dest))  # clear stale parts so a rerun never leaves renamed/dropped tables
-        write_model_folder(out["parts"], dest)
+        write_model_folder(model_parts, dest)
     except OSError as exc:
         detail.update(status="error", storage_decision=decision, error=f"write failed: {exc}")
         return detail
@@ -942,8 +1011,9 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
                         continue
                     _p = os.path.join(ds_pbip_dir, _child)
                     shutil.rmtree(_win_long_path(_p)) if os.path.isdir(_p) else os.remove(_win_long_path(_p))
-            write_local_pbip(out["parts"], ds_pbip_dir, model_name=safe_base,
-                             swap_specs=(report.get("field_parameters") or {}).get("specs") or None)
+            write_local_pbip(model_parts, ds_pbip_dir, model_name=safe_base,
+                             swap_specs=(report.get("field_parameters") or {}).get("specs") or None,
+                             **({"report_display_name": name} if physical_name is not None else {}))
             pbip_folder = f"pbip/{safe_base}/{safe_base}.pbip"
         except OSError:
             pbip_folder = None
@@ -3866,7 +3936,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                            folder_rel, report_base, viz_name, viz=None, ds_catalog=None,
                            approved_calc_dax=None, wb_id=None, pbip_dir=None,
                            descriptor=None, combine_datasources=None, storage_decisions=None,
-                           semantic_colours=False):
+                           semantic_colours=False, model_display_name=None):
     """Rebuild ONE embedded datasource into a self-contained ``.pbip`` and record it on ``entry``.
 
     Extracted verbatim from ``_attach_workbook_pbip`` so a workbook with several embedded datasources
@@ -3940,7 +4010,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
         except Exception:
             calcs = dim_calcs = None
     try:
-        res = migrate_datasource(twb_text, model_name=model_safe,
+        res = migrate_datasource(twb_text, model_name=model_display_name or model_safe,
                                  storage_decision=_storage_decision_for(label, storage_decisions),
                                  datasource=(None if descriptor is not None else label),
                                  descriptor=descriptor,
@@ -4019,7 +4089,8 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
         # exactly one non-ambiguous entry. It returns None otherwise and the honest skip below
         # stands. A caller-side condition the callee never asked for is a second predicate that can
         # disagree with the first -- the same shape as a gate keyed on a proxy.
-        recovered = _rebuild_from_published_match(wb_detail, twb_text, model_safe, ds_catalog,
+        recovered = _rebuild_from_published_match(wb_detail, twb_text,
+                                                  model_display_name or model_safe, ds_catalog,
                                                   approved_calc_dax=approved_calc_dax)
         if recovered is not None:
             res = recovered
@@ -4352,7 +4423,10 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     _annotate_fidelity_evidence(entry.get("viz_fidelity"), _lint,
                                 (result or {}).get("candidate_records"),
                                 bool(report_parts))
-    projected = _longest_projected_path(dest, model_safe, res.get("parts"), report_base, report_parts)
+    model_parts = res["parts"]
+    if model_display_name is not None:
+        model_parts = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
+    projected = _longest_projected_path(dest, model_safe, model_parts, report_base, report_parts)
     if os.name == "nt" and len(projected) >= MAX_PATH:
         # 1a (long-path era): the writer lifts MAX_PATH via ``\\?\`` so the build no longer FAILS on a
         # long path -- but a LOCAL .pbip nested this deep may not OPEN in Power BI Desktop unless Windows
@@ -4366,7 +4440,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     try:
         if os.path.isdir(dest):
             shutil.rmtree(_win_long_path(dest))
-        write_local_pbip(res["parts"], dest, model_name=model_safe, report_name=report_base,
+        write_local_pbip(model_parts, dest, model_name=model_safe, report_name=report_base,
                          report_parts=report_parts, project_name=report_base)
     except OSError as exc:
         # 1c: a write failure is reported LOUD (failed), classified (path-length vs generic), never a
@@ -4540,7 +4614,10 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
     primary, secondaries = _rank_primary_datasource(inventory, result.get("ir"))
     all_ds = [primary] + secondaries
     label = primary.get("label") or primary.get("caption") or primary.get("name")
-    model_safe = _fs_safe(primary.get("caption") or primary.get("name") or label, "Model")
+    physical_name = detail.get("physical_name")
+    original_name = primary.get("caption") or primary.get("name") or label or "Model"
+    model_safe = physical_name or _fs_safe(original_name, "Model")
+    model_display_name = original_name if physical_name is not None else None
     detail["bound_datasource"] = label
     viz_name = detail.get("name") or safe_base
     # Connection telemetry for the workbook path (additive). Recorded BEFORE the single/multi split
@@ -4558,7 +4635,9 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
                                viz_name=viz_name, viz=viz, ds_catalog=ds_catalog,
                                approved_calc_dax=approved_calc_dax, wb_id=wb_id, pbip_dir=pbip_dir,
                                storage_decisions=storage_decisions,
-                               semantic_colours=semantic_colours)
+                               semantic_colours=semantic_colours,
+                               **({"model_display_name": model_display_name}
+                                  if model_display_name is not None else {}))
         return
 
     # MULTIPLE embedded datasources: rebuild ALL of them into ONE semantic model as disconnected table
@@ -4570,7 +4649,9 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
     # report build is the SAME single-datasource path fed a pre-combined descriptor. Zero silent drops:
     # combine_descriptors is a total union, and a datasource that fails to parse is recorded loud and
     # excluded while the rest still land.
-    model_safe = _fs_safe(detail.get("name") or safe_base, "Model")
+    original_name = detail.get("name") or safe_base
+    model_safe = physical_name or _fs_safe(original_name, "Model")
+    model_display_name = original_name if physical_name is not None else None
     descriptors = []
     captions = []
     for ds in all_ds:
@@ -4595,7 +4676,9 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
                            approved_calc_dax=approved_calc_dax, wb_id=wb_id, pbip_dir=pbip_dir,
                            descriptor=combined, combine_datasources=all_ds,
                            storage_decisions=storage_decisions,
-                           semantic_colours=semantic_colours)
+                           semantic_colours=semantic_colours,
+                           **({"model_display_name": model_display_name}
+                              if model_display_name is not None else {}))
 
 
 def _attach_viz_advice(detail, result, safe_base, reports_dir):
@@ -4626,7 +4709,7 @@ def _attach_viz_advice(detail, result, safe_base, reports_dir):
 
 def _migrate_one_workbook(source, wb_id, viz, reports_dir, used_folders, pbip_dir=None,
                           ds_catalog=None, approved_calc_dax=None, viz_advice=False,
-                          storage_decisions=None, semantic_colours=False):
+                          storage_decisions=None, semantic_colours=False, physical_name=None):
     """Run the optional viz stage for one workbook. Returns a report detail dict (never raises).
 
     Beyond the back-compatible bare ``reports/<Name>.Report`` write, when ``pbip_dir`` is given the
@@ -4637,6 +4720,8 @@ def _migrate_one_workbook(source, wb_id, viz, reports_dir, used_folders, pbip_di
     """
     name = source.asset_name(wb_id)
     detail = {"name": name, "source_id": str(wb_id)}
+    if physical_name is not None:
+        detail["physical_name"] = physical_name
 
     try:
         text = source.read_workbook(wb_id)
@@ -4659,7 +4744,7 @@ def _migrate_one_workbook(source, wb_id, viz, reports_dir, used_folders, pbip_di
     output_folder = None
     safe_base = None
     if parts:
-        safe_base = _safe_folder(name, used_folders)
+        safe_base = physical_name if physical_name is not None else _safe_folder(name, used_folders)
         folder = safe_base + ".Report"
         dest = os.path.join(reports_dir, folder)
         try:
@@ -4979,7 +5064,7 @@ def migrate_workbook(source, *, write_to=None, wb_id=None, name=None, viz_stage=
                      approved_calc_dax=None, viz_advice=False, pbip=True,
                      ds_catalog=None, used_folders=None,
                      second_compile=False, authored=None, layout=None, storage_decisions=None,
-                     semantic_colours=False):
+                     semantic_colours=False, physical_name=None):
     """Migrate ONE Tableau workbook into an openable Power BI project (model + bound report).
 
     This is the public workbook primitive -- the same faithful rebuild+bind the estate performs per
@@ -5016,6 +5101,8 @@ def migrate_workbook(source, *, write_to=None, wb_id=None, name=None, viz_stage=
     if not write_to:
         raise ValueError(
             "migrate_workbook writes an openable project (model + bound report); pass write_to=<dir>")
+    if physical_name is not None:
+        _validate_physical_name(physical_name)
 
     if isinstance(source, TableauSource):
         single = source
@@ -5044,7 +5131,8 @@ def migrate_workbook(source, *, write_to=None, wb_id=None, name=None, viz_stage=
     detail = _migrate_one_workbook(single, wb_id, viz, reports_dir, used_folders, pbip_dir,
                                    ds_catalog=ds_catalog, approved_calc_dax=approved_calc_dax,
                                    viz_advice=viz_advice, storage_decisions=storage_decisions,
-                                   semantic_colours=semantic_colours)
+                                   semantic_colours=semantic_colours,
+                                   **({"physical_name": physical_name} if physical_name is not None else {}))
     if sc_detail is not None:
         detail["second_compile"] = sc_detail
     return detail
@@ -5442,7 +5530,7 @@ def _build_input_manifest(source, ds_ids, wb_ids):
 def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan=None,
                    rebind_bind_stage=None, approved_calc_dax=None, viz_advice=False,
                    second_compile=False, authored=None, layout=None, storage_decisions=None,
-                   semantic_colours=False):
+                   semantic_colours=False, physical_names=None):
     """Run the whole estate migration and write the output bundle. Returns the report dict.
 
     ``source`` is any :class:`TableauSource`. ``output_dir`` receives::
@@ -5499,6 +5587,14 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
     sibling zones cannot overlap by construction. It is bound into the viz stage once, so every
     workbook in the run uses the same engine. Omitted / ``None`` leaves the run byte-identical.
     """
+    names = names_record = None
+    if physical_names is not None:
+        if rebind_plan is not None:
+            raise PhysicalNamesError(
+                "physical_names_incompatible_option: physical names apply to local asset builds, "
+                "not additional rebind-plan builds")
+        ds_ids, wb_ids = source.list_datasources(), source.list_workbooks()
+        names, names_record = _load_physical_names(source, physical_names, ds_ids, wb_ids)
     sm_dir = os.path.join(output_dir, "semantic_models")
     pbip_dir = os.path.join(output_dir, "pbip") if pbip else None
     os.makedirs(output_dir, exist_ok=True)
@@ -5537,19 +5633,24 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
     used_folders = set()
 
     ds_catalog = {}
-    ds_ids = source.list_datasources()
-    wb_ids = source.list_workbooks()
+    if names is None:
+        ds_ids = source.list_datasources()
+        wb_ids = source.list_workbooks()
     ds_details = [_migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir,
                                           ds_catalog=ds_catalog,
                                           approved_calc_dax=approved_calc_dax,
-                                          storage_decisions=storage_decisions)
+                                          storage_decisions=storage_decisions,
+                                          **({"physical_name": names[("datasource", str(ds_id))]}
+                                             if names is not None else {}))
                   for ds_id in ds_ids]
     wb_details = [migrate_workbook(source, write_to=output_dir, wb_id=wb_id, viz_stage=viz,
                                    approved_calc_dax=approved_calc_dax, viz_advice=viz_advice,
                                    pbip=pbip, ds_catalog=ds_catalog, used_folders=used_folders,
                                    second_compile=second_compile, authored=authored,
                                    storage_decisions=storage_decisions,
-                                   semantic_colours=semantic_colours)
+                                   semantic_colours=semantic_colours,
+                                   **({"physical_name": names[("workbook", str(wb_id))]}
+                                      if names is not None else {}))
                   for wb_id in wb_ids]
 
     summary = _summarize(ds_details, wb_details, viz is not None)
@@ -5572,6 +5673,8 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
         "pending_gates": _pending_gates(summary),
         "fallbacks": fallbacks,
     }
+    if names_record is not None:
+        report["physical_names"] = names_record
     # MACHINE-level blockers, additive and read-only. Distinct from every other signal in this
     # report: these say nothing about the workbook, the model or the emitted PBIR -- they say this
     # BOX will fail to open the handover. Surfaced because a customer trial lost time to exactly
@@ -6782,10 +6885,15 @@ def main(argv=None):
         prog="migrate_estate",
         description="One-button Tableau -> Microsoft Fabric estate migration (offline-first).",
     )
-    parser.add_argument("-i", "--input", required=True,
+    parser.add_argument("-i", "--input",
                         help="folder of exported Tableau .tds / .twb files")
-    parser.add_argument("-o", "--output", required=True,
+    parser.add_argument("-o", "--output",
                         help="output bundle folder (semantic models + pbip + report.json + summary.md)")
+    parser.add_argument("--physical-names", metavar="JSON",
+                        help="complete physical-names/1 map of local assets to safe short folder names; "
+                             "original display names and published-datasource match keys are preserved")
+    parser.add_argument("--capabilities", action="store_true",
+                        help="print engine version and supported opt-in capabilities without building")
     parser.add_argument("--no-pbip", action="store_true",
                         help="skip the openable .pbip projects (emit only semantic_models/ folders)")
     parser.add_argument("--approved-dax", metavar="JSON",
@@ -6848,6 +6956,17 @@ def main(argv=None):
                              "never fully bypassed -- pass it explicitly only to reproduce a "
                              "pre-solver migration.")
     args = parser.parse_args(argv)
+    if args.capabilities:
+        with open(os.path.join(os.path.dirname(__file__), "..", "VERSION"),
+                  encoding="utf-8-sig") as fh:
+            version = fh.read().strip()
+        print(json.dumps({"schema": "tableau-engine-capabilities/1", "engine_version": version,
+                          "capabilities": {"physical_names": 1}}, sort_keys=True))
+        return 0
+    missing = [flag for flag, value in (("-i/--input", args.input), ("-o/--output", args.output))
+               if value is None]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
 
     try:
         approved_calc_dax = _load_approved_dax(args.approved_dax)
@@ -6878,6 +6997,12 @@ def main(argv=None):
     source = LocalFilesSource(args.input)
 
     if args.scan:
+        if args.physical_names is not None:
+            try:
+                _load_physical_names(source, args.physical_names,
+                                     source.list_datasources(), source.list_workbooks())
+            except PhysicalNamesError as exc:
+                parser.error(str(exc))
         manifest = scan_estate(source)
         os.makedirs(args.output, exist_ok=True)
         scan_path = os.path.join(args.output, "scan.json")
@@ -6918,11 +7043,16 @@ def main(argv=None):
               "pass --force to overwrite in place.")
         return 2
 
-    report = migrate_estate(source, args.output, pbip=not args.no_pbip,
-                            approved_calc_dax=approved_calc_dax, viz_advice=args.viz_advice,
-                            second_compile=second_compile, authored=authored,
-                            layout=args.layout, storage_decisions=storage_decisions,
-                            semantic_colours=args.semantic_colours)
+    try:
+        report = migrate_estate(source, args.output, pbip=not args.no_pbip,
+                                approved_calc_dax=approved_calc_dax, viz_advice=args.viz_advice,
+                                second_compile=second_compile, authored=authored,
+                                layout=args.layout, storage_decisions=storage_decisions,
+                                semantic_colours=args.semantic_colours,
+                                **({"physical_names": args.physical_names}
+                                   if args.physical_names is not None else {}))
+    except PhysicalNamesError as exc:
+        parser.error(str(exc))
     s = report["summary"]
     print(
         f"Datasources: {s['datasources_migrated']}/{s['datasources_total']} migrated "

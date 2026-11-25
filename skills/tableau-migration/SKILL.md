@@ -513,10 +513,10 @@ Get-ChildItem .\out\semantic_models -Directory | ForEach-Object {
 }
 ```
 
-The deployed **model name** defaults to the `.SemanticModel` folder stem — a filesystem-safe form of the
-datasource name (spaces / parens / apostrophes may become `_`, sometimes doubled, e.g.
-`Databricks_Example_-_Tier_1__Lod_s_`). For a clean display name, add `--model-name "<Real Name>"` to
-that model's call.
+The deployed **model name** defaults to the `.SemanticModel` folder stem, except for a bundle
+built with `--physical-names`: that model uses its original `.platform` display name.
+`--model-name "<Real Name>"` overrides either default. See
+[short physical names](resources/migration-report.md#short-physical-names) for the local-build option.
 
 > **Avoid duplicate models for the same datasource.** The name a datasource gets depends on **how** it was
 > migrated: **standalone** it takes the sanitized folder stem above; **inside a workbook** it lands in that

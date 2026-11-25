@@ -12,6 +12,15 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.376.0` -> `2.377.0`): accept caller-supplied short physical
+  names for local estate assets (#205).** `--physical-names` validates a complete map before
+  writing and uses the IDs for generated artifact paths, while preserving report/model display
+  names and published-datasource lookup keys. The deployment helper reads the original model
+  name for mapped output and retains legacy folder-stem naming for unmapped models.
+  `--capabilities` advertises support without building a bundle.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.375.0` -> `2.376.0`): save parameter selections in their bound

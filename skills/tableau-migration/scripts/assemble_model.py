@@ -5771,6 +5771,9 @@ def _win_long_path(path):
     return "\\\\?\\" + ap
 
 
+PLATFORM_NAME_MARKER = ".tableau-use-platform-name"
+
+
 def write_model_folder(parts, dest_dir):
     """Write a parts dict to ``dest_dir`` (a ``<Name>.SemanticModel`` folder). Returns paths."""
     import os
@@ -5868,7 +5871,7 @@ PBIP_PROPERTIES_SCHEMA = ("https://developer.microsoft.com/json-schemas/fabric/"
 
 
 def write_local_pbip(parts, dest_dir, *, model_name, report_name=None, report_parts=None,
-                     swap_specs=None, project_name=None):
+                     swap_specs=None, project_name=None, report_display_name=None):
     """Write an **openable** Power BI project (``.pbip``) under ``dest_dir``:
 
     - ``<model_name>.SemanticModel/`` — the TMDL model (from ``parts``)
@@ -5906,6 +5909,11 @@ def write_local_pbip(parts, dest_dir, *, model_name, report_name=None, report_pa
             report_parts = build_swap_report_parts(model_name, swap_specs, report_name=report_name)
         else:
             report_parts = build_thin_report_parts(model_name, report_name=report_name)
+    if report_display_name is not None:
+        report_parts = dict(report_parts)
+        platform = json.loads(report_parts[".platform"])
+        platform["metadata"]["displayName"] = report_display_name
+        report_parts[".platform"] = json.dumps(platform, indent=2)
     write_model_folder(report_parts, os.path.join(dest_dir, f"{report_name}.Report"))
     os.makedirs(_win_long_path(dest_dir), exist_ok=True)
     pbip_path = os.path.join(dest_dir, f"{project_name}.pbip")

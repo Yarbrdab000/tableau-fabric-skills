@@ -114,6 +114,36 @@ The one-button estate orchestrator (`scripts/migrate_estate.py`) writes a self-d
 - `semantic_models/<Name>.SemanticModel/` — the canonical TMDL model per datasource (the deliverable).
 - `pbip/<Name>/<Name>.pbip` — an **openable Power BI project** per datasource (emitted by default;
   `--no-pbip` / `pbip=False` to skip), so each datasource opens directly in Power BI Desktop.
+
+### Short physical names
+
+To shorten Windows output paths without renaming source assets, pass `--physical-names names.json`
+to `migrate_estate.py` with the usual `-i` and `-o`. For example:
+
+```json
+{"schema":"physical-names/1","assets":[
+  {"kind":"workbook","input_relpath":"Sales/Overview.twbx","physical_name":"u0017"}
+]}
+```
+
+Map every discovered `workbook` and `datasource` exactly once, using paths relative to `-i`.
+When source twins share a directory and stem, map the one the engine converts (`.twbx` over
+`.twb`, `.tds` over `.tdsx`). Each name is 1–32 ASCII letters, digits, underscores or hyphens,
+starts with a letter or digit, is not a Windows device name, and is unique case-insensitively
+across both kinds. An invalid or incomplete map is rejected before the bundle is written.
+
+The ID replaces generated artifact path components, including the PBIP pointer, report/model
+folders, bound report's `byPath` target, and landed data. It does not change the names used
+to match a workbook to a published datasource. Display names remain those of the source assets:
+single-datasource workbook models use the original datasource name, consolidated models use the
+workbook name. Keep `.tableau-use-platform-name` with a mapped model to preserve `.platform`
+name inference when deploying the folder; `--model-name` still overrides it. The marker is not
+sent to Fabric. Unmapped models retain legacy deploy naming.
+
+`report.json` records per-asset `physical_name` and top-level map schema and SHA-256.
+`migrate_estate.py --capabilities` prints the engine version and `physical_names: 1` without
+needing `-i` or `-o`. Short IDs do not shorten table files, embedded data filenames, or report
+resources, so a sufficiently deep root can still exceed Desktop's path budget.
 - `pbip/<Workbook>/<Workbook>.pbip` — an **openable, self-contained workbook project** per workbook with
   a rebuildable embedded datasource: the Tier-1 rebuilt report bound *by path* to a sibling model rebuilt
   from the workbook's own embedded datasource.

@@ -3128,6 +3128,100 @@ def test_safe_folder_sanitizes_and_dedupes():
     assert me._safe_folder("", used) == "datasource"
 
 
+def test_physical_names_keep_display_names_and_resolving_project_paths(tmp_path):
+    root = tmp_path / "in"
+    root.mkdir()
+    ds_name = "Regional Operations Quarterly Performance Overview Including Forecast Variance"
+    wb_name = "Regional Operations Dashboard Overview Including Forecast Variance"
+    (root / f"{ds_name}.tds").write_text(WIDGET_SALES_TDS, encoding="utf-8")
+    model_caption = "Superstore: West / Retail"
+    (root / f"{wb_name}.twb").write_text(
+        SUPERSTORE_DASHBOARD_TWB.replace("caption='Superstore'", f"caption='{model_caption}'"),
+        encoding="utf-8",
+    )
+    mapping = {"schema": "physical-names/1", "assets": [
+        {"kind": "datasource", "input_relpath": f"{ds_name}.tds", "physical_name": "u0001"},
+        {"kind": "workbook", "input_relpath": f"{wb_name}.twb", "physical_name": "u0017"},
+    ]}
+    map_path = tmp_path / "names.json"
+    map_path.write_text(json.dumps(mapping), encoding="utf-8")
+    out = tmp_path / "out"
+    report = migrate_estate(LocalFilesSource(str(root)), str(out), physical_names=str(map_path),
+                            viz_advice=True)
+    assert report["physical_names"] == {
+        "schema": "physical-names/1", "sha256": hashlib.sha256(map_path.read_bytes()).hexdigest()}
+    assert report["datasources"][0]["name"] == ds_name
+    assert report["datasources"][0]["physical_name"] == "u0001"
+    assert report["workbooks"][0]["name"] == wb_name
+    assert report["workbooks"][0]["physical_name"] == "u0017"
+    assert report["workbooks"][0]["bound_model"] == "u0017"
+    for physical, model_display, report_display in (
+            ("u0001", ds_name, ds_name), ("u0017", model_caption, wb_name)):
+        project = out / "pbip" / physical
+        pointer = json.loads((project / f"{physical}.pbip").read_text(encoding="utf-8"))
+        assert pointer["artifacts"][0]["report"]["path"] == f"{physical}.Report"
+        for suffix, display in (("SemanticModel", model_display), ("Report", report_display)):
+            platform = json.loads((project / f"{physical}.{suffix}" / ".platform").read_text())
+            assert platform["metadata"]["displayName"] == display
+        pbir = json.loads((project / f"{physical}.Report" / "definition.pbir").read_text())
+        target = pbir["datasetReference"]["byPath"]["path"]
+        assert target == f"../{physical}.SemanticModel"
+        assert (project / f"{physical}.Report" / target / "definition" / "model.tmdl").is_file()
+    assert (out / "semantic_models" / "u0001.SemanticModel" / ".platform").is_file()
+    assert (out / "reports" / "u0017.Report" / ".platform").is_file()
+    assert (out / "reports" / "u0017.viz-advice.json").is_file()
+    assert (out / "semantic_models" / "u0001.SemanticModel" /
+            ".tableau-use-platform-name").is_file()
+    for physical in ("u0001", "u0017"):
+        assert (out / "pbip" / physical / f"{physical}.SemanticModel" /
+                ".tableau-use-platform-name").is_file()
+
+
+@pytest.mark.parametrize("assets, code", [
+    ([], "physical_names_unmapped_asset"),
+    ([{"kind": "datasource", "input_relpath": "Missing.tds", "physical_name": "u1"}],
+     "physical_names_unknown_asset"),
+    ([{"kind": "datasource", "input_relpath": "Sales.tds", "physical_name": "CON"}],
+     "physical_names_invalid_name"),
+])
+def test_physical_names_refuse_bad_or_incomplete_map_before_writing(tmp_path, assets, code):
+    root = tmp_path / "in"
+    root.mkdir()
+    (root / "Sales.tds").write_text(WIDGET_SALES_TDS, encoding="utf-8")
+    map_path = tmp_path / "names.json"
+    map_path.write_text(json.dumps({"schema": "physical-names/1", "assets": assets}))
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=code):
+        migrate_estate(LocalFilesSource(str(root)), str(out), physical_names=str(map_path))
+    assert not out.exists(), "invalid maps must be rejected before creating the output bundle"
+
+
+def test_physical_names_reject_case_insensitive_duplicate_names(tmp_path):
+    root = tmp_path / "in"
+    root.mkdir()
+    assets = []
+    for name, physical in (("Sales", "u1"), ("Returns", "U1")):
+        (root / f"{name}.tds").write_text(WIDGET_SALES_TDS, encoding="utf-8")
+        assets.append({"kind": "datasource", "input_relpath": f"{name}.tds",
+                       "physical_name": physical})
+    map_path = tmp_path / "names.json"
+    map_path.write_text(json.dumps({"schema": "physical-names/1", "assets": assets}))
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="physical_names_duplicate_name"):
+        migrate_estate(LocalFilesSource(str(root)), str(out), physical_names=str(map_path))
+    assert not out.exists()
+
+
+def test_capabilities_requires_no_input_or_output_and_reports_current_engine(capsys):
+    assert me.main(["--capabilities"]) == 0
+    expected_version = open(os.path.join(os.path.dirname(me.__file__), "..", "VERSION"),
+                            encoding="utf-8-sig").read().strip()
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": "tableau-engine-capabilities/1", "engine_version": expected_version,
+        "capabilities": {"physical_names": 1},
+    }
+
+
 def test_no_credentials_leak_into_bundle(fixtures_dir, tmp_path):
     # widget_sales.tds carries username='svc_widget'; it must not appear anywhere in the bundle.
     out = str(tmp_path / "b")
