@@ -30,6 +30,7 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "scripts"))
 
+from assemble_model import translation_handoff_artifact  # noqa: E402
 from migrate_estate import _pending_gates, _write_repair_queue  # noqa: E402
 
 _G = {"dax_language_gap": "GUIDANCE-A" * 40, "unresolved_reference": "GUIDANCE-B" * 40}
@@ -121,6 +122,32 @@ def test_both_workbook_and_datasource_stubs_reach_the_queue(tmp_path):
     q = json.loads((tmp_path / "repair-queue.json").read_text(encoding="utf-8"))
     assert sorted(s["kind"] for s in q["subjects"]) == ["datasource", "workbook"]
     assert sorted(r["name"] for s in q["subjects"] for r in s["requests"]) == ["A", "B", "C", "D"]
+
+
+def test_date_grain_stub_routes_to_the_model_and_report_recipe(tmp_path):
+    formula = ('CASE [Parameters].[Parameter 1] '
+               'WHEN "Daily" THEN DATETRUNC("day", [event_date]) '
+               'WHEN "Weekly" THEN DATETRUNC("week", [event_date]) '
+               'WHEN "Monthly" THEN DATETRUNC("month", [event_date]) END')
+    handoff = translation_handoff_artifact(
+        [], [{"column": "Reporting Date", "table": "Dates", "status": "stub",
+              "reason": "parameter reference [Parameters].[Parameter 1] (unmodeled)",
+              "tableau_formula": formula}],
+        lambda name: ("Dates", "event_date", "dateTime") if name == "event_date" else None,
+    )
+    report = {"workbooks": [{"name": "Date Grain", "model_translation_handoff": handoff}]}
+    _write_repair_queue(report, str(tmp_path))
+    queue = json.loads((tmp_path / "repair-queue.json").read_text(encoding="utf-8"))
+    request, = queue["subjects"][0]["requests"]
+    assert request["category"] == "model_object_parameter"
+    assert request["formula"] == formula and request["target_table"] == "Dates"
+    assert handoff["summary"]["needs_review"] == 1 and handoff["summary"]["live"] == 0
+    guide = queue["guidance"][request["category"]]
+    assert handoff["requests"][0]["category_guidance"] == handoff["needs_review"][0]["category_guidance"] == guide
+    for step in ("refresh-time column", "Daily, Weekly, and Monthly",
+                 "single-select slicer", "replace the stub in the visual",
+                 "second-compiler.md#worked-example--a-row-date-grain-selector"):
+        assert step in guide
 
 
 def test_no_file_and_no_key_when_there_is_nothing_to_repair(tmp_path):

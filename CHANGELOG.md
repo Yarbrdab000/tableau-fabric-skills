@@ -12,6 +12,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.379.0` -> `2.380.0`): document the interactive row-date grain
+  repair in the generated handoff (#204).** For a finite Daily/Weekly/Monthly switch, the work
+  order explains how to use static date columns and a single-select field parameter in the
+  visual's grouping well. The converter still reports the original calculation as unresolved;
+  it does not substitute a refresh-time column or claim an automatic repair.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.378.0` -> `2.379.0`): keep discrete integer dimensions

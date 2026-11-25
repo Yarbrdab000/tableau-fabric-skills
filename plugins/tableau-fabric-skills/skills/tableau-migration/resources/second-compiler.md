@@ -494,3 +494,46 @@ fields           = [ {caption:"Sales", kind:"field", …},
    at a fixed Growth Rate value vs Tableau with the same parameter ✓.
 5. **Land:** note the cost ("adds 1 disconnected parameter table + 1 measure; value follows the
    slicer") in the report, then land automatically via `approved_calc_dax` — no approval prompt.
+
+## Worked example — a row date-grain selector
+
+Use this manual route when a finite string parameter selects the day, week, or month bucket of
+the **same** date column and the result groups a visual. The parameter table and its
+`SELECTEDVALUE` measure may already exist. A calculated column runs at refresh, so that measure
+cannot make the column follow a slicer. A field parameter changes **which column the visual
+groups by**; it is not a scalar replacement for downstream calculations.
+
+1. **Model:** in the source fact table, add three date columns with no summarization. For example,
+   with a date-only `'Dates'[Event Date]` and a **verified Sunday** start of week:
+
+   ```dax
+   Daily = 'Dates'[Event Date]
+   Weekly =
+       VAR d = 'Dates'[Event Date]
+       RETURN IF(ISBLANK(d), BLANK(), d - (WEEKDAY(d, 1) - 1))
+   Monthly =
+       VAR d = 'Dates'[Event Date]
+       RETURN IF(ISBLANK(d), BLANK(), DATE(YEAR(d), MONTH(d), 1))
+   ```
+
+   Set the columns to Date and sort chronologically. For `DATETRUNC("day", …)` on a timestamp,
+   strip the time instead of using the source value unchanged; retain nulls. Confirm week start
+   from Tableau's formula or datasource first. Use `WEEKDAY(d, 2)` for a confirmed Monday start;
+   don't reuse the example's Sunday convention by default.
+2. **Field parameter:** in Power BI Desktop, choose **Modeling → New parameter → Fields**.
+   Add the three date columns (not their date hierarchies) and use the Tableau option labels.
+   This creates the field parameter with its field-reference metadata, not just a disconnected
+   table of labels.
+3. **Report:** use the new parameter in a **single-select slicer**, in place of the old scalar
+   slicer for this visual. Replace the stub in the visual's grouping well (for example, its X-axis
+   or table columns) with the field parameter, not one of the backing date columns. Keep the
+   measure and any independently authored grouping. If the visual is meant to roll up by week or
+   month, don't leave an extra daily grouping that splits those buckets back into days. Select
+   the Tableau saved default (Weekly in this example) and save the report. Don't remove the old
+   scalar model objects if other calculations still use them.
+4. **Verify:** refresh, switch through all three selections, and compare grouping keys, values,
+   and totals against Tableau. In the three-row example from #204, Weekly gives Jan 4, Jan 11, and
+   Feb 1, 2026. Monthly groups the first two rows into Jan 1 (`10 + 20 = 30`) when there is no
+   additional day grouping; Feb 1 is `30` and the total remains `60`. Reopen to check the saved
+   default. Keep the deterministic `BLANK()` stub and its repair indication until the report is
+   rewired and checked; `--approved-dax` cannot make that column interactive.

@@ -87,7 +87,14 @@ _GUIDANCE = {
         "builds a field-parameter table per swap, and emit_value_parameters() builds the what-if "
         "table + value measure and returns a param_resolver that inlines the selection. Parse the "
         "parameter definitions from the .twb/.tds with parse_parameters() first. Rebind the calc to "
-        "the selected value; oracle-verify at a fixed selection when data is landed."
+        "the selected value; oracle-verify at a fixed selection when data is landed. If a finite "
+        "string parameter instead switches a row-level date between Daily, Weekly, and Monthly, "
+        "do not put SELECTEDVALUE in a refresh-time column. Create one static date column per "
+        "grain, using the source week start, and build a field parameter over those columns. Use "
+        "that field parameter in a single-select slicer and replace the stub in the visual's "
+        "grouping field well with the field parameter. Save the Tableau default and verify the "
+        "grouping and values at each selection. This is manual; keep the stub in review. See "
+        "resources/second-compiler.md#worked-example--a-row-date-grain-selector."
     ),
     MISSING_ADDRESSING_INTENT: (
         "Check the workbook/report layer first: a table calculation may be carried by an emitted "
