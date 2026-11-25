@@ -53,13 +53,13 @@ def test_the_linter_result_is_recorded_on_the_workbook_entry():
 def test_the_call_is_fail_safe():
     """The linter runs on every migration; a defect in it must not break the build.
 
-    Pins that the call sits inside a ``try`` whose handler yields an empty result, matching the
-    existing ``lint_visual_model_bindings`` call beside it.
+    Pins the guarded call; the workbook tests exercise the failure and verify it does not
+    build a clean-lint claim from the uncompleted check.
     """
     src = _migrate_estate_source()
     m = re.search(r"try:\s*\n\s*_lint\s*=\s*_pbir_lint\.lint_pbir_parts\([^\n]*\)\s*\n"
-                  r"\s*except Exception:\s*\n\s*_lint\s*=\s*\[\]", src)
-    assert m, "the lint_pbir_parts call must be wrapped fail-safe, like its sibling"
+                  r"\s*except Exception as \w+:\s*\n\s*warns\.append\(", src)
+    assert m, "the lint_pbir_parts call must be wrapped and report an interrupted check"
 
 
 def test_every_rule_reachable_from_the_entry_point():

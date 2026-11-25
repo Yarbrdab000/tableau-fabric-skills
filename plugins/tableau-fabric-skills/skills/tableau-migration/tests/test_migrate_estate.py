@@ -2578,6 +2578,92 @@ def test_workbook_viz_fidelity_section_shape(tmp_path):
             assert f["tier"] in {"rebuilt", "rebuilt_with_deferrals"}
 
 
+@pytest.mark.parametrize("lint_crashes", [False, True])
+def test_workbook_fidelity_claim_requires_completed_lint(tmp_path, monkeypatch, lint_crashes):
+    import pbir_lint
+
+    lint = pbir_lint.lint_pbir_parts
+    calls = []
+
+    def inspect_final_parts(parts, *args, **kwargs):
+        visuals = [path for path in parts if path.endswith("/visual.json")]
+        assert visuals
+        calls.append(visuals)
+        if lint_crashes:
+            raise RuntimeError("lint unavailable")
+        return lint(parts, *args, **kwargs)
+
+    monkeypatch.setattr(pbir_lint, "lint_pbir_parts", inspect_final_parts)
+    result = migrate_workbook(SUPERSTORE_DASHBOARD_TWB, name="Exec Dashboard", write_to=tmp_path)
+    assert result["pbip_status"] == "built" and calls
+    [row] = [item for item in result["viz_fidelity"] if item["worksheet"] == "Sales by Category"]
+    assert row["status"] == "rebuilt"
+    assert row["evidence"] == ("emitted" if lint_crashes else "emitted+linted")
+    assert any("PBIR structural lint did not complete" in w
+               for w in result.get("pbip_warnings", [])) == lint_crashes
+
+
+def test_bound_rebuild_attributes_lint_to_its_own_emitted_visual(tmp_path):
+    import twb_to_pbir
+
+    calls = []
+    before = "definition/pages/page-before/visuals/v-before/visual.json"
+    after = "definition/pages/page-after/visuals/v-after/visual.json"
+
+    def viz(text, name, **bindings):
+        result = twb_to_pbir.migrate_twb_to_pbir(text, report_name=name, **bindings)
+        [rec] = [r for r in result["candidate_records"] if r["worksheet"] == "Sales by Category"]
+        old_page, old_visual = rec["page"], rec["visual"]
+        new_page, new_visual = ("page-before", "v-before") if not calls else ("page-after", "v-after")
+        old_prefix, new_prefix = (f"definition/pages/{old_page}/",
+                                  f"definition/pages/{new_page}/")
+        rec.update(page=new_page, visual=new_visual)
+        for path in list(result["parts"]):
+            if path.startswith(old_prefix):
+                new_path = path.replace(old_prefix, new_prefix, 1).replace(
+                    f"/visuals/{old_visual}/", f"/visuals/{new_visual}/")
+                doc = json.loads(result["parts"].pop(path))
+                if new_path.endswith("/page.json"):
+                    doc["name"] = new_page
+                elif doc.get("name") == old_visual:
+                    doc["name"] = new_visual
+                    if calls:
+                        doc["visual"]["visualType"] = "invalidVisualForEvidenceControl"
+                result["parts"][new_path] = json.dumps(doc)
+        metadata_path = "definition/pages/pages.json"
+        metadata = json.loads(result["parts"][metadata_path])
+        metadata["pageOrder"] = [new_page if p == old_page else p for p in metadata["pageOrder"]]
+        if metadata.get("activePageName") == old_page:
+            metadata["activePageName"] = new_page
+        result["parts"][metadata_path] = json.dumps(metadata)
+        calls.append([p for p in result["parts"] if p.endswith("/visual.json")])
+        return result
+
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "Exec Dashboard.twb").write_text(SUPERSTORE_DASHBOARD_TWB, encoding="utf-8")
+    out = tmp_path / "bundle"
+    migrate_estate(LocalFilesSource(str(source)), str(out), viz_stage=viz)
+    [result] = json.loads((out / "report.json").read_text(encoding="utf-8"))["workbooks"]
+    assert result["pbip_status"] == "built"
+    assert len(calls) == 2 and before in calls[0] and after in calls[1] and before not in calls[1]
+    [row] = [item for item in result["viz_fidelity"] if item["worksheet"] == "Sales by Category"]
+    assert row["status"] == "rebuilt"
+    assert any(p.startswith(f"{after}: ") and "invalidVisualForEvidenceControl" in p
+               for p in result["viz_lint"]["problems"])
+    assert row["evidence"] == "lint_failed"
+    assert row["lint_problems"] == [p for p in result["viz_lint"]["problems"]
+                                    if p.startswith(f"{after}: ")]
+    project = out / result["pbip_folder"]
+    pbip = json.loads(project.read_text(encoding="utf-8-sig"))
+    bound_part = project.parent / pbip["artifacts"][0]["report"]["path"] / after
+    assert json.loads(bound_part.read_text(encoding="utf-8-sig"))["visual"]["visualType"] == (
+        "invalidVisualForEvidenceControl")
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert "Structural lint findings: Sales by Category." in summary
+    assert "`rebuilt` describes emission, not a Power BI Desktop render." in summary
+
+
 def test_fidelity_tier_classifies_each_bucket():
     # empty: no faithful visual emitted (unsupported / no visual type), regardless of status.
     assert me._fidelity_tier("warned", None, "manual attention required: unsupported visual type") == "empty"

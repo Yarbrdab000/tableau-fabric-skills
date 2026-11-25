@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.383.0` -> `2.384.0`): report structural lint evidence from
+  the bound project (#173, handoff).** `summary.md` names worksheets with findings, and
+  `report.json` includes the exact visual-part diagnostics. An incomplete check or an absent
+  or unreadable visual part cannot count as clean. `rebuilt` still describes emission, not
+  a Desktop render; report and model definitions are unchanged.
+
 - **`tableau-migration` (skill `2.382.0` -> `2.383.0`): name report bindings that need
   re-validation when a placeholder partition is replaced (#166 Case B).** The migration
   summary identifies the affected tables and columns; `report.json` also names the exact

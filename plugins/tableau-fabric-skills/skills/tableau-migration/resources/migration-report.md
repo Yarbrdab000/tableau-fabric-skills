@@ -168,6 +168,11 @@ an openable, self-contained `.pbip`. The keys are **additive** (existing `name`,
 - **`viz_fidelity[]`** — one row per rebuilt worksheet: `{worksheet, visual_type, status, reason}` with
   `status ∈ {"rebuilt", "warned"}`. A `warned` row (unsupported visual, no usable bindings) keeps the
   engine's `"manual attention required: …"` reason; `rebuilt` rows have `reason: null`.
+  For a bound project, read `evidence` alongside `status`: `emitted+linted` means the structural lint
+  completed and the worksheet's recorded visual parts were readable with no matching findings.
+  `lint_failed` includes exact visual-part diagnostics in `lint_problems`; `summary.md` names the
+  affected worksheets. `emitted` alone does not claim lint coverage. Neither status nor lint evidence
+  is a Desktop render check.
 - **`pbip_status`** — `"built"` when an openable workbook project was written, `"skipped"` when it could
   not be bound faithfully (the key is absent when `pbip=False`).
 - **`pbip_folder`** — `pbip/<Workbook>/<Workbook>.pbip` when built, else `null`.

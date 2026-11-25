@@ -3667,62 +3667,42 @@ _COLOUR_TWIN_SUFFIX = " (colour)"
 _COLOUR_TWIN_DECL_RE = re.compile(r"^\tmeasure '([^']+ \(colour\))'\s*=", re.M)
 
 
-def _annotate_fidelity_evidence(fidelity, lint_problems, candidate_records, linted):
-    """Stamp each per-worksheet fidelity row with WHAT WAS ACTUALLY CHECKED (#173).
+def _annotate_fidelity_evidence(fidelity, lint_problems, candidate_records, report_parts):
+    """Record structural evidence from final report parts without changing status or tier (#173).
 
-    ``status: "rebuilt"`` asserts only that the visual emitter completed without raising and without
-    attaching a warning. It is a statement about OUR CODE, not about the emitted artifact -- so a
-    visual can be reported ``rebuilt`` and still fail to render, which is a false green at the source
-    and silently defeats any downstream gate keyed on that field. Reported from the field as a
-    scatter marked ``rebuilt`` carrying a live ``DataViewMappingError_ScatterGroupingValues``.
-
-    The honest answer was already being computed and discarded: ``lint_pbir_parts`` runs on the
-    SHIPPED report bytes a few lines below where ``viz_fidelity`` is built, and its problems are
-    prefixed with the part path, so they are attributable. ``rebuilt`` could not see them purely
-    because of ORDERING. This closes that by adding evidence AFTER the lint:
-
-      * ``"emitted"``        -- the emitter ran cleanly. All ``rebuilt`` used to mean.
-      * ``"emitted+linted"`` -- additionally: the shipped bytes were structurally linted and no
-                                finding names this worksheet's visual.
-      * ``"lint_failed"``    -- a lint finding DOES name it. The false-green case, now visible even
-                                though ``status`` still reads ``rebuilt``.
-
-    ADDITIVE, in the same spirit as ``tier``: ``status`` is not narrowed and no existing key changes,
-    so a consumer reading ``status`` is byte-identical. Narrowing ``rebuilt`` would be the more
-    honest end state but it is a breaking change to a field other teams consume, so it is theirs to
-    opt into rather than ours to impose.
-
-    FAIL-CLOSED ON THE CLAIM, which is the whole point: when the lint did not run (``linted`` false)
-    every row stays ``"emitted"``. Claiming ``"emitted+linted"`` because no problems were found, when
-    the reason no problems were found is that nothing looked, would recreate exactly the defect this
-    fixes one level up.
+    ``None`` means lint did not complete; an empty list means it completed with no findings.
+    Neither a successful emit nor a clean structural check establishes Desktop rendering.
     """
     rows = fidelity if isinstance(fidelity, list) else []
-    if not rows:
-        return rows
-    if not linted:
-        for row in rows:
-            if isinstance(row, dict):
-                row.setdefault("evidence", "emitted")
-        return rows
+    paths_by_sheet = {}
+    problems_by_path = {}
+    readable_paths = set()
+    if lint_problems is not None and report_parts:
+        from pbir_lint import _load_json
 
-    # visual name -> worksheet, from the viz stage's own record of what it emitted for what.
-    ws_by_visual = {}
-    for rec in (candidate_records or []):
-        if isinstance(rec, dict) and rec.get("visual") and rec.get("worksheet"):
-            ws_by_visual[str(rec["visual"])] = str(rec["worksheet"])
-
-    # A lint problem is prefixed with the part PATH; the visual name is its parent directory.
-    flagged = set()
-    for problem in (lint_problems or []):
-        text = str(problem)
-        for visual, worksheet in ws_by_visual.items():
-            if visual and visual in text:
-                flagged.add(worksheet)
+        for rec in candidate_records or []:
+            if isinstance(rec, dict) and all(rec.get(k) for k in ("page", "visual", "worksheet")):
+                path = f"definition/pages/{rec['page']}/visuals/{rec['visual']}/visual.json"
+                paths_by_sheet.setdefault(rec["worksheet"], set()).add(path)
+                if isinstance(_load_json(report_parts, path), dict):
+                    readable_paths.add(path)
+        for problem in lint_problems:
+            path, delimiter, _ = problem.partition(": ")
+            if delimiter and path in report_parts:
+                problems_by_path.setdefault(path, []).append(problem)
     for row in rows:
         if not isinstance(row, dict):
             continue
-        row["evidence"] = "lint_failed" if row.get("worksheet") in flagged else "emitted+linted"
+        row.pop("lint_problems", None)
+        paths = paths_by_sheet.get(row.get("worksheet"), set())
+        problems = [problem for path in sorted(paths) for problem in problems_by_path.get(path, [])]
+        if problems:
+            row["evidence"] = "lint_failed"
+            row["lint_problems"] = problems
+        elif paths and paths <= readable_paths:
+            row["evidence"] = "emitted+linted"
+        else:
+            row["evidence"] = "emitted"
     return rows
 
 
@@ -4175,6 +4155,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
             return
 
     report_parts = _rebind_report_byPath(result["parts"], model_safe)
+    final_viz = result
     # Authoritative emitted-model facts for the workbook path (additive). Recorded HERE, after any
     # published-datasource fallback recovery has settled which model actually won, and taken from
     # what the build PRODUCED rather than from the source inventory -- so the storage mode and the
@@ -4288,6 +4269,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                              if region_binding and _viz_accepts(viz, "region_binding") else {}))
             if isinstance(rebuilt, dict) and rebuilt.get("parts"):
                 report_parts = _rebind_report_byPath(rebuilt["parts"], model_safe)
+                final_viz = rebuilt
                 report_parts, wrapped_model_parts, row_wraps = _apply_row_predicate_wrapped_measures(
                     report_parts, res.get("parts"), rebuilt, res_report)
                 if row_wraps:
@@ -4455,23 +4437,21 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     # never run against real estate output, so their true firing rate is unmeasured on anything but
     # the corpus. Escalating a never-executed check straight to a build failure is the mistake the
     # 2.154.0 sequencing note exists to prevent -- fix what fires, prove zero, then escalate.
-    try:
-        _lint = _pbir_lint.lint_pbir_parts(report_parts or {})
-    except Exception:
-        _lint = []
+    _lint = None
+    if report_parts:
+        try:
+            _lint = _pbir_lint.lint_pbir_parts(report_parts)
+        except Exception as exc:
+            warns.append(_PBIP_WARN + f"PBIR structural lint did not complete ({type(exc).__name__}); "
+                         "the report was not verified by that check")
     # ``lint_visual_model_bindings`` runs inside ``lint_pbir_parts`` too when a surface is supplied;
     # here it is called without one, so the two result sets are disjoint by construction.
     if _lint:
         entry["viz_lint"] = {"count": len(_lint), "problems": _lint[:20]}
         warns.append(_PBIP_WARN + f"{len(_lint)} PBIR validity violation(s) in the emitted report "
-                     f"(pbir_lint R3-R9); first: {_lint[0]}")
-    # Now that the SHIPPED bytes have been linted, say so per worksheet (#173). ``status: rebuilt``
-    # is a claim about the emitter; this records what was actually checked, so a visual that lints
-    # dirty is visible even while ``status`` still reads ``rebuilt``. ``linted`` is keyed on there
-    # being report bytes to lint -- never on the absence of findings.
+                     f"(pbir_lint); first: {_lint[0]}")
     _annotate_fidelity_evidence(entry.get("viz_fidelity"), _lint,
-                                (result or {}).get("candidate_records"),
-                                bool(report_parts))
+                                final_viz.get("candidate_records"), report_parts)
     model_parts = res["parts"]
     if model_display_name is not None:
         model_parts = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
@@ -6750,6 +6730,9 @@ def _render_summary_md(report):
 
     if report["workbooks"]:
         lines += ["", "## Workbooks", "",
+                  "`rebuilt` describes emission, not a Power BI Desktop render. "
+                  "See each worksheet's `viz_fidelity.evidence` in `report.json` for what "
+                  "was checked in the bound report.", "",
                   "| Workbook | Viz | Visuals (rebuilt/warned) | Project (.pbip) | Bound model | Note |",
                   "|---|---|---|---|---|---|"]
         for w in report["workbooks"]:
@@ -6766,6 +6749,13 @@ def _render_summary_md(report):
             elif len(consolidated) > 1:
                 note = (note + " " if note else "") + (
                     f"{len(consolidated)} datasources consolidated into one model")
+            lint_failed = sorted({f["worksheet"] for f in fid
+                                  if f.get("evidence") == "lint_failed"})
+            if lint_failed:
+                sheets = ", ".join(name.replace("|", r"\|").replace("\n", " ")
+                                   for name in lint_failed)
+                note = (note + " " if note else "") + (
+                    f"Structural lint findings: {sheets}. See `viz_fidelity[].lint_problems`.")
             lines.append(
                 f"| {w['name']} | {w.get('viz_status', '')} | {rebuilt}/{warned} "
                 f"| {w.get('pbip_folder') or '-'} | {w.get('bound_model') or '-'} "
