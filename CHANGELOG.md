@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.375.0` -> `2.376.0`): save parameter selections in their bound
+  column's domain (#203).** Workbook-confirmed source-column equality slicers use the raw saved
+  value rather than its display alias. Label-keyed pickers retain alias selection, field-parameter
+  group-by overrides keep priority, and date/numeric raw controls retain typed literals. The binding
+  carries additive `selection_domain` provenance; invalid explicit domains fail instead of guessing.
+
 - **`tableau-migration` (skill `2.374.0` -> `2.375.0`): correct the table-calculation review
   signpost and show guidance on both handoff lists (guidance half of #196).** Reviewers are
   directed to verify the specific calculation is emitted and bound in the report, then use a

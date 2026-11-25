@@ -6903,6 +6903,11 @@ def _resolve_parameter_controls(dashboards, params, warnings, param_binding=None
                     "single_select": bool(bound.get("single_select", True)),
                     "caption": bound.get("caption") or caption,
                 }
+                if "selection_domain" in bound:
+                    domain = bound["selection_domain"]
+                    if domain not in ("raw", "display"):
+                        raise ValueError("Parameter slicer selection_domain must be 'raw' or 'display'")
+                    rec["resolved"]["selection_domain"] = domain
                 if isinstance(bound.get("select"), dict):
                     rec["resolved"]["select"] = dict(bound["select"])
                 records.append(rec)
@@ -15576,14 +15581,20 @@ def _param_control_selection(pc):
       * that display differs from the raw stored value, which is precisely what makes the alias the
         human-facing text the picker column holds (``2`` -> ``"Program Name"``).
 
+    A proven source-column equality binding carries ``selection_domain="raw"`` and uses the stored
+    string member even when it has an alias. Label-keyed pickers keep the display selection above.
     A plain string-list parameter whose stored value already IS the picker label (no alias) is also
-    safe: the current value itself must appear in the member list. Date/numeric scalars still decline
-    here; they use the dedicated exact-literal path in :func:`_param_control_preselection_object`.
+    safe. Date/numeric raw bindings decline here and use the dedicated typed exact-literal path in
+    :func:`_param_control_preselection_object`, never a string alias.
     """
     meta = (pc or {}).get("param_meta") or {}
     disp, val = meta.get("current_display"), meta.get("current_value")
     members = {m.get("value") for m in (meta.get("members") or []) if m.get("value") is not None}
     aliases = {m.get("alias") for m in (meta.get("members") or []) if m.get("alias")}
+    if ((pc or {}).get("resolved") or {}).get("selection_domain") == "raw":
+        if (pc.get("datatype") or "").lower() == "string" and val in members:
+            return {"mode": "include", "values": [val]}
+        return None
     if disp and disp != val and disp in aliases:
         return {"mode": "include", "values": [disp]}
     if val in members:

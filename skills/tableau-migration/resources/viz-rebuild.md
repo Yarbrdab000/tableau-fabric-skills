@@ -630,7 +630,7 @@ model, so it is supplied to the rebuild through the optional `param_binding` con
 
 ```
 param_binding = {
-  "slicers": { "<parameter internal_name>": {"table", "column", "single_select"?, "caption"?} },
+  "slicers": { "<parameter internal_name>": {"table", "column", "single_select"?, "caption"?, "selection_domain"?} },
   "flags":   { "<tableau filter token>":    {"entity", "measure", "value", "visuals", "status"?} }
 }
 ```
@@ -644,6 +644,12 @@ standing warning is dropped. `single_select` is **recorded** for a later (Tier-2
 pass but no single-select object is emitted yet (no verified PBIR shape — warn-never-wrong defers
 the toggle rather than risk an unfaithful visual). A value-picker (disconnected picker-table)
 parameter arrives in the same `{table, column}` slicer shape and rebuilds identically.
+
+Saved selections follow the **bound column's domain**, not merely the parameter's display text.
+Workbook-confirmed source-column equality bindings carry `selection_domain: "raw"` and save the
+stored member (`TECH_A`), never its display alias (`Technology A`). Date/numeric raw bindings use
+typed literals. Label-keyed model pickers retain display selection (`"display"`, also the legacy
+default when the marker is absent); field-parameter group-by selection overrides remain authoritative.
 
 The `flags` map carries a **model keep-flag** — a parameter-driven keep calc (e.g. a relative-date
 window selector that returns a keep-value to KEEP a mark and is `BLANK` otherwise) that the model

@@ -4275,6 +4275,52 @@ def test_date_parameter_control_emits_saved_date_preselection():
     assert cmp_["Right"]["Literal"]["Value"] == "datetime'2020-01-01T00:00:00'"
 
 
+@pytest.mark.parametrize("domain, expected", [
+    ("raw", "'1'"), ("display", "'line'"), ("unknown", None),
+])
+def test_parameter_control_selection_uses_its_bound_domain(domain, expected):
+    ws = _worksheet("Sales by Category", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            + _paramctrl_zone("Parameter 1") + "</zone></zones></dashboard>")
+    pb = {"slicers": {"[Parameter 1]": {"table": "Orders", "column": "Segment",
+                                      "selection_domain": domain}}}
+    if expected is None:
+        with pytest.raises(ValueError, match="selection_domain"):
+            migrate_twb_to_pbir(_workbook_with_params(ws, dash), param_binding=pb)
+        return
+    result = migrate_twb_to_pbir(_workbook_with_params(ws, dash), param_binding=pb)
+    slicers = [json.loads(text) for path, text in result["parts"].items()
+               if "/paramslicer-" in path]
+    assert len(slicers) == 1
+    saved = slicers[0]["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]
+    assert saved["From"][0]["Entity"] == "Orders"
+    assert saved["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"] == expected
+
+
+def test_raw_numeric_parameter_selection_keeps_a_numeric_literal():
+    ws = _worksheet("Sales by Category", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            + _paramctrl_zone("Parameter 1") + "</zone></zones></dashboard>")
+    params = _PARAMS_DS.replace("datatype='string'", "datatype='integer'")
+    pb = {"slicers": {"[Parameter 1]": {"table": "Orders", "column": "Units",
+                                      "selection_domain": "raw"}}}
+    result = migrate_twb_to_pbir(
+        _workbook_with_custom_params(ws, params, dash), param_binding=pb)
+    slicers = [json.loads(text) for path, text in result["parts"].items()
+               if "/paramslicer-" in path]
+    assert len(slicers) == 1
+    saved = slicers[0]["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]
+    comparison = saved["Where"][0]["Condition"]["Comparison"]
+    assert comparison["Left"]["Column"]["Property"] == "Units"
+    assert comparison["Right"]["Literal"]["Value"] == "1L"
+
+
 def test_tableau_param_control_mode_maps_to_pbi_slicer_mode():
     # A Tableau parameter control's ``mode`` decides the slicer face: ``compact`` (Tableau's default
     # single-select presentation) and type-in pickers are DROPDOWNS; ``radio`` / ``slider`` are the

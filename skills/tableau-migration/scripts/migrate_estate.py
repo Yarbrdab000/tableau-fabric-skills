@@ -2626,10 +2626,11 @@ def _param_slicers_from_workbook(twb_text, res_report):
     targets from the workbook's OWN filter calcs against the model's authoritative naming map, so a
     slicer only ever lands on a column the model actually emitted.
 
-    Returns ``{<param internal_name>: {"table", "column", "single_select", "caption"}}`` (possibly
-    empty), keyed the same way :func:`_param_binding_from_model` keys its slicers so the two merge
-    cleanly. Never raises -- any parse problem yields no slicers and the precise "not rebuilt as a
-    slicer yet" warning then stands.
+    Returns bindings with ``table``, ``column``, ``single_select``, ``caption`` and
+    ``selection_domain="raw"``: an equality filter compares the source column to the stored
+    parameter value, not its display alias. Keys match :func:`_param_binding_from_model` so the
+    two merge cleanly. Never raises -- any parse problem yields no slicers and the precise
+    "not rebuilt as a slicer yet" warning then stands.
     """
     try:
         params = parse_parameters(twb_text)
@@ -2674,7 +2675,8 @@ def _param_slicers_from_workbook(twb_text, res_report):
             info = col_idx.get(field.strip().lower())
             if info and info.get("model_table") and info.get("model_name"):
                 out[pid] = {"table": info["model_table"], "column": info["model_name"],
-                            "single_select": True, "caption": p.get("caption") or pid}
+                            "single_select": True, "caption": p.get("caption") or pid,
+                            "selection_domain": "raw"}
                 break
     return out
 

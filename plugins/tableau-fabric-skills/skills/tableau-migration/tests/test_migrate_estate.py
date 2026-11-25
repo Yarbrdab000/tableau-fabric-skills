@@ -4068,7 +4068,8 @@ def test_param_slicers_from_workbook_resolves_direct_column_slicer():
         "Region": {"model_table": "Orders", "model_name": "Region", "kind": "column"}}}}
     out = me._param_slicers_from_workbook(_PARAM_SLICER_TWB, rr)
     assert out == {"[Parameter 1]": {"table": "Orders", "column": "Region",
-                                     "single_select": True, "caption": "Region Parameter"}}
+                                     "single_select": True, "caption": "Region Parameter",
+                                     "selection_domain": "raw"}}
 
 
 def test_param_slicers_from_workbook_fail_closed_paths():
