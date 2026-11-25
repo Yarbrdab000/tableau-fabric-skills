@@ -14,6 +14,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.374.0` -> `2.375.0`): correct the table-calculation review
+  signpost and show guidance on both handoff lists (guidance half of #196).** Reviewers are
+  directed to verify the specific calculation is emitted and bound in the report, then use a
+  supported report or addressing-aware model route. A deliberate model stub is not treated as
+  proof that another layer carries it. `needs_review` now repeats `requests[].category_guidance`
+  additively, so the advice reaches the triage surface. This does not recover the missing
+  calculations; their numeric parity work remains open.
+
 - **`tableau-migration` (skill `2.373.0` -> `2.374.0`): stop before shipping a PBIP whose table
   uses Desktop's reserved `Measures` name (#199).** The writer checks actual table declarations
   before writing a project and names the source relation to rename; it does not silently rebind

@@ -177,6 +177,27 @@ def test_artifact_needs_review_and_summary_categories():
     assert sum(cats.values()) == art["summary"]["needs_review"]
 
 
+def test_review_summary_carries_the_same_guidance_as_each_request():
+    art = A.translation_handoff_artifact(_MEASURES, [], _fields)
+    requests = {(r["name"], r["role"]): r for r in art["requests"]}
+    assert len(requests) == len(art["needs_review"]) == 3
+    for row in art["needs_review"]:
+        request = requests[row["name"], row["role"]]
+        assert row["category_guidance"] == request["category_guidance"]
+        assert row["category_guidance"].strip()
+
+
+def test_table_calc_guidance_checks_actual_report_carry_before_treating_stub_as_handled():
+    art = A.translation_handoff_artifact(_MEASURES, [], _fields)
+    request = next(r for r in art["requests"] if r["name"] == "Running Sales")
+    guidance = request["category_guidance"]
+    assert "workbook/report layer first" in guidance
+    assert "emitted and bound" in guidance
+    assert "If neither" in guidance and "still missing" in guidance
+    assert request["category"] == R.MISSING_ADDRESSING_INTENT
+    assert art["summary"]["stub"] == 3, "routing advice must not claim a calc was recovered"
+
+
 # --------------------------------------------------------------------------- candidate-DAX gate
 def test_gate_accepts_well_formed_candidate():
     out = R.check_candidate_dax('DIVIDE(SUM(\'Orders\'[Profit]), SUM(\'Orders\'[Sales]))')

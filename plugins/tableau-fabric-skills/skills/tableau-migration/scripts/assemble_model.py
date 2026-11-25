@@ -4485,8 +4485,9 @@ def translation_handoff_artifact(measure_report, calc_column_report, resolve, *,
         approved) / ``needs_review`` (stub or pending suggestion), with the per-status breakdown, an
         honest ``coverage_pct`` (``None`` when there are no calcs), and a ``categories`` map giving
         the Tier-1 router category counts across the needs-review calcs.
-      * ``needs_review`` -- a concise ``[{name, role, fallback_reason, category, has_suggestion,
-        blocked_by}]`` list for the check-in prompt. ``blocked_by`` (see
+      * ``needs_review`` -- a concise ``[{name, role, fallback_reason, category, category_guidance,
+        has_suggestion, blocked_by}]`` list for the check-in prompt. Guidance is repeated from
+        ``requests`` so triage does not depend on which list a reader opens. ``blocked_by`` (see
         ``_unmigrated_dependency_index``) names the referenced calcs that are THEMSELVES
         needs-review, so the flat list a reader triages says *which calc actually failed* rather
         than attributing a dependency's translator error to this one.
@@ -4571,6 +4572,7 @@ def translation_handoff_artifact(measure_report, calc_column_report, resolve, *,
                 needs_review.append({"name": name, "role": role,
                                      "fallback_reason": row.get("reason"),
                                      "category": routed["category"],
+                                     "category_guidance": routed["guidance"],
                                      "has_suggestion": has_suggestion,
                                      # repeated onto the FLAT list deliberately: that list is what
                                      # a reader triages, and it was the thing with no cascade

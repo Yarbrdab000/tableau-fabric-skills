@@ -144,6 +144,7 @@ land a guess — the validation gate below is what enforces that, in place of a 
     { "name": "Running Sales", "role": "measure",
       "fallback_reason": "unsupported function RUNNING_SUM",
       "category": "missing_addressing_intent", "has_suggestion": false,
+      "category_guidance": "Check the workbook/report layer first …",
       "blocked_by": [] }
   ],
   "requests": [                            // one structured record per needs-review calc
@@ -157,7 +158,7 @@ land a guess — the validation gate below is what enforces that, in place of a 
       ],
       "fallback_reason": "unsupported function RUNNING_SUM",
       "category": "missing_addressing_intent",
-      "category_guidance": "This is a table calculation whose partition/order/scope …",
+      "category_guidance": "Check the workbook/report layer first …",
       "blocked_by": [],                    // referenced calcs that are THEMSELVES needs-review
       "has_suggestion": false              // + "suggestion": {pattern, dax, …} when the idiom registry matched
     }
@@ -175,10 +176,10 @@ land a guess — the validation gate below is what enforces that, in place of a 
 > ### Two ways this manifest will mislead you if you read only part of it
 >
 > **1. `needs_review` is a SUMMARY. The actionable payload is in `requests`.**
-> `category_guidance`, `fields`, `formula` and `target_table` exist **only** on `requests`. A reader
-> who greps `needs_review` for guidance finds nothing and concludes the engine shipped none — it
-> shipped 547 characters of routing advice, on a sibling list. Join the two on `name` + `role`, or
-> just work `requests` and use `needs_review` for the check-in prompt it is named for.
+> `category_guidance` and `blocked_by` are repeated on **both** lists, so the triaging reader sees
+> the same advice. `fields`, `formula` and `target_table` remain on `requests`; use that payload
+> for authoring, joined on `name` + `role`, rather than treating the concise summary as a full
+> translation request.
 >
 > **2. `fallback_reason` on a CASCADE describes the dependency, not this calc. Read `blocked_by`.**
 > When a calc falls back only because a calc it *references* is unmigrated, it reports the
@@ -205,8 +206,8 @@ land a guess — the validation gate below is what enforces that, in place of a 
 >
 > **The general rule, for whoever adds the next field:** when a summary list and a payload list sit
 > side by side, a reader measures whichever they find first — so **any field that changes a decision
-> must be on BOTH.** `blocked_by` is on both deliberately; `category_guidance` is on `requests` only,
-> and that asymmetry is what produced hazard 1 above. This is a design constraint on the emitter, not
+> must be on BOTH.** `blocked_by` and `category_guidance` are on both deliberately. This is a
+> design constraint on the emitter, not
 > advice to the reader: you cannot fix it downstream by telling people to look elsewhere, because the
 > reader who needs telling is exactly the one who never got there. See
 > [migration-gotchas.md](migration-gotchas.md) § *a MEASUREMENT that is well-formed and says nothing*.
@@ -270,17 +271,20 @@ calc named in `blank_branches[].measure`.
 ## The category taxonomy — your routing map
 
 Each category is a **distinct playbook**. Read `category`, then do the matching work below. The full
-guidance string ships in the request as `category_guidance`.
+guidance string ships on both `requests` and `needs_review` as `category_guidance`.
 
 | Category | What it means | Intent you must supply | Target DAX shape |
 |---|---|---|---|
 | `model_object_parameter` | The calc is driven by a Tableau **parameter** — a Power BI *model object*, not an expression. | Which **swap type**: measure swap, dimension swap, or what-if. | **Reuse the deterministic emitters in `parameters.py`** — don't hand-author. `detect_field_swap` classifies a swap; `emit_field_parameters` builds a field-parameter table (measure *and* dimension swaps); `emit_value_parameters` builds the what-if table + `[<Param> Value]` measure and returns a `param_resolver`. A calc group is the richer measure-swap alternative. Rebind the calc to the selected value. |
-| `missing_addressing_intent` | A **table calc** whose partition/order/scope (Tableau "Compute Using") is not in the `.tds`. | The **addressing** — partition + order — ideally recovered from worksheet context (`.twb`). | cumulative → running total / time-intelligence; prior/offset → `OFFSET`; rank → `RANKX` over the partition; size/row-number → `COUNTROWS`/`RANKX` over `ALLSELECTED`. |
+| `missing_addressing_intent` | A **table-calc review** category, not proof that another layer carries the model stub. | First verify the specific calc is emitted and bound in the report; recover partition/order/scope from the `.twb` where needed. | Use a supported **report Visual Calculation**, or an addressing-aware model translation that accepts the **complete formula**. If neither accepts it, retain the preserved stub and report the calculation as still missing; do not retry the plain measure path. |
 | `missing_outer_aggregation` | An **LOD** whose result depends on the visual's dimensionality (INCLUDE/EXCLUDE, bare LOD, non-superset nested LOD). | The intended **grain** and outer aggregation. | INCLUDE → `CALCULATE` over an added group; EXCLUDE → `CALCULATE(…, REMOVEFILTERS(dims))`; bare LOD → an explicit outer aggregate. |
 | `dax_language_gap` | **No faithful native DAX form exists** (regex, arbitrary `DATEPARSE`, general `SPLIT`, `FINDNTH`, case-sensitive ordered text, exotic date part). | Whether the *real* usage is narrow enough to approximate safely. | An **approximation** only (e.g. `PATH`/`SUBSTITUTE` for a fixed delimiter, a known date format) — **flagged approximate** and oracle-verified, else keep the stub. |
 | `type_or_shape_mismatch` | A typing/parse/shape refusal (inconsistent IF/CASE branches, incomparable operands, 4-arg `IIF`, an aggregate inside a row-level column calc). | An explicit cast, aligned branch types, or a measure-vs-column re-route. | The repaired expression — **you author it** (cast / align / re-route), then gate + oracle. |
 | `unresolved_reference` | A field/dimension/calc could not be bound (unresolved/ambiguous name, cross-table terms, unsupported type). | The correct table binding / relationship, or the referenced calc authored first. | Fix the binding, then **you author** the faithful expression with the resolved `'Table'[Column]` identifiers. |
 | `unsupported_other` | Unmatched. A faithful form may still exist (e.g. `CORR`/`COVAR`/`COVARP` via a `VAR`/`RETURN` closed form). | Author and validate a candidate at the right grain. | The leanest faithful form; validate before proposing. |
+
+This routing does **not** recover missing table calculations or broaden the report compiler's
+supported subset. A calculation declined by both layers remains a parity gap (#196).
 
 > **`unresolved_reference` and `type_or_shape_mismatch` are the cheapest wins** — the repair is
 > usually small (bind the reference, add a cast, or re-route a column calc to a measure) rather than
