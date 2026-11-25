@@ -168,8 +168,14 @@ from the raw values.
 
 - **Scatter** (`scatterChart`): the measure on **columns** → `X`, the measure on **rows** → `Y`,
   the disaggregating dimension (`detail` or an axis dim) → `Category`, a `color` dimension →
-  `Series`, a `size` measure → `Size`. Two measures with *no* dimension fall back to a card
-  (orientation/series would be a guess), per the small-correct-slice rule.
+  `Series`, a `size` measure → `Size`. A plain, single-pane `Circle` with one raw numeric
+  `None`/`:qk` column on each axis from the same table and no marks encodings binds both
+  columns directly, without `Category` or a model key. Duplicate coordinate pairs share a
+  position. The visual excludes blank coordinates but keeps numeric zero. A dashboard's
+  fixed axis range still applies; interactive filters stay on the slicer path. Power BI can
+  sample dense plots; compare point coverage with Tableau
+  instead of treating the model's distinct-pair count as the rendered count. The fallback for
+  authored aggregates with no grouping dimension is unchanged.
 - **Card / KPI** (`card` for a single value, `multiRowCard` for several): a measure on the marks
   shelf (rows/cols) or on the `label`/`size` encoding with no dimension. A bare big-number KPI
   tile (e.g. `SUM(Sales)` on the Text encoding) is detected this way; the dedicated PBIR `kpi`

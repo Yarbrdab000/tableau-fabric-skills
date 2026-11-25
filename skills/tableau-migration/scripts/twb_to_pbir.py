@@ -1725,11 +1725,7 @@ def _resolve_field(ds, field_id, base_cols, instances, index, ds_caption,
             # 0135's ``Disaggregated sales`` text table, collapsing ~10k rows to one per
             # Sub-Category (caught by a parallel session's isolated A/B, not by any gate here).
             if datatype in _NUMERIC_TYPES:
-                warnings.append(_warn(
-                    "worksheet", worksheet,
-                    f"disaggregated measure '{caption}' rebuilt as SUM -- Tableau draws one mark "
-                    f"per underlying row (Aggregate Measures off); Power BI has no disaggregated "
-                    f"value role, so the marks are summed to the visual's grain"))
+                warnings.append(_synthesized_sum_warning(worksheet, caption))
                 field["aggregation"] = "Sum"
                 field["binding"] = "aggregation"
                 field["kind"] = "value"
@@ -1759,6 +1755,20 @@ def _resolve_field(ds, field_id, base_cols, instances, index, ds_caption,
     field["binding"] = "column"
     field["kind"] = "value" if role == "measure" else "category"
     return field
+
+
+def _synthesized_sum_warning(worksheet, caption):
+    return _warn(
+        "worksheet", worksheet,
+        f"disaggregated measure '{caption}' rebuilt as SUM -- Tableau draws one mark "
+        f"per underlying row (Aggregate Measures off); Power BI has no disaggregated "
+        f"value role, so the marks are summed to the visual's grain")
+
+
+def _use_raw_value(field):
+    field["aggregation"] = None
+    field["binding"] = "column"
+    field.pop("synthesized_agg", None)
 
 
 def _resolve_shelf(text, ds_default, base_cols, instances, index, ds_caption,
@@ -5554,6 +5564,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     shelf_totals = _parse_shelf_totals(rows_el, cols_el)
     uses_mv = _uses_measure_values(rows_text, cols_text, pane)
     warn_special = not uses_mv
+    shelf_warning_start = len(warnings)
     rows = _resolve_shelf(rows_text, ds_default, base_cols, instances, index,
                           ds_caption, name, warnings, warn_special=warn_special,
                           internal_fields=internal_fields, date_binding=date_binding,
@@ -5564,6 +5575,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                           internal_fields=internal_fields, date_binding=date_binding,
                           row_count_binding=row_count_binding, measure_binding=measure_binding,
                           column_binding=column_binding)
+    shelf_warning_end = len(warnings)
     encodings = _parse_encodings(pane, ds_default, base_cols, instances, index,
                                  ds_caption, name, warnings, warn_special=warn_special,
                                  internal_fields=internal_fields, date_binding=date_binding,
@@ -5608,6 +5620,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     continuous_axis = any(_is_continuous_pill(f) for f in (dims_rows + dims_cols))
 
     fidelity_note = None
+    raw_scatter = False
     combo_split = None
     lipstick_overlap = False
     lipstick_series_colors = {}
@@ -5703,6 +5716,34 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         visual_type = _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
                                    enc_dims, enc_meas, geo_detail=geo_detail,
                                    map_meas=map_meas, map_signal=map_signal)
+
+        # #197: native scatter X/Y also accept two column groupings. For a plain Circle view of
+        # one raw numeric pill per axis, the underlying grain is distinct coordinate pairs, not
+        # two totals and not an invented concatenated model key. Count source pills too: a failed
+        # resolution must not make a more complex shelf look like a single-axis binding.
+        row_token = _TOKEN_RE.fullmatch(rows_text.strip())
+        col_token = _TOKEN_RE.fullmatch(cols_text.strip())
+        marks_encodings = _first(pane, "encodings") if pane is not None else None
+        raw_scatter = (
+            visual_type == VT_CARD and (mark or "").lower() == "circle"
+            and len(all_panes) == 1 and (marks_encodings is None or len(marks_encodings) == 0)
+            and not map_signal and row_token is not None and col_token is not None
+            and (_split_token(row_token[0])[0] or ds_default)
+            == (_split_token(col_token[0])[0] or ds_default)
+            and len(rows) == len(cols) == 1
+            and rows[0]["entity"] == cols[0]["entity"]
+            and all(f.get("synthesized_agg") and not f["is_calc"] for f in rows + cols))
+        if raw_scatter:
+            visual_type = VT_SCATTER
+            replaced = [_synthesized_sum_warning(name, f["caption"]) for f in rows + cols]
+            warnings[shelf_warning_start:shelf_warning_end] = [
+                w for w in warnings[shelf_warning_start:shelf_warning_end] if w not in replaced]
+            for f in rows + cols:
+                _use_raw_value(f)
+            warnings.append(_warn(
+                "worksheet", name,
+                "Raw numeric scatter axes group by coordinate pair; points with a blank coordinate "
+                "are excluded. Power BI can sample dense plots; verify point coverage against Tableau."))
 
         # Dual-axis combo: when a chart layout's measures split into a column-family group and a
         # line-family group (each measure's mark read from its own dual-axis pane), re-route to a
@@ -6272,6 +6313,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "table_calc_filters": _tc_filters,
         "swap_controls": swap_controls,
         "fidelity_note": fidelity_note,
+        "raw_scatter": raw_scatter,
         "combo_split": combo_split,
         # Tableau's overlapping-bar ("lipstick") idiom: two same-family measures on ONE synchronized
         # axis. Recorded here because the emitter only ever sees this dict.
@@ -8091,9 +8133,7 @@ def _unsynthesize_table_aggregations(ws):
     for bucket in buckets:
         for f in bucket:
             if isinstance(f, dict) and f.get("synthesized_agg"):
-                f["aggregation"] = None
-                f["binding"] = "column"
-                f.pop("synthesized_agg", None)
+                _use_raw_value(f)
 
 
 def _build_query_state(ws, model_table, field_map, warnings):
@@ -13172,6 +13212,39 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
     return {"filters": containers} if containers else None
 
 
+def _with_raw_scatter_filters(ws, state, visual_name, applied=None):
+    """Exclude blank coordinates using the emitted axis bindings, not the Tableau captions."""
+    if not ws.get("raw_scatter"):
+        return applied
+    containers = list((applied or {}).get("filters", ()))
+    seen = set()
+    for role in ("X", "Y"):
+        (projection,) = state[role]["projections"]
+        field = projection["field"]
+        column = field["Column"]
+        entity, prop = column["Expression"]["SourceRef"]["Entity"], column["Property"]
+        key = (entity, prop)
+        if key in seen:
+            continue
+        seen.add(key)
+        existing = next((i for i, c in enumerate(containers) if c["field"] == field), None)
+        # Strict membership keeps numeric zero. Compose a fixed filter on the same field into
+        # its existing card; dashboard and standalone slicer-owned selections stay separate.
+        col = _filter_column_ref(entity, prop, source=_FILTER_SOURCE_ALIAS)
+        nonblank = {"Not": {"Expression": {"In": {
+            "Expressions": [col], "Values": [[{"Literal": {"Value": "null"}}]],
+        }}}}
+        name = _sanitize(f"{visual_name}-scatter-nonblank-{role}")
+        if existing is None:
+            containers.append(_filter_container(entity, prop, nonblank, name, ftype="Categorical"))
+        else:
+            container = containers[existing] = copy.deepcopy(containers[existing])
+            container["name"] = name
+            where = container["filter"]["Where"][0]
+            where["Condition"] = {"And": {"Left": where["Condition"], "Right": nonblank}}
+    return {"filters": containers}
+
+
 def _applied_selection_is_bindable(f):
     """Whether an applied selection has a literal that is type-safe against the rebuilt column.
 
@@ -15012,11 +15085,12 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             label_objects, dl_fact = _data_labels(ws, ws["visual_type"], warnings)
             legend_objects, lg_fact = _legend_objects(
                 ws, zone, db.get("legend_zones"), ws["visual_type"])
+            applied_fc = _applied_filter_config_for(
+                ws, _surfaced_filter_keys(ir.get("worksheets") or [], db),
+                model_table, field_map, warnings)
             flag_fc = _merge_filter_configs(
                 _flag_filter_config_for(ir, ws["name"]),
-                _applied_filter_config_for(
-                    ws, _surfaced_filter_keys(ir.get("worksheets") or [], db),
-                    model_table, field_map, warnings))
+                _with_raw_scatter_filters(ws, state, vname, applied_fc))
             shape_objects = None
             # Every map is an azureMap now (shapeMap rendered blank; Bing map/filledMap are
             # deprecated and pop a modal in Desktop). Its whole appearance -- basemap style, the
@@ -15335,7 +15409,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         main = _visual_json(
             vname, vtype, pos, state,
             sort_def,
-            filter_config=flag_fc,
+            filter_config=(_merge_filter_configs(flag_fc, _with_raw_scatter_filters(ws, state, vname))
+                           if ws.get("raw_scatter") else flag_fc),
             title=spark_title, title_style=ws.get("title_style"),
             show_title=show_title,
             axis_titles=ws.get("axis_titles"),

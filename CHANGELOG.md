@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.381.0` -> `2.382.0`): preserve raw coordinate pairs on plain
+  Circle scatter plots (#197).** Put one unaggregated numeric column on each native scatter
+  axis rather than summing them into a card. Exclude blank coordinates without dropping real
+  zeroes; no hidden key or model change is needed. Authored aggregations and existing grouped
+  scatters are unchanged. The migration warning calls out Power BI's dense-plot sampling.
+
 - **`tableau-migration` (skill `2.380.0` -> `2.381.0`): shorten the workbook model folder when
   that alone clears Power BI Desktop path limits (#194).** On Windows, the converter checks
   Desktop's Open and model Save path budgets separately. It can bind the report to a shorter

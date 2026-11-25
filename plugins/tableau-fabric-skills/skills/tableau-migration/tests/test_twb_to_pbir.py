@@ -2879,6 +2879,100 @@ def test_scatter_layout_without_dimension_falls_back_to_card():
     assert parse_twb(_workbook(ws))["worksheets"][0]["visual_type"] == "card"
 
 
+def _raw_scatter_sheet(rows="[federated.abc].[none:Profit:qk]",
+                       cols="[federated.abc].[none:Sales:qk]", encodings=""):
+    raw_instances = "".join(
+        f"<column-instance column='[{name}]' derivation='None' name='[none:{name}:qk]' "
+        "pivot='key' type='quantitative' />" for name in ("Sales", "Profit")
+    )
+    return _worksheet("Raw Scatter", "Circle", rows, cols,
+                      deps_extra=_INST + raw_instances, encodings=encodings,
+                      filters="<aggregation value='false' />")
+
+
+def test_scatter_with_two_raw_numeric_axes_and_no_detail_uses_columns():
+    ir = parse_twb(_workbook(_raw_scatter_sheet()))
+    (vis,) = _visual_parts(emit_pbir(
+        ir, model_table="Fact",
+        field_map={"Sales": {"entity": "Fact", "property": "sales_amount"}})).values()
+    assert vis["visual"]["visualType"] == "scatterChart"
+    state = _query_state(vis)
+    assert set(state) == {"X", "Y"}
+    for role, prop in (("X", "sales_amount"), ("Y", "Profit")):
+        (projection,) = state[role]["projections"]
+        assert set(projection["field"]) == {"Column"}
+        assert projection["field"]["Column"]["Property"] == prop
+    filters = {f["field"]["Column"]["Property"]: f for f in vis["filterConfig"]["filters"]}
+    assert set(filters) == {"sales_amount", "Profit"}
+    assert filters["sales_amount"]["field"] == state["X"]["projections"][0]["field"]
+    assert filters["sales_amount"]["filter"]["From"][0]["Entity"] == "Fact"
+    for prop, container in filters.items():
+        query = container["filter"]
+        expr = query["Where"][0]["Condition"]["Not"]["Expression"]["In"]
+        (col,) = expr["Expressions"]
+        assert col["Column"]["Property"] == prop
+        assert col["Column"]["Expression"]["SourceRef"]["Source"] == query["From"][0]["Name"]
+        assert expr["Values"] == [[{"Literal": {"Value": "null"}}]]
+    assert not any("rebuilt as SUM" in w["reason"] for w in ir["warnings"])
+    assert any("Power BI can sample dense plots" in w["reason"] for w in ir["warnings"])
+
+
+def test_raw_scatter_does_not_change_an_authored_sum_or_existing_detail_grain():
+    authored = parse_twb(_workbook(_raw_scatter_sheet(rows="[federated.abc].[sum:Profit:qk]")))
+    (card,) = _visual_parts(emit_pbir(authored)).values()
+    assert card["visual"]["visualType"] == "multiRowCard"
+    assert any("rebuilt as SUM" in w["reason"] for w in authored["warnings"])
+
+    detail = parse_twb(_workbook(_raw_scatter_sheet(
+        encodings="<encodings><lod column='[federated.abc].[none:Category:nk]' /></encodings>")))
+    (scatter,) = _visual_parts(emit_pbir(detail)).values()
+    state = _query_state(scatter)
+    assert state["Category"]["projections"][0]["field"]["Column"]["Property"] == "Category"
+    for role in ("X", "Y"):
+        assert state[role]["projections"][0]["field"]["Aggregation"]["Function"] == 0
+
+
+@pytest.mark.parametrize("location", ["standalone", "dashboard-fixed", "dashboard-slicer"])
+def test_raw_scatter_excludes_blanks_without_pinning_slicer_ranges(location):
+    sheet = _raw_scatter_sheet().replace(
+        "</view>",
+        "<filter class='quantitative' column='[federated.abc].[none:Sales:qk]'>"
+        "<min>10</min><max>500</max></filter></view>")
+    dashboards = ""
+    if location != "standalone":
+        card = ("<zone name='Raw Scatter' param='[federated.abc].[none:Sales:qk]' "
+                "type-v2='filter' h='12000' w='20000' x='75000' y='10000' id='3' />"
+                if location == "dashboard-slicer" else "")
+        dashboards = "".join(
+            f"<dashboard name='Scatter Board {i}'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            "<zone name='Raw Scatter' h='90000' w='65000' x='5000' y='5000' id='2' />"
+            + card + "</zone></zones></dashboard>" for i in (1, 2))
+    visuals = _visual_parts(emit_pbir(parse_twb(_workbook(sheet, dashboards))))
+    charts = [v for v in visuals.values() if v["visual"]["visualType"] == "scatterChart"]
+    pages = 2 if dashboards else 1
+    assert len(charts) == pages
+    assert len({f["name"] for v in charts for f in v["filterConfig"]["filters"]}) == 2 * pages
+    chart = charts[0]
+    filters = {f["field"]["Column"]["Property"]: f for f in chart["filterConfig"]["filters"]}
+    assert len(chart["filterConfig"]["filters"]) == 2
+    assert set(filters) == {"Sales_Amount", "Profit"}
+    condition = filters["Sales_Amount"]["filter"]["Where"][0]["Condition"]
+    slicers = [v for v in visuals.values() if v["visual"]["visualType"] == "slicer"]
+    if location == "dashboard-fixed":
+        assert not slicers
+        bounds = condition["And"]["Left"]["And"]
+        nonblank = condition["And"]["Right"]
+    else:
+        assert len(slicers) == pages
+        (slicer_filter,) = slicers[0]["filterConfig"]["filters"]
+        bounds = slicer_filter["filter"]["Where"][0]["Condition"]["And"]
+        nonblank = condition
+    assert bounds["Left"]["Comparison"]["Right"]["Literal"]["Value"] == "10L"
+    assert bounds["Right"]["Comparison"]["Right"]["Literal"]["Value"] == "500L"
+    assert nonblank["Not"]["Expression"]["In"]["Values"] == [[{"Literal": {"Value": "null"}}]]
+
+
 def test_scatter_size_measure_already_on_axis_is_not_double_bound():
     enc = ("<encodings>"
            "<lod column='[federated.abc].[none:Category:nk]' />"
