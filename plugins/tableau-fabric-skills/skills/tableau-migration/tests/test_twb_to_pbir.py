@@ -5377,6 +5377,35 @@ def test_custom_category_axis_title_emitted_on_objects():
     assert "valueAxis" not in _axis_objects_of(res)
 
 
+@pytest.mark.parametrize("role,override,axis_type,title", [
+    ("ok", None, "'Categorical'", "'Product Number'"),
+    ("nk", "Catalog ID", "'Categorical'", "'Catalog ID'"),
+    ("ok", "", "'Categorical'", None),
+    ("qk", None, "'Scalar'", None),
+])
+def test_integer_category_uses_tableau_continuity_and_caption(role, override, axis_type, title):
+    field = ("<column caption='Product Number' datatype='integer' name='[product_id]' "
+             "role='dimension' type='ordinal' />")
+    pill = (f"<column-instance column='[product_id]' derivation='None' "
+            f"name='[none:product_id:{role}]' pivot='key' type='ordinal' />")
+    style = (_axis_style(f"<format attr='title' scope='cols' value='{override}' />")
+             if override is not None else "")
+    ws = _worksheet("Sales by Product ID", "Bar", rows="[federated.abc].[sum:Sales:qk]",
+                    cols=f"[federated.abc].[none:product_id:{role}]",
+                    deps_extra=_INST + field + pill, style=style)
+    res = migrate_twb_to_pbir(
+        _workbook(ws), model_table="Orders",
+        field_map={"Product Number": {"entity": "Orders", "property": "product_id"}})
+    props = _axis_objects_of(res)["categoryAxis"][0]["properties"]
+    assert props["axisType"]["expr"]["Literal"]["Value"] == axis_type
+    assert props.get("titleText", {}).get("expr", {}).get("Literal", {}).get("Value") == title
+    if override == "":
+        assert props["showAxisTitle"]["expr"]["Literal"]["Value"] == "false"
+    [cat] = _query_state(_only_visual(res))["Category"]["projections"]
+    assert cat["field"] == {"Column": {"Expression": {"SourceRef": {"Entity": "Orders"}},
+                                      "Property": "product_id"}}
+
+
 def test_custom_value_axis_title_emitted_on_objects():
     # the measure shelf (rows on a column chart) drives the valueAxis title.
     style = _axis_style("<format attr='title' scope='rows' "

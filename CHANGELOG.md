@@ -12,6 +12,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.378.0` -> `2.379.0`): keep discrete integer dimensions
+  categorical without changing their type (#198).** Confirmed nominal and ordinal integer
+  dimensions default to no summarization or thousands separators. A sole discrete integer
+  category uses a categorical axis and the Tableau caption unless the author overrides or hides
+  the title. Explicit supported number formats are kept; leading zeros are not guessed.
+
 ### Added
 
 - **`tableau-migration` (skill `2.377.0` -> `2.378.0`): retain otherwise empty dashboards when

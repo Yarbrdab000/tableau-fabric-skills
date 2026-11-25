@@ -8826,15 +8826,18 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             {i: styles[i].get("transparency") for i in group},
             {i: styles[i].get("size") for i in group}) if band_overlay else None)
         k_title = title if (k == 0 and show_title) else None
+        cat_caption = _integer_category_caption(ws, sub_state, model_table, field_map)
+        cat_title = (ws.get("axis_titles") or {}).get("categoryAxis") if cat_caption else None
         visuals.append(_visual_json(
             vname_k, vtype, pos, sub_state, sub_sort,
             title=k_title, show_title=bool(k_title),
+            axis_titles={"categoryAxis": cat_title} if cat_title and cat_shown else None,
             label_objects=label_objects, data_point_objects=data_point_objects,
             extra_objects=extra, container_fill=ws.get("canvas_fill"),
             lipstick_overlap=band_overlay,
             lipstick_series_colors=band_colors,
             lipstick_series_transparency=band_transp,
-            continuous_axis=ws.get("continuous_axis")))
+            continuous_axis=ws.get("continuous_axis"), categorical_axis_caption=cat_caption))
         rec = _candidate_record(page_name, vname_k, ws, vtype, sub_state, pos,
                                 page_display=page_display,
                                 model_table=model_table, field_map=field_map)
@@ -9381,6 +9384,25 @@ def _sort_definition(ws, state, model_table, field_map):
         return None
     return {"sort": [{"field": expr, "direction": sort["direction"]}],
             "isDefaultSort": False}
+
+
+def _integer_category_caption(ws, state, model_table, field_map):
+    """Use the source pill only when it is the chart's sole emitted Category column."""
+    if ws["visual_type"] not in _AXIS_TITLE_TYPES:
+        return None
+    cats = (state.get("Category") or {}).get("projections") or []
+    if len(cats) != 1 or "Column" not in cats[0]["field"]:
+        return None
+    sources = [f for f in _dedupe(ws["rows"] + ws["cols"])
+               if f.get("kind") == "category"
+               and _field_expression(f, model_table, field_map)[0] == cats[0]["field"]]
+    if len(sources) != 1:
+        return None
+    field = sources[0]
+    if (field.get("role") == "dimension" and field.get("datatype") == "integer"
+            and not field.get("is_calc") and _pill_role_code(field) in ("ok", "nk")):
+        return field["caption"]
+    return None
 
 
 def _axis_objects(axis_titles, axis_hidden=None):
@@ -12442,7 +12464,7 @@ _LEGEND_MEASURE_LIMIT_VTYPES = (
 )
 
 
-def _suppress_zoom_sliders(visual, vtype, continuous_axis=False):
+def _suppress_zoom_sliders(visual, vtype, continuous_axis=False, categorical_axis_caption=None):
     """Turn OFF the scrollbar Power BI puts under and beside a busy cartesian chart.
 
     A Tableau worksheet draws EVERY mark in its pane: the axis compresses until they all fit, and
@@ -12472,6 +12494,8 @@ def _suppress_zoom_sliders(visual, vtype, continuous_axis=False):
     type is a QUOTED string ``'Scalar'``.
 
     ``setdefault`` throughout, so a mark rule that deliberately set one of these earlier keeps it.
+    A proven discrete integer category explicitly requests ``'Categorical'`` because Power BI
+    otherwise defaults a numeric column to a scalar axis.
     """
     if vtype not in _ZOOM_SLIDER_VTYPES:
         return
@@ -12486,7 +12510,15 @@ def _suppress_zoom_sliders(visual, vtype, continuous_axis=False):
     objs.setdefault("categoryAxis", [{"properties": {}}])
     ca = objs["categoryAxis"][0]["properties"]
     ca.setdefault("preferredCategoryWidth", {"expr": {"Literal": {"Value": "1D"}}})
-    if continuous_axis:
+    if categorical_axis_caption is not None:
+        ca.setdefault("axisType", {"expr": {"Literal": {"Value": "'Categorical'"}}})
+        cat = visual["query"]["queryState"]["Category"]["projections"][0]
+        if (categorical_axis_caption and categorical_axis_caption != cat["nativeQueryRef"]
+                and ca.get("show") != _bool_literal(False)
+                and "titleText" not in ca and "showAxisTitle" not in ca):
+            title_objects = _axis_objects({"categoryAxis": {"text": categorical_axis_caption}})
+            ca.update(title_objects["categoryAxis"][0]["properties"])
+    elif continuous_axis:
         ca.setdefault("axisType", {"expr": {"Literal": {"Value": "'Scalar'"}}})
 
 
@@ -12508,7 +12540,7 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
                  slicer_mode=None, font_objects=None, extra_objects=None,
                  show_title=None, container_fill=None, continuous_axis=False,
                  lipstick_overlap=False, lipstick_series_colors=None,
-                 lipstick_series_transparency=None):
+                 lipstick_series_transparency=None, categorical_axis_caption=None):
     # Power BI refuses a Legend alongside several measures and renders an error tile instead of a
     # chart. Enforced HERE so every emit path is covered by construction rather than by each
     # caller remembering.
@@ -12734,7 +12766,8 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
     # Power BI shows a zoom slider (a scrollbar) by default on a busy cartesian axis; Tableau has
     # no such control, so a faithful rebuild turns it off. Applied LAST so it composes with every
     # objects block assembled above.
-    _suppress_zoom_sliders(visual, vtype, continuous_axis=continuous_axis)
+    _suppress_zoom_sliders(visual, vtype, continuous_axis=continuous_axis,
+                           categorical_axis_caption=categorical_axis_caption)
     # Small-multiples visuals need a newer schema (see SCHEMA_VISUAL_SM): Desktop drops a
     # SmallMultiple role on the legacy 1.0.0 stamp. The bump is gated to exactly those visuals so the
     # verified non-trellis gates keep their proven 1.0.0 stamp.
@@ -15036,6 +15069,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 show_title=show_title,
                 axis_titles=ws.get("axis_titles"),
                 continuous_axis=ws.get("continuous_axis"),
+                categorical_axis_caption=_integer_category_caption(ws, state, model_table, field_map),
                 axis_hidden=ws.get("axis_hidden"),
                 value_objects=value_objects, data_point_objects=data_point_objects,
                 label_objects=label_objects, legend_objects=legend_objects,
@@ -15306,6 +15340,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             show_title=show_title,
             axis_titles=ws.get("axis_titles"),
             continuous_axis=ws.get("continuous_axis"),
+            categorical_axis_caption=_integer_category_caption(ws, state, model_table, field_map),
             axis_hidden=ws.get("axis_hidden"),
             value_objects=value_objects, data_point_objects=data_point_objects,
             label_objects=label_objects, shape_objects=shape_objects,

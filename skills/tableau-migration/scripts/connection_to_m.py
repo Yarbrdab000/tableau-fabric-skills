@@ -830,6 +830,7 @@ def _columns_by_parent(datasource):
     seen = {}  # (parent, model_name) -> col dict already emitted, for twin-record dedup
     fmt_by_physical = _default_formats_by_physical(datasource)
     geo_by_physical = _geo_categories_by_physical(datasource)
+    integer_dims = _integer_dimensions_by_physical(datasource)
     for rec in _findall_local(datasource, "metadata-record"):
         if (rec.get("class") or "").lower() != "column":
             continue
@@ -859,6 +860,10 @@ def _columns_by_parent(datasource):
             except (TypeError, ValueError):
                 pass
         fmt = fmt_by_physical.get((parent, model_name))
+        identity = (_strip_oid_hash(parent), model_name)
+        if tmdl_type == "int64" and identity in integer_dims:
+            col["summarize_by"] = "none"
+            fmt = fmt or integer_dims[identity] or "0"
         if fmt:
             col["format_string"] = fmt
         cat = geo_by_physical.get((parent, model_name))
@@ -904,6 +909,36 @@ def _lid_to_physical(datasource):
             if key and table and col:
                 out.setdefault(key, set()).add((_strip_oid_hash(table), clean_col(col)))
     return out
+
+
+def _integer_dimensions_by_physical(datasource):
+    """Identify physical integer dimensions and their optional authored format."""
+    bridge = _lid_to_physical(datasource)
+    metadata = _metadata_identity_index(datasource)
+    dimensions, other_roles = {}, set()
+    for col in _children_local(datasource, "column"):
+        role = col.get("role")
+        if not role or _children_local(col, "calculation"):
+            continue
+        lid = _strip_brackets((col.get("name") or "").strip())
+        identities = bridge.get(lid)
+        if identities is None and lid in metadata:
+            parent, name = metadata[lid]
+            identities = {(_strip_oid_hash(parent), name)}
+        if not identities:
+            continue
+        if (len(identities) != 1 or role != "dimension"
+                or col.get("type") not in ("nominal", "ordinal")):
+            other_roles.update(identities)
+            continue
+        ident = next(iter(identities))
+        formats = dimensions.setdefault(ident, set())
+        fmt = tableau_default_format_to_pbi(col.get("default-format"))
+        if fmt:
+            formats.add(fmt)
+    # A physical column shared with another role cannot inherit just one declaration's defaults.
+    return {ident: next(iter(formats)) if len(formats) == 1 else None
+            for ident, formats in dimensions.items() if ident not in other_roles}
 
 
 def _hidden_physical_columns(datasource):
@@ -4176,7 +4211,8 @@ def emit_table_tmdl_m(relation, descriptor, mode):
     table_display = relation.get("name") or relation.get("item") or "Table"
     columns_tmdl = ""
     for c in cols:
-        summarize = "sum" if c["tmdl_type"] in ("int64", "double", "decimal") else "none"
+        summarize = c.get("summarize_by") or (
+            "sum" if c["tmdl_type"] in ("int64", "double", "decimal") else "none")
         # Bind each model column to its RAW remote source name via sourceColumn (declarative, in
         # TMDL) rather than renaming in the M partition. The model column NAME stays underscored
         # (clean_col) so DAX / visual bindings are unaffected; only the source-side binding is the

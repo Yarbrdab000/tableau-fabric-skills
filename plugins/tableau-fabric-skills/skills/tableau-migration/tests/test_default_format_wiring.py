@@ -141,11 +141,12 @@ def test_emit_table_tmdl_m_applies_decoded_default_format():
     assert "formatString: #,0\n" not in tmdl                    # POSTAL floor overridden
 
 
-def test_emit_table_tmdl_m_unchanged_without_default_format():
-    # Never-regress: with the codes stripped, every column keeps its type-derived floor.
+def test_emit_table_tmdl_m_uses_role_and_type_defaults_without_authored_format():
     d = parse_tds(_STRIPPED)
     tmdl = emit_table_tmdl_m(_orders_relation(d), d, "DirectQuery")
     assert '"$"' not in tmdl                       # no currency override leaked in
     assert "formatString: 00000" not in tmdl       # no zero-pad override
     assert "formatString: #,0.00\n" in tmdl        # SALES keeps its double-sum floor
-    assert "formatString: #,0\n" in tmdl           # POSTAL keeps its int64 floor
+    postal = tmdl.split("\tcolumn POSTAL\n", 1)[1].split("\n\tpartition ", 1)[0]
+    assert "formatString: 0\n" in postal          # no inferred padding or thousands separators
+    assert "summarizeBy: none\n" in postal

@@ -157,6 +157,13 @@ column/line/area). A shelf with a mixed or empty role is skipped, and non-cartes
 (matrix/pie/scatter/maps) ignore axis titles entirely (warn-never-wrong: never guess which axis a
 title belongs to). Title font/colour/size styling is a Tier-2 concern and is not reproduced.
 
+For a single unaggregated integer dimension on a discrete category axis, the rebuild explicitly
+selects `Categorical` and uses the source caption instead of the physical column name. Authored
+axis titles and hidden headers still win. In Import/DirectQuery models, a physical `int64` field
+identified as a nominal or ordinal dimension defaults to **Don't summarize** and no digit grouping.
+An explicit supported format is preserved; leading zeros are not inferred from a field name or
+from the raw values.
+
 ### Scatter / card / pie role mapping
 
 - **Scatter** (`scatterChart`): the measure on **columns** → `X`, the measure on **rows** → `Y`,
