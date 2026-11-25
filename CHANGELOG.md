@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.373.0` -> `2.374.0`): stop before shipping a PBIP whose table
+  uses Desktop's reserved `Measures` name (#199).** The writer checks actual table declarations
+  before writing a project and names the source relation to rename; it does not silently rebind
+  DAX or change source navigation. The model's additive `desktop_table_names_supported` check
+  discloses the same limitation. `_Measures`, table filenames, and model/project display names
+  are not mistaken for the reserved table. Model-only output remains available.
+
 - **`tableau-migration` (skill `2.372.0` -> `2.373.0`): disambiguate hierarchy names that collide
   with columns on their host table (#200).** The enrichment writer checks the actual emitted
   table's columns and hierarchies case-insensitively before adding a drill path. A collision

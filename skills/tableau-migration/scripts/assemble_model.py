@@ -5886,6 +5886,16 @@ def write_local_pbip(parts, dest_dir, *, model_name, report_name=None, report_pa
     """
     import json
     import os
+    try:
+        from .openability_gate import unsupported_desktop_table_names
+    except ImportError:
+        from openability_gate import unsupported_desktop_table_names
+    unsupported_tables = unsupported_desktop_table_names(parts)
+    if unsupported_tables:
+        raise ValueError(
+            "Power BI Desktop rejects unsupported table name(s) %s; rename the source "
+            "relation (for example to 'Metrics') before requesting a local PBIP. "
+            "The PBIP was not written." % ", ".join(repr(t) for t in unsupported_tables))
     report_name = report_name or model_name
     project_name = project_name or model_name
     write_model_folder(parts, os.path.join(dest_dir, f"{model_name}.SemanticModel"))

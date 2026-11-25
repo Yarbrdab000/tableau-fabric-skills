@@ -3153,6 +3153,19 @@ def test_rerun_clears_stale_semantic_model(fixtures_dir, tmp_path):
 
 
 # -- CLI ----------------------------------------------------------------------
+def test_cli_stops_before_shipping_a_reserved_table_pbip(tmp_path):
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "ReservedTable.tds").write_text(
+        WIDGET_SALES_TDS.replace("Sales", "Measures"), encoding="utf-8")
+    out = tmp_path / "out"
+
+    with pytest.raises(ValueError, match="Power BI Desktop.*Measures.*rename"):
+        me.main(["-i", str(source), "-o", str(out)])
+
+    assert not list(out.rglob("*.pbip"))
+
+
 @pytest.mark.parametrize("caption", ["Base Metric", "Base Metric&#32;", "&#32;Base Metric"])
 def test_cli_calc_dependency_uses_the_emitted_measure_name(tmp_path, caption):
     source = tmp_path / "in"

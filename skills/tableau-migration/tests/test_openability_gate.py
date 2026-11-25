@@ -68,6 +68,19 @@ def test_clean_model_is_open():
     assert "typed_columns_in_header" not in verdict["checks"]
 
 
+def test_reserved_desktop_table_name_is_disclosed_on_the_model():
+    parts = _clean_parts()
+    parts["definition/tables/Orders.tmdl"] = parts["definition/tables/Orders.tmdl"].replace(
+        "'Orders'", "'Measures'")
+    verdict = check_model_openability(parts)
+    bad = [i for i in verdict["issues"] if i["check"] == "desktop_table_names_supported"]
+    assert verdict["ok"] is False
+    assert len(bad) == 1
+    assert bad[0]["table"] == "Measures"
+    assert "Power BI Desktop" in bad[0]["detail"]
+    assert "rename" in bad[0]["detail"]
+
+
 # -- M parameter reachability (issue #91) -----------------------------------------------------
 
 def _parts_with_partition(source_m, expressions=None):

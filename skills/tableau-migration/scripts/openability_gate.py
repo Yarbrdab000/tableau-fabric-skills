@@ -24,6 +24,7 @@ Checks (each conservative / warn-never-wrong -- a check only fails on a genuine 
                                These are the exact defects that have left a model unopenable in TOM.
 * ``no_duplicate_columns``  -- no table declares the same ``column`` name twice (a duplicate makes the
                                table object invalid).
+* ``desktop_table_names_supported`` -- no table uses Desktop's reserved ``Measures`` name.
 * ``typed_columns_declared``-- every column named in an M ``Table.TransformColumnTypes(...)`` is
                                declared as a column in that same table (by ``sourceColumn`` or display
                                name) -- so the M step and the column set agree.
@@ -128,6 +129,18 @@ def _unquote(token):
 def _table_name(text):
     m = _TABLE_DECL_RE.search(text)
     return _unquote(m.group("name")) if m else None
+
+
+def unsupported_desktop_table_names(parts):
+    """Read actual table declarations, not filenames or model/project display names."""
+    names = []
+    for path, text in parts.items():
+        if not _TABLE_PART_RE.fullmatch(path):
+            continue
+        name = _table_name(text)
+        if name and name.casefold() == "measures":
+            names.append(name)
+    return names
 
 
 def _declared_columns(text):
@@ -540,6 +553,14 @@ def check_model_openability(parts, flatfile_headers=None, expected_endpoints=Non
     parts = parts or {}
     flatfile_headers = flatfile_headers or {}
     issues = []
+    unsupported_tables = unsupported_desktop_table_names(parts)
+    for table in unsupported_tables:
+        issues.append({
+            "check": "desktop_table_names_supported",
+            "table": table,
+            "detail": ("Power BI Desktop rejects table name %r; rename the source relation "
+                       "(for example to 'Metrics') before requesting a local PBIP" % table),
+        })
 
     wellformed = True
     for path in sorted(parts):
@@ -1020,6 +1041,7 @@ def check_model_openability(parts, flatfile_headers=None, expected_endpoints=Non
 
     checks = {
         "tmdl_wellformed": wellformed,
+        "desktop_table_names_supported": not unsupported_tables,
         "no_duplicate_columns": no_dupes,
         "typed_columns_declared": typed_declared,
         "m_parameters_defined": params_ok,
