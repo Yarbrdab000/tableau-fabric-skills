@@ -3153,6 +3153,29 @@ def test_rerun_clears_stale_semantic_model(fixtures_dir, tmp_path):
 
 
 # -- CLI ----------------------------------------------------------------------
+@pytest.mark.parametrize("caption", ["Base Metric", "Base Metric&#32;", "&#32;Base Metric"])
+def test_cli_calc_dependency_uses_the_emitted_measure_name(tmp_path, caption):
+    source = tmp_path / "in"
+    source.mkdir()
+    tds = WIDGET_SALES_TDS.replace("caption='Total Amount'", f"caption='{caption}'")
+    tds = tds.replace("</datasource>", """
+  <column caption='Dependent Metric' datatype='real' name='[Calculation_Dependent]' role='measure'>
+    <calculation class='tableau' formula='[Calculation_001] + 1' />
+  </column>
+</datasource>""")
+    (source / "WhitespaceMetric.tds").write_text(tds, encoding="utf-8")
+    out = tmp_path / "out"
+
+    assert me.main(["-i", str(source), "-o", str(out)]) == 0
+    tables = list(out.rglob("_Measures.tmdl"))
+    assert len(tables) == 2, "check both the canonical model and the openable PBIP copy"
+    for path in tables:
+        text = path.read_text(encoding="utf-8-sig")
+        assert "measure 'Base Metric' = SUM('Sales'[Amount])" in text
+        assert "measure 'Dependent Metric' = [Base Metric] + 1" in text
+        assert "[Base Metric ]" not in text
+
+
 def test_cli_main_runs_offline(fixtures_dir, tmp_path, capsys):
     out = str(tmp_path / "b")
     rc = me.main(["-i", fixtures_dir, "-o", out])

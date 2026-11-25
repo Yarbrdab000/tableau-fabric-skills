@@ -1363,7 +1363,7 @@ def dax_safe_measure_name(name):
     import: the report layer does not depend on the model layer. ``test_report_and_model_agree_on_
     dax_safe_measure_names`` asserts the two implementations agree, so they cannot drift.
     """
-    text = str(name or "")
+    text = str(name or "").strip()
     if "[" not in text and "]" not in text:
         return text
     cleaned = " ".join(text.replace("[", "").replace("]", "").split())

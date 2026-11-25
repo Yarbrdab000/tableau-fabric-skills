@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.371.0` -> `2.372.0`): trim calculation measure names consistently
+  in declarations, dependent DAX, and report bindings (#201).** A trailing-space Tableau caption
+  already emitted a trimmed declaration but seeded an untrimmed cross-calculation reference.
+  Both model/report naming rules now trim outer whitespace before their bracket-removal path.
+  Canonical CLI regressions inspect both model copies, with leading-space, trailing-space and
+  exact-name controls; interior caption whitespace is unchanged.
+
 - **`tableau-migration` (skill `2.370.0` → `2.371.0`): a Visual Calculation now walks an axis the
   visual actually groups on, instead of a hardcoded `ROWS`.**
 

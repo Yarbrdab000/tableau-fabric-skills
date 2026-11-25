@@ -152,9 +152,10 @@ def dax_safe_measure_name(name):
     what a person would have called it anyway, whereas swapping in parentheses keeps the noise
     without the meaning. Stripping can make two distinct names collide, which is safe here because
     the emitter already de-duplicates measure names (see ``_gen_measure``). The original is always
-    preserved verbatim on the ``TableauFormula`` annotation, so nothing is lost.
+    preserved verbatim on the ``TableauFormula`` annotation, so nothing is lost. Trim outer
+    whitespace on every path, matching the emitted declaration and all dependent references.
     """
-    text = str(name or "")
+    text = str(name or "").strip()
     if "[" not in text and "]" not in text:
         return text
     cleaned = text.replace("[", "").replace("]", "")
