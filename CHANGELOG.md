@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.372.0` -> `2.373.0`): disambiguate hierarchy names that collide
+  with columns on their host table (#200).** The enrichment writer checks the actual emitted
+  table's columns and hierarchies case-insensitively before adding a drill path. A collision
+  gets a `Hierarchy` suffix (numbered when occupied), while its original name is retained in
+  `TableauHierarchyName`. The column identities and ordered level bindings do not change.
+
 - **`tableau-migration` (skill `2.371.0` -> `2.372.0`): trim calculation measure names consistently
   in declarations, dependent DAX, and report bindings (#201).** A trailing-space Tableau caption
   already emitted a trimmed declaration but seeded an untrimmed cross-calculation reference.

@@ -153,6 +153,42 @@ def test_hierarchy_skipped_when_levels_span_two_tables():
     assert "more than one table" in out["report"]["hierarchies"]["skipped"][0]["reason"]
 
 
+@pytest.mark.parametrize("name, emitted", [
+    ("Sales", "Sales Hierarchy"),
+    ("sales", "sales Hierarchy"),
+    ("Sales Drill", "Sales Drill"),
+])
+def test_hierarchy_name_cannot_collide_with_a_column(name, emitted):
+    tds = PLAIN_TDS.replace("</datasource>", f"""
+  <drill-paths><drill-path name='{name}'><field>[Sales]</field></drill-path></drill-paths>
+</datasource>""")
+    result = migrate_tds_to_semantic_model(tds, model_name="Collision")
+    table = result["parts"]["definition/tables/Orders.tmdl"]
+    assert f"\thierarchy {T.q(emitted)}\n" in table
+    assert "\tcolumn Sales\n" in table
+    assert "\t\t\tcolumn: Sales\n" in table
+    if name != emitted:
+        assert f"\t\tannotation TableauHierarchyName = {name}\n" in table
+
+
+def test_hierarchy_suffix_avoids_existing_columns_and_hierarchies():
+    table = """table Trips
+\tcolumn Route
+\t\tdataType: string
+\tcolumn 'Route Hierarchy'
+\t\tdataType: string
+\thierarchy 'Route Hierarchy 2'
+\t\tlevel Route
+\t\t\tcolumn: Route
+\tpartition Trips = m
+"""
+    hierarchy = {"name": "Route", "levels": [("Route", "Route")]}
+    result = T.enrich_table_tmdl(table, hierarchies=[hierarchy])
+    assert "\thierarchy 'Route Hierarchy 3'\n" in result
+    assert "\t\tannotation TableauHierarchyName = Route\n" in result
+    assert hierarchy["name"] == "Route", "the caller's source descriptor must not be mutated"
+
+
 # -- display folders -----------------------------------------------------------
 def test_display_folder_on_columns_and_measures(enriched):
     orders = enriched["parts"]["definition/tables/Orders.tmdl"]
