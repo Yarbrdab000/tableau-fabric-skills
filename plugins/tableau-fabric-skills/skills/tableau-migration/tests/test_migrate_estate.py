@@ -2664,6 +2664,52 @@ def test_bound_rebuild_attributes_lint_to_its_own_emitted_visual(tmp_path):
     assert "`rebuilt` describes emission, not a Power BI Desktop render." in summary
 
 
+def test_bound_lint_discloses_the_bad_copy_of_a_repeated_worksheet(tmp_path):
+    import twb_to_pbir
+
+    twb = SUPERSTORE_DASHBOARD_TWB.replace("</dashboards>", """
+    <dashboard name='Detail'>
+      <size maxwidth='1200' maxheight='800' />
+      <zones><zone name='Sales by Category' x='0' y='0' w='100000' h='100000' /></zones>
+    </dashboard>
+  </dashboards>""")
+
+    def viz(text, name, **bindings):
+        result = twb_to_pbir.migrate_twb_to_pbir(text, report_name=name, **bindings)
+        if not bindings:
+            return result
+        for rec in result["candidate_records"]:
+            page = f"definition/pages/{rec['page']}"
+            if json.loads(result["parts"][f"{page}/page.json"])["displayName"] != "Detail":
+                continue
+            part = f"{page}/visuals/{rec['visual']}/visual.json"
+            doc = json.loads(result["parts"][part])
+            doc["visual"]["visualType"] = "invalidRepeatedVisualControl"
+            result["parts"][part] = json.dumps(doc)
+        return result
+
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(workbooks={"Sales": twb}), str(out), viz_stage=viz)
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [entry] = report["workbooks"]
+    project = out / entry["pbip_folder"]
+    pointer = json.loads(project.read_text(encoding="utf-8-sig"))
+    report_dir = project.parent / pointer["artifacts"][0]["report"]["path"]
+    visuals = {}
+    for part in report_dir.glob("definition/pages/*/visuals/*/visual.json"):
+        page = json.loads((part.parents[2] / "page.json").read_text(encoding="utf-8-sig"))
+        doc = json.loads(part.read_text(encoding="utf-8-sig"))
+        visuals.setdefault(page["displayName"], []).append(
+            (part.relative_to(report_dir).as_posix(), doc["visual"]["visualType"]))
+    [detail], [overview] = visuals["Detail"], visuals["Overview"]
+    assert detail[1] == "invalidRepeatedVisualControl"
+    assert overview[1] != detail[1]
+    [row] = [r for r in entry["viz_fidelity"] if r["worksheet"] == "Sales by Category"]
+    assert row["status"] == "rebuilt" and row["evidence"] == "lint_failed"
+    [finding] = row["lint_problems"]
+    assert finding.startswith(f"{detail[0]}: ") and "invalidRepeatedVisualControl" in finding
+
+
 def test_fidelity_tier_classifies_each_bucket():
     # empty: no faithful visual emitted (unsupported / no visual type), regardless of status.
     assert me._fidelity_tier("warned", None, "manual attention required: unsupported visual type") == "empty"
@@ -4373,6 +4419,50 @@ def test_param_slicers_from_workbook_resolves_direct_column_slicer():
     assert out == {"[Parameter 1]": {"table": "Orders", "column": "Region",
                                      "single_select": True, "caption": "Region Parameter",
                                      "selection_domain": "raw"}}
+
+
+@pytest.mark.parametrize("alias", ["Friendly category", None], ids=["aliased", "no-alias"])
+def test_bound_workbook_saves_parameter_selection_on_the_raw_column(tmp_path, alias):
+    alias_attr = f" alias='{alias}'" if alias else ""
+    aliases = (f"<aliases><alias key='&quot;CAT_A&quot;' value='{alias}' /></aliases>"
+               if alias else "")
+    twb = SUPERSTORE_DASHBOARD_TWB.replace(
+        "<datasources>", f"""<datasources>
+    <datasource hasconnection='false' inline='true' name='Parameters'>
+      <column caption='Category choice' name='[CategoryChoice]' datatype='string' role='measure'
+              type='nominal' param-domain-type='list' value='&quot;CAT_A&quot;'{alias_attr}>
+        <calculation class='tableau' formula='&quot;CAT_A&quot;' />
+        {aliases}
+        <members><member value='&quot;CAT_A&quot;'{alias_attr} />
+                 <member value='&quot;CAT_B&quot;' /></members>
+      </column>
+    </datasource>""", 1).replace(
+        "</connection>\n    </datasource>", """</connection>
+      <column caption='Chosen category' name='[ChosenCategory]' datatype='boolean'
+              role='dimension' type='nominal'>
+        <calculation class='tableau' formula='[Category] = [Parameters].[CategoryChoice]' />
+      </column>
+    </datasource>""", 1).replace(
+        "</zones>", """<zone id='9' type-v2='paramctrl' param='[Parameters].[CategoryChoice]'
+              mode='compact' x='75000' y='0' w='25000' h='20000' /></zones>""", 1)
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(workbooks={"Category report": twb}), str(out))
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [entry] = report["workbooks"]
+    project = out / entry["pbip_folder"]
+    pointer = json.loads(project.read_text(encoding="utf-8-sig"))
+    report_dir = project.parent / pointer["artifacts"][0]["report"]["path"]
+    [part] = report_dir.glob("definition/pages/*/visuals/paramslicer-*/visual.json")
+    visual = json.loads(part.read_text(encoding="utf-8-sig"))["visual"]
+    [projection] = visual["query"]["queryState"]["Values"]["projections"]
+    assert projection["field"]["Column"] == {
+        "Expression": {"SourceRef": {"Entity": "Orders"}}, "Property": "Category",
+    }
+    saved = visual["objects"]["general"][0]["properties"]["filter"]["filter"]
+    assert saved["From"][0]["Entity"] == "Orders"
+    condition = saved["Where"][0]["Condition"]["In"]
+    assert condition["Expressions"][0]["Column"]["Property"] == "Category"
+    assert condition["Values"] == [[{"Literal": {"Value": "'CAT_A'"}}]]
 
 
 def test_param_slicers_from_workbook_fail_closed_paths():

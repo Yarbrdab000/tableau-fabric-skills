@@ -12,6 +12,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.384.0` -> `2.385.0`): protect the bound report and deploy handoffs.**
+  Regression tests read the emitted project to verify saved parameter values and exact lint
+  findings on repeated worksheets. A mocked deploy checks that compact paths preserve Fabric
+  model identity and bind the report to the returned model ID. No migration behavior changed.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.383.0` -> `2.384.0`): report structural lint evidence from
