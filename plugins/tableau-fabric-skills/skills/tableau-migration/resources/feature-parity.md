@@ -89,7 +89,7 @@ embedded datasource (`pbip/<Workbook>/<Workbook>.pbip`). See [viz-rebuild.md](vi
 
 | Tableau viz | Power BI target | status |
 |---|---|---|
-| Bar / column, line, area, text table, matrix, pie, scatter, filled + symbol map, card / multi-row card | PBIR `clusteredColumnChart` / `clusteredBarChart` / `lineChart` / `areaChart` / `tableEx` / `pivotTable` / `pieChart` / `scatterChart` / `filledMap` / `map` / `card` / `multiRowCard` | ✅ Rebuilt (structure + exact bindings) |
+| Bar / column, line, area, text table, matrix, pie, scatter, filled + symbol map, card / multi-row card | PBIR `clusteredColumnChart` / `clusteredBarChart` / `lineChart` / `areaChart` / `tableEx` / `pivotTable` / `pieChart` / `scatterChart` / `filledMap` / `map` / `cardVisual` / `multiRowCard` | ✅ Rebuilt (structure + exact bindings) |
 | Worksheet / dashboard filters, what-if / field parameters | `slicer` | ✅ Surfaced as slicers (review scope after import) |
 | Dashboard layout (zones) | Report page layout | ✅ Zones scaled into the page |
 | Visual **formatting** — specific colors, fonts, title/label styling, legends, conditional-format palettes, theme JSON, tooltips | — | ❌ Deferred to a later (Tier-2) pass |

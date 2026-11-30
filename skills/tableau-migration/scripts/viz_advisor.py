@@ -46,7 +46,7 @@ PBIR_VISUAL_TYPES = frozenset({
     "clusteredColumnChart", "clusteredBarChart", "columnChart", "barChart",
     "lineChart", "areaChart", "scatterChart", "pieChart", "donutChart",
     "lineClusteredColumnComboChart", "waterfallChart", "ribbonChart",
-    "card", "multiRowCard", "tableEx", "pivotTable", "map", "shapeMap",
+    "card", "cardVisual", "multiRowCard", "tableEx", "pivotTable", "map", "shapeMap",
 })
 
 # Hard invariants surfaced verbatim in the bundle + prompt so they travel WITH the request and cannot
@@ -70,7 +70,7 @@ _NUMERIC_TYPES = frozenset({"integer", "int", "double", "real", "number", "float
 # Role slots and the field role each slot accepts. The measure slots take an aggregatable measure;
 # the dimension slots take a categorical / temporal / geo dimension. Used by the gate to reject a
 # field placed in an incompatible slot (a dimension on a value axis, a measure on a legend, ...).
-_MEASURE_SLOTS = frozenset({"Y", "Y2", "X", "Values", "Size", "Angle"})
+_MEASURE_SLOTS = frozenset({"Y", "Y2", "X", "Values", "Data", "Size", "Angle"})
 _DIMENSION_SLOTS = frozenset({"Category", "Series", "Legend", "Location", "Axis", "Rows", "Columns"})
 
 
@@ -197,7 +197,7 @@ def _recommend_specs(c):
     # No dimension: a single KPI card, or a multi-row card for several measures.
     if nd == 0 and nm >= 1:
         if nm == 1:
-            out.append(_spec("card", {"Values": m_names[:1]}, 0.92,
+            out.append(_spec("cardVisual", {"Data": m_names[:1]}, 0.92,
                              f"A single measure ({m_names[0]}) with no dimension is a KPI card."))
         else:
             out.append(_spec("multiRowCard", {"Values": m_names}, 0.88,

@@ -88,7 +88,7 @@ VERIFIED_NON_CORPUS_VISUAL_TYPES = frozenset({
     "ribbonChart",                    # bump/rank hack
     "treemap",                        # marks-card tiling dim + size measure (native PBIR treemap)
     # Emitter literals outside the _VT_TO_PBIR mark map:
-    "card", "multiRowCard",           # _resolve_visual_type card split
+    "card", "cardVisual", "multiRowCard",  # legacy empty/fallback, single, and multi-value
     "listSlicer",                     # field-parameter self-service page
     # azureMap -- provenance is a RENDER, which is stronger than a corpus sighting. A 4-visual
     # control page in Power BI Desktop showed azureMap drawing basemap + bubbles, and a data-bound

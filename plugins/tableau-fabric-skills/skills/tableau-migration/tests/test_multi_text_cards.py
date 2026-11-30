@@ -230,7 +230,7 @@ class TestVisualTypeEscalation:
     """Two or more values is Power BI's native row-of-big-numbers, not a single-number card."""
 
     def test_one_value_stays_a_card(self):
-        assert _pbir_vtype(VT_CARD, {"Values": {"projections": [{}]}}) == "card"
+        assert _pbir_vtype(VT_CARD, {"Values": {"projections": [{}]}}) == "cardVisual"
 
     def test_two_values_becomes_a_multi_row_card(self):
         assert _pbir_vtype(VT_CARD, {"Values": {"projections": [{}, {}]}}) == "multiRowCard"

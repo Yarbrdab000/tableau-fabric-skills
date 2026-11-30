@@ -117,7 +117,7 @@ def test_classify_fields_counts_roles_and_semantics():
 # -- recommend_visuals (deterministic ranking) ---------------------------------
 
 def test_single_measure_no_dimension_is_a_card():
-    assert _top([_f("Sales", "measure", "double")]) == "card"
+    assert _top([_f("Sales", "measure", "double")]) == "cardVisual"
 
 
 def test_multiple_measures_no_dimension_is_multi_row_card():
@@ -389,6 +389,16 @@ def test_fields_from_record_infers_role_from_slot():
     assert reason is None
     by = {f["name"]: f["role"] for f in fields}
     assert by == {"Segment": "dimension", "Sales": "measure"}
+
+
+def test_advice_reads_the_modern_card_data_role_without_suggesting_a_legacy_card():
+    record = _record("cardVisual", {"Data": ["Orders.Sales"]})
+    fields, reason = fields_from_candidate_record(record)
+    assert reason is None
+    assert fields == [{"name": "Sales", "role": "measure", "data_type": None}]
+    advice = advise_for_candidate_record(record)
+    assert advice["advisable"]
+    assert all(s["visual_type"] not in {"card", "cardVisual"} for s in advice["suggestions"])
 
 
 def test_fields_from_record_uses_field_types_for_data_type():

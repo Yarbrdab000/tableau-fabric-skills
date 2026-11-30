@@ -68,7 +68,7 @@ fixtures, no disk, no network); the live open/deploy is a separate manual pass.
 | Circle/square/shape/point, measure on **both** axes + a disaggregating dimension | `scatter` | `scatterChart` | X / Y / Category / Series / Size |
 | Geo-role dimension on **detail** + measure (area/`Map`/`Automatic`+spatial signal) | `filled_map` | `filledMap` | Location / Color |
 | Geo-role dimension on **detail** + measure, **point** mark (`Circle`/…+spatial signal) | `map` | `map` | Location / Size / Color |
-| Measure(s) with **no** dimension anywhere (one)     | `card`           | `card`                 | Values                |
+| Measure(s) with **no** dimension anywhere (one)     | `card`           | `cardVisual`           | Data                  |
 | Measure(s) with **no** dimension anywhere (≥2)      | `card`           | `multiRowCard`         | Values                |
 | Categorical / date / numeric **filter**             | (slicer)         | `slicer`               | Values                |
 
@@ -176,9 +176,11 @@ from the raw values.
   sample dense plots; compare point coverage with Tableau
   instead of treating the model's distinct-pair count as the rendered count. The fallback for
   authored aggregates with no grouping dimension is unchanged.
-- **Card / KPI** (`card` for a single value, `multiRowCard` for several): a measure on the marks
+- **Card / KPI** (`cardVisual` for a single value, `multiRowCard` for several): a measure on the marks
   shelf (rows/cols) or on the `label`/`size` encoding with no dimension. A bare big-number KPI
-  tile (e.g. `SUM(Sales)` on the Text encoding) is detected this way; the dedicated PBIR `kpi`
+  tile (e.g. `SUM(Sales)` on the Text encoding) is detected this way. The modern single-value
+  callout displays the number in full and uses the existing projection, format and filters.
+  Multi-value cards keep their existing label slots and layout. The dedicated PBIR `kpi`
   visual (with target/trend `Indicator` roles) is left to a later pass since `.twb` carries no
   target/trend metadata.
 - **Pie** (`pieChart`): the legend dimension (axis dim or `color`) → `Category`, the angle/size
@@ -247,7 +249,7 @@ The notice is not a data visual. Routing depends on the mark and where the (impl
 | ---------------------------------------------------------------------- | --------------------------------------- |
 | `Measure Names` on **Color** (bar/line/automatic)                      | measures as the **Series** (`column`/`bar`/`line`) |
 | Measures as columns in a text **crosstab** (names on rows/cols, values on text) | `matrix` (native measures-as-columns) |
-| Multiple measures with **no** dimension                                | `card` / `multiRowCard`                 |
+| Multiple measures with **no** dimension                                | `multiRowCard`                         |
 | **Path-mark hack** (Line mark + `Measure Names` on **Path**, usually padded by a dummy `0` constant member) | reduced to a faithful `bar`/`column` of the real measure(s); the numeric-literal spacer is dropped |
 
 Two sub-cases are deliberately **deferred** (warn, never a wrong visual):
@@ -552,7 +554,7 @@ Cases that degrade to a warning instead of a visual/binding:
   (layered) maps. The real Superstore "Sale Map" (a `Multipolygon` over State with generated lat/lon)
   now rebuilds as a `shapeMap`; a custom-drawn polygon with no geo-role signal still defers rather
   than being rebuilt wrong.
-- **KPI target/trend**: a single measure with no dimension becomes a `card`/`multiRowCard`; the
+- **KPI target/trend**: a single measure with no dimension becomes a `cardVisual`; the
   richer PBIR `kpi` visual (with `Indicator`/`TrendAxis`/`TargetValue` roles) is deferred to a
   Tier-2 analytics pass. When the worksheet carries an explicit **reference / target / trend line**
   (a Tableau `<reference-line>`/`<trend-line>` annotation — e.g. a sales goal, an average band, a
@@ -713,7 +715,8 @@ the shelf layout is decisive; `medium` for a heuristic / hack reroute or a genui
 an image can disambiguate), a `hack` flag for non-standard compositions (`dual-axis pie/donut`,
 `running-total Gantt`, `bump/rank`, `dual-axis combo`), the read-only `fields` truth
 (`{role: [queryRef]}` — the oracle must **never** rebind fields, which are exact-bound to the
-model), and the faithful `position` (incl. `z` / `tabOrder` for overlap / z-order analysis). It is
+model; the established `Values` key in this record maps to `Data` for a `cardVisual` in PBIR),
+and the faithful `position` (incl. `z` / `tabOrder` for overlap / z-order analysis). It is
 purely additive: **nothing** about the record is written into the PBIR definition, so the rebuilt
 report is byte-for-byte unchanged whether or not the oracle runs.
 

@@ -1140,7 +1140,7 @@ def test_single_calc_measure_only_on_label_is_a_card_not_a_one_column_table():
     assert field["binding"] == "measure"
     assert ir["worksheets"][0]["visual_type"] == "card"
     vis = list(_visual_parts(emit_pbir(ir)).values())[0]
-    assert vis["visual"]["visualType"] == "card"  # a single value, never a one-column tableEx
+    assert vis["visual"]["visualType"] == "cardVisual"  # a single value, never a one-column tableEx
 
 
 def test_geo_dimension_on_detail_only_is_location_only_filled_map():
@@ -2390,12 +2390,12 @@ def test_card_collapse_with_latent_legend_offers_pie_at_medium_confidence():
                   "<color column='[federated.abc].[none:Region:nk]' />")
     res = migrate_twb_to_pbir(_workbook(ws))
     rec = [r for r in res["candidate_records"] if r["worksheet"] == "Engagements by Stage"][0]
-    assert rec["candidates"] == ["card", "pieChart", "donutChart"]
+    assert rec["candidates"] == ["cardVisual", "pieChart", "donutChart"]
     assert rec["confidence"] == "medium"
     assert rec["hack"] == "latent-legend pie card-collapse"
     # deterministic emit untouched: the visual still renders as the collapsed card
     vt = list(_visual_parts(emit_pbir(parse_twb(_workbook(ws)))).values())[0]["visual"]["visualType"]
-    assert vt in ("card", "multiRowCard")
+    assert vt == "cardVisual"
 
 
 def test_card_collapse_with_latent_detail_and_two_measures_offers_scatter():
@@ -2820,11 +2820,17 @@ def test_single_measure_no_dimension_is_card():
                     deps_extra=_INST)
     ir = parse_twb(_workbook(ws))
     assert ir["worksheets"][0]["visual_type"] == "card"
-    vis = list(_visual_parts(emit_pbir(ir)).values())[0]
-    assert vis["visual"]["visualType"] == "card"
-    proj = _query_state(vis)["Values"]["projections"][0]
+    result = migrate_twb_to_pbir(_workbook(ws))
+    vis = list(_visual_parts(result["parts"]).values())[0]
+    assert vis["visual"]["visualType"] == "cardVisual"
+    state = _query_state(vis)
+    assert set(state) == {"Data"}
+    proj = state["Data"]["projections"][0]
     assert proj["field"]["Aggregation"]["Function"] == 0  # Sum
     assert proj["field"]["Aggregation"]["Expression"]["Column"]["Property"] == "Sales_Amount"
+    [record] = result["candidate_records"]
+    assert record["visual_type"] == "cardVisual"
+    assert record["fields"] == {"Values": [proj["queryRef"]]}
 
 
 def test_measure_on_label_encoding_with_empty_shelves_is_card():
@@ -2834,8 +2840,8 @@ def test_measure_on_label_encoding_with_empty_shelves_is_card():
     ir = parse_twb(_workbook(ws))
     assert ir["worksheets"][0]["visual_type"] == "card"
     vis = list(_visual_parts(emit_pbir(ir)).values())[0]
-    assert vis["visual"]["visualType"] == "card"
-    assert _query_state(vis)["Values"]["projections"][0]["field"]["Aggregation"]["Function"] == 0
+    assert vis["visual"]["visualType"] == "cardVisual"
+    assert _query_state(vis)["Data"]["projections"][0]["field"]["Aggregation"]["Function"] == 0
 
 
 # -- scatter (two axis measures + a disaggregating dimension) -------------------
@@ -5677,7 +5683,7 @@ def test_reference_line_on_card_warns_kpi_target():
     assert len(kpi) == 1 and "Goal" in kpi[0]["reason"]
     # the card itself still emits faithfully
     vis = list(_visual_parts(emit_pbir(ir)).values())[0]
-    assert vis["visual"]["visualType"] == "card"
+    assert vis["visual"]["visualType"] == "cardVisual"
 
 
 def test_reference_line_on_chart_warns_generic_not_kpi():
@@ -6101,7 +6107,7 @@ def test_golden_visual_types_lock_full_bindings():
                             "Category": ["Orders.Category"]}),
         "Golden Pie": ("pieChart",
                        {"Category": ["Orders.Category"], "Y": ["Sum(Orders.Sales_Amount)"]}),
-        "Golden Card": ("card", {"Values": ["Sum(Orders.Sales_Amount)"]}),
+        "Golden Card": ("cardVisual", {"Data": ["Sum(Orders.Sales_Amount)"]}),
         "Golden MultiCard": ("multiRowCard",
                              {"Values": ["Sum(Orders.Sales_Amount)", "Sum(Orders.Profit)"]}),
         # Every map is an azureMap: shapeMap rendered BLANK in a Desktop control, and the Bing
@@ -7210,15 +7216,52 @@ def test_multirow_card_without_recoloured_label_has_no_display_units():
 
 
 def test_single_measure_card_pins_display_units_none():
-    # A single measure with no dimension -> a "card" (not multiRowCard); its value object is ``labels``
-    # (NOT ``dataLabels`` -- that is multiRowCard's), which is where a card pins display units to None.
     ws = _worksheet("One KPI", "Bar",
                     rows="[federated.abc].[sum:Sales:qk]", cols="", deps_extra=_INST)
     vj = list(_visual_parts(emit_pbir(parse_twb(_workbook(ws)))).values())[0]
-    assert vj["visual"]["visualType"] == "card"
+    assert vj["visual"]["visualType"] == "cardVisual"
     objs = vj["visual"]["objects"]
-    assert objs["labels"][0]["properties"]["labelDisplayUnits"]["expr"]["Literal"]["Value"] == "1D"
-    assert "dataLabels" not in objs
+    assert objs["value"][0]["selector"] == {"id": "default"}
+    assert objs["value"][0]["properties"]["labelDisplayUnits"]["expr"]["Literal"]["Value"] == "1D"
+    assert not {"dataLabels", "labels", "categoryLabels"} & objs.keys()
+
+
+def test_title_kpi_keeps_its_caption_and_styles_only_the_callout():
+    from twb_to_pbir import _emit_kpi_title_card
+
+    source = _worksheet("Headline", "Text", rows="[federated.abc].[sum:Sales:qk]",
+                        cols="", deps_extra=_INST)
+    [ws] = parse_twb(_workbook(source))["worksheets"]
+    kpi = {"caption": "Closed Inbound\nReferrals",
+           "measure_fields": [dict(ws["rows"][0], number_format="$#,##0")],
+           "value_size": "24D", "value_color": "#ac145a"}
+    vis, rec = _emit_kpi_title_card(ws, kpi, 0, 0, 221, 77, 0, "page", "Page",
+                                   "Orders", None, "headline")
+    visual = vis["visual"]
+    assert visual["visualType"] == rec["visual_type"] == "cardVisual"
+    assert _query_state(vis)["Data"]["projections"][0]["format"] == "$#,##0"
+    [label] = visual["objects"]["label"]
+    assert label["selector"] == {"id": "default"}
+    assert label["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+    [value] = visual["objects"]["value"]
+    assert value["selector"] == {"id": "default"}
+    assert value["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "24D"
+    assert value["properties"]["fontColor"]["solid"]["color"]["expr"]["Literal"]["Value"] == "'#ac145a'"
+    [padding] = visual["objects"]["padding"]
+    assert padding["selector"] == {"id": "default"}
+    assert padding["properties"]["paddingSelection"]["expr"]["Literal"]["Value"] == "'Custom'"
+    assert padding["properties"]["paddingUniform"]["expr"]["Literal"]["Value"] == "0L"
+    chrome = visual["visualContainerObjects"]
+    for name in ("padding", "spacing"):
+        container, default = chrome[name]
+        assert "selector" not in container
+        assert default["selector"] == {"id": "default"}
+        assert container["properties"] == default["properties"]
+    assert chrome["padding"][0]["properties"]["top"]["expr"]["Literal"]["Value"] == "0D"
+    assert chrome["spacing"][0]["properties"]["spaceBelowTitle"]["expr"]["Literal"]["Value"] == "0D"
+    assert vis["position"]["height"] == 77
+    title = chrome["title"][0]["properties"]
+    assert title["text"]["expr"]["Literal"]["Value"] == "'Closed Inbound\nReferrals'"
 
 
 def test_non_card_visual_gets_no_card_display_units():
@@ -7228,7 +7271,7 @@ def test_non_card_visual_gets_no_card_display_units():
                     rows="[federated.abc].[sum:Sales:qk]",
                     cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
     vj = list(_visual_parts(emit_pbir(parse_twb(_workbook(ws)))).values())[0]
-    assert vj["visual"]["visualType"] not in ("card", "multiRowCard")
+    assert vj["visual"]["visualType"] not in ("card", "cardVisual", "multiRowCard")
     objs = vj["visual"].get("objects", {})
     for key in ("dataLabels", "labels"):
         for entry in objs.get(key, []):

@@ -258,8 +258,8 @@ def test_emitted_card_pins_display_units_and_lints_clean():
     parts = emit_pbir(parse_twb(_workbook(ws)))
     assert lint_pbir_parts(parts) == []
     vj = next(iter(_visual_parts(parts).values()))
-    assert vj["visual"]["visualType"] == "card"
-    units = vj["visual"]["objects"]["labels"][0]["properties"]["labelDisplayUnits"]
+    assert vj["visual"]["visualType"] == "cardVisual"
+    units = vj["visual"]["objects"]["value"][0]["properties"]["labelDisplayUnits"]
     assert units["expr"]["Literal"]["Value"] == "1D"
 
 
@@ -269,7 +269,8 @@ def test_lint_catches_card_display_units_regression():
     parts = dict(emit_pbir(parse_twb(_workbook(ws))))
     vkey = next(k for k in parts if k.endswith("visual.json"))
     doc = json.loads(parts[vkey])
-    doc["visual"]["objects"].pop("labels", None)
+    # The literal still exists, but on an entry that doesn't apply to the actual callout.
+    doc["visual"]["objects"]["value"][0].pop("selector")
     parts[vkey] = json.dumps(doc)
     problems = lint_pbir_parts(parts)
     assert any("labelDisplayUnits" in p for p in problems)

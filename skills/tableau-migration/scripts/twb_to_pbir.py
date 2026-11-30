@@ -314,7 +314,8 @@ VT_AREA = "area"          # areaChart (native area chart; stacked-vs-overlap fil
 VT_TABLE = "table"        # tableEx
 VT_MATRIX = "matrix"      # pivotTable
 VT_SCATTER = "scatter"    # scatterChart (X/Y measures disaggregated by a dimension)
-VT_CARD = "card"          # card (1 measure) / multiRowCard (>=2 measures), no dimension
+VT_CARD = "card"          # internal family: cardVisual (1 value) / multiRowCard (>=2 values)
+_SINGLE_VALUE_CARD = "cardVisual"
 VT_PIE = "pie"            # pieChart (angle measure + legend dimension)
 VT_FILLED_MAP = "filled_map"  # filledMap (Bing choropleth: geo Category + saturation measure on the Gradient/Color-saturation well)
 VT_MAP = "map"            # map (symbol/bubble: geo Location + measure Size/Color)
@@ -8668,10 +8669,12 @@ def _query_state_complete(vt, state):
 
 
 def _pbir_vtype(vt, state):
-    """Resolve the PBIR ``visualType`` string; a card splits into card vs multiRowCard."""
+    """Resolve the PBIR type after label slots have been projected and collapsed."""
     if vt == VT_CARD:
         n = len(state.get("Values", {}).get("projections", []))
-        return "multiRowCard" if n > 1 else "card"
+        if n == 1:
+            return _SINGLE_VALUE_CARD
+        return "multiRowCard" if n > 1 else vt
     # A colour DIMENSION on a bar/column/area mark stacks its segments within each bar/band by
     # default in Tableau ("Stack marks" is on by default for bar AND area marks). Power BI's
     # clustered* charts render the legend side-by-side and its plain areaChart OVERLAPS the bands,
@@ -8899,7 +8902,7 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
 
 def _emit_kpi_title_card(ws, kpi, x, y, w, h, tab, page_name, page_display,
                          model_table, field_map, vname_base):
-    """Rebuild a KPI worksheet's title-embedded headline number as a companion Power BI ``card``.
+    """Rebuild a KPI worksheet's title-embedded headline number as a companion card.
 
     Returns ``(visual, record)`` for the card, or ``None`` when the embedded measure could not be
     resolved to a projection (the caller then leaves the sparkline captioned as-is). The card is
@@ -8924,25 +8927,15 @@ def _emit_kpi_title_card(ws, kpi, x, y, w, h, tab, page_name, page_display,
             proj.setdefault("format", _TABLEAU_AUTOMATIC_NUMBER_FORMAT)
     state = {"Values": {"projections": projections}}
     pos = _position(x, y, w, h, tab=tab)
-    value_props = {}
-    if kpi.get("value_color"):
-        value_props["color"] = {"solid": {"color": {"expr": {"Literal": {
-            "Value": _semantic_string_literal(kpi["value_color"])}}}}}
-    if kpi.get("value_size"):
-        value_props["fontSize"] = {"expr": {"Literal": {"Value": kpi["value_size"]}}}
-    card_label_objects = {"categoryLabels": [{"properties": {
-        "show": {"expr": {"Literal": {"Value": "false"}}}}}]}
-    if value_props:
-        # A ``card``'s big-number value object is ``labels`` (NOT ``dataLabels`` -- that is
-        # ``multiRowCard``'s; a ``dataLabels`` on a ``card`` is rejected FORMATTING_OBJECT_UNKNOWN and
-        # the colour/size are silently dropped at render). This KPI-title tile is always a ``card``.
-        card_label_objects["labels"] = [{"properties": value_props}]
+    vtype = _SINGLE_VALUE_CARD if len(projections) == 1 else VT_CARD
+    card_label_objects = _card_label_objects({"card_label_colors": kpi}, vtype,
+                                             hide_category=True)
     vname = _sanitize(f"{vname_base}-kpi{kpi.get('ordinal') or ''}")
-    visual = _visual_json(vname, "card", pos, state, None,
+    visual = _visual_json(vname, vtype, pos, state, None,
                           title=kpi["caption"], title_style=kpi.get("caption_style"),
                           show_title=bool(kpi["caption"]),
                           card_label_objects=card_label_objects)
-    rec = _candidate_record(page_name, vname, ws, "card", state, pos,
+    rec = _candidate_record(page_name, vname, ws, vtype, state, pos,
                             page_display=page_display,
                             model_table=model_table, field_map=field_map)
     rec["kpi_title_card"] = {"caption": kpi["caption"]}
@@ -9284,6 +9277,7 @@ def _field_alias_map(ws, model_table, field_map):
 def _candidate_record(page_name, vname, ws, vtype, state, position, page_display=None,
                       model_table=None, field_map=None):
     candidates, confidence, hack = _candidate_plan(ws["visual_type"], vtype, ws=ws, state=state)
+    # Keep the candidate-record role keys stable; Data is the modern card's PBIR spelling.
     fields = _visual_field_summary(state)
     rec = {
         "page": page_name,
@@ -11700,72 +11694,87 @@ def _chart_continuous_fill(ws, state, vtype, model_table, field_map, warnings):
 # KPI / card label colours: a recoloured Tableau card writes the category-label colour and the
 # value (big-number) colour / size on its customized-label runs. The faithful PBIR home is the card
 # formatting objects ``categoryLabels`` (the label) and ``dataLabels`` (the value) -- each a
-# ``color`` property (and an optional value ``fontSize``), verified against the Power BI card /
-# multiRowCard formatting reference. Bold is deliberately NOT emitted (the card label weight
-# property is unconfirmed -> warn-never-wrong).
-_CARD_LABEL_COLOR_TYPES = ("card", "multiRowCard")
+# Legacy cards use ``color``; modern callouts and labels use ``fontColor``.
+_CARD_VALUE_OBJECT = {"card": "labels", "multiRowCard": "dataLabels", _SINGLE_VALUE_CARD: "value"}
 
 
-def _card_value_object_name(vtype):
-    """The card-family big-number VALUE formatting object name for the emitted ``vtype``.
-
-    A ``card`` exposes its value callout as ``labels``; a ``multiRowCard`` exposes it as ``dataLabels``
-    (verified against ``formatting list-objects card`` / ``multiRowCard`` -- a ``dataLabels`` on a
-    ``card`` OR a ``labels`` on a ``multiRowCard`` is rejected ``PBIR_FORMATTING_OBJECT_UNKNOWN`` and
-    the value colour / size / display-units are silently dropped at render).
-    """
-    return "labels" if vtype == "card" else "dataLabels"
+def _card_instance(properties):
+    return [{"properties": properties, "selector": {"id": "default"}}]
 
 
-def _card_label_objects(ws, vtype):
-    """Card label colours -> ``{categoryLabels, dataLabels}`` objects entry, or ``None``.
-
-    ``vtype`` is the EMITTED Power BI visual type; colours are applied only to the card family.
-    """
-    if vtype not in _CARD_LABEL_COLOR_TYPES:
+def _card_label_objects(ws, vtype, *, hide_category=False):
+    """Map caption visibility, callout size and colours to the emitted card."""
+    if vtype not in _CARD_VALUE_OBJECT:
         return None
-    cc = ws.get("card_label_colors")
-    if not cc:
-        return None
-    out = {}
+    cc = ws.get("card_label_colors") or {}
+    modern = vtype == _SINGLE_VALUE_CARD
+    color_key = "fontColor" if modern else "color"
+    category_props = {"show": _bool_literal(False)} if hide_category else {}
     if cc.get("category_color"):
-        out["categoryLabels"] = [{"properties": {"color": {"solid": {"color": {"expr": {
-            "Literal": {"Value": _semantic_string_literal(cc["category_color"])}}}}}}}]
+        category_props[color_key] = {"solid": {"color": {"expr": {
+            "Literal": {"Value": _semantic_string_literal(cc["category_color"])}}}}}
     value_props = {}
     if cc.get("value_color"):
-        value_props["color"] = {"solid": {"color": {"expr": {
+        value_props[color_key] = {"solid": {"color": {"expr": {
             "Literal": {"Value": _semantic_string_literal(cc["value_color"])}}}}}
     if cc.get("value_size"):
         value_props["fontSize"] = {"expr": {"Literal": {"Value": cc["value_size"]}}}
+    if modern:
+        center = {"expr": {"Literal": {"Value": "'center'"}}}
+        category_props.update(horizontalAlignment=center,
+                              position={"expr": {"Literal": {"Value": "'belowValue'"}}})
+        value_props["horizontalAlignment"] = center
+        return {"label": _card_instance(category_props), "value": _card_instance(value_props)}
+    out = {}
+    if category_props:
+        out["categoryLabels"] = [{"properties": category_props}]
     if value_props:
-        out[_card_value_object_name(vtype)] = [{"properties": value_props}]
+        out[_CARD_VALUE_OBJECT[vtype]] = [{"properties": value_props}]
     return out or None
 
 
-# Card value display units (fidelity): a Power BI ``card`` defaults its big-number ``labelDisplayUnits``
-# to Auto (0), which ABBREVIATES (2,747 -> "3K") and breaks fidelity vs the Tableau text / BAN mark,
-# which shows the value in full. Setting it to Auto (0) does NOT disable the abbreviation -- "None" is
-# the display-units enum value 1, emitted as the Double literal ``1D``. We force None on every rebuilt
-# ``card`` so the big number reads in full. The property lives on the ``card`` value object ``labels``
-# (merge-safe via ``setdefault`` so an author-recoloured value keeps its properties and only gains the
-# display units). A ``multiRowCard``'s value object is ``dataLabels``, which has NO ``labelDisplayUnits``
-# channel (verified against ``formatting describe-object multiRowCard dataLabels``) -> display units
-# cannot be pinned there, so this is a no-op for it (and every non-card visual).
 def _apply_card_display_units(visual, vtype):
-    """Force ``labels.labelDisplayUnits = None`` (``1D``) on a rebuilt ``card`` so it reads in full.
+    """Pin None (1), not Auto (0), so a callout reads 2,747 rather than 3K.
 
-    A no-op for ``multiRowCard`` (its ``dataLabels`` object has no display-units property) and every
-    non-card visual. Never clobbers an existing ``labels`` value object (author colour / font size);
-    it only adds the display-units property when absent.
+    Legacy ``multiRowCard.dataLabels`` has no display-units channel.
     """
-    if vtype != "card":
+    if vtype not in ("card", _SINGLE_VALUE_CARD):
         return
     objs = visual.setdefault("objects", {})
-    labels = objs.setdefault("labels", [{"properties": {}}])
-    if not labels:
-        labels.append({"properties": {}})
-    props = labels[0].setdefault("properties", {})
+    entries = objs.setdefault(_CARD_VALUE_OBJECT[vtype], [])
+    if not entries:
+        entries.extend(_card_instance({}) if vtype == _SINGLE_VALUE_CARD else [{"properties": {}}])
+    props = entries[0].setdefault("properties", {})
     props.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
+
+
+def _compact_card_chrome(visual):
+    """Avoid the modern card's extra padding and inner tile on compact Tableau KPI zones."""
+    objects = visual["objects"]
+    for name in ("outline", "fillCustom"):
+        objects[name] = _card_instance({"show": _bool_literal(False)})
+    inner_zero = {"expr": {"Literal": {"Value": "0L"}}}
+    objects["layout"] = _card_instance({"paddingUniform": inner_zero})
+    objects["padding"] = _card_instance({
+        "paddingSelection": {"expr": {"Literal": {"Value": "'Custom'"}}},
+        "paddingUniform": inner_zero,
+    })
+    objects["spacing"] = _card_instance({"verticalSpacing": inner_zero})
+    chrome = visual["visualContainerObjects"]
+    zero = {"expr": {"Literal": {"Value": "0D"}}}
+    # Apply compact spacing at both levels so wrapped titles leave room for the callout.
+    for name, props in (
+        ("padding", dict.fromkeys(("top", "bottom", "left", "right"), zero)),
+        ("spacing", {"customizeSpacing": _bool_literal(True), "verticalSpacing": zero,
+                     "spaceBelowTitle": zero, "spaceBelowTitleArea": zero}),
+    ):
+        chrome[name] = [{"properties": props}, *_card_instance(props)]
+
+
+def _card_pbir_roles(vtype, state):
+    if vtype == _SINGLE_VALUE_CARD and state:
+        return {"Data" if role == "Values" else role: well for role, well in state.items()}
+    return state
 
 
 # Data labels (Tableau "Show Mark Labels") -> the PBIR data-plane ``visual.objects.labels`` ``show``
@@ -12587,7 +12596,8 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
     _enforce_legend_measure_limit(query_state, vtype)
     visual = {"visualType": vtype}
     if query_state:
-        visual["query"] = {"queryState": query_state}
+        # The compiler's Values role is internal. Only the emitted modern card uses Data.
+        visual["query"] = {"queryState": _card_pbir_roles(vtype, query_state)}
         if sort_definition:
             visual["query"]["sortDefinition"] = sort_definition
     visual["drillFilterOtherVisuals"] = True
@@ -12656,16 +12666,9 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
     # visual.json files (see ``_shape_map_objects``).
     if shape_objects:
         visual.setdefault("objects", {})["shape"] = shape_objects
-    # KPI / card label colours (Tier-2): the data-plane ``visual.objects.categoryLabels`` (label) and
-    # ``dataLabels`` (value) entries, each a ``color`` (and optional value ``fontSize``). Shape
-    # verified against the Power BI card / multiRowCard formatting reference; emitted only for the
-    # card family (see ``_card_label_objects``).
     if card_label_objects:
         for _ck, _cv in card_label_objects.items():
             visual.setdefault("objects", {})[_ck] = _cv
-    # Card value display units (fidelity): force the big-number display units to None so a card /
-    # multiRowCard shows the value in full (2,747) instead of Power BI's abbreviating Auto ("3K").
-    # A no-op for every non-card visual (see ``_apply_card_display_units``).
     _apply_card_display_units(visual, vtype)
     # Analytics overlays (Tier-2, lifted for value-axis charts): the data-plane
     # ``visual.objects.y1AxisReferenceLine`` list -- one ``{properties, selector:{id}}`` element per
@@ -12749,6 +12752,8 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
             "title": [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}],
             "subTitle": [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}],
         }
+    if vtype == _SINGLE_VALUE_CARD:
+        _compact_card_chrome(visual)
     # The worksheet's own canvas colour -> this container's background. Merged with ``setdefault``
     # AFTER the title block above, which assigns ``visualContainerObjects`` wholesale, so it composes
     # instead of being clobbered by whichever title branch ran.
@@ -13743,7 +13748,7 @@ def _solved_rect(zone):
 # ``dataLabels``/``categoryLabels`` (already handled by ``_card_label_objects``), a grid has no marks
 # to colour, a waterfall colours through its own ``sentimentColors``, and a slicer through ``items``.
 _NO_DATA_POINT_TYPES = frozenset({
-    "card", "multiRowCard", "pivotTable", "tableEx", "waterfallChart", "slicer",
+    "card", "multiRowCard", _SINGLE_VALUE_CARD, "pivotTable", "tableEx", "waterfallChart", "slicer",
 })
 
 

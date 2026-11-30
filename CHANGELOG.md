@@ -14,6 +14,11 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.386.0` -> `2.387.0`): emit modern single-value KPI cards (#179).**
+  Use `cardVisual` with the `Data` role for a single value, retaining its binding, display units,
+  styling, and Tableau geometry. Compact spacing leaves room for callouts under wrapped titles.
+  Update the advisor and display-units lint for the modern type; multi-value cards are unchanged.
+
 - **`tableau-migration` (skill `2.385.0` -> `2.386.0`): preserve multi-detail scatter grouping on
   materialized extracts.** When a single physical extract table is emitted under the datasource
   caption, place the hidden grouping key on that table only if it owns every key component. The
