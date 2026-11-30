@@ -2373,7 +2373,8 @@ def _composite_key_columns_tmdl(specs, known_tables):
         cols = [c for c in (spec.get("columns") or []) if c]
         if not table or not name or len(cols) < 2 or (known_tables and table not in known_tables):
             continue
-        parts = " & \" | \" & ".join("FORMAT('%s'[%s], \"\")" % (table, c) for c in cols)
+        parts = ' & " | " & '.join(
+            f'FORMAT({T._dax_table_ref(table)}{T._dax_column_ref(c)}, "")' for c in cols)
         by_table.setdefault(table, "")
         by_table[table] += T.generate_calc_column_tmdl(
             name, "(scatter composite grain key: %s)" % ", ".join(cols), parts,
@@ -5203,6 +5204,20 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # for a concatenated key -- Microsoft's own documented workaround -- and it is emitted here as a
     # hidden calculated column. Additive and fail-closed: ``scatter_keys`` is empty for any report
     # with no multi-dimension scatter, so output is byte-identical.
+    if scatter_keys and len(tables) == 1 and tables[0].get("materialized_from_extract"):
+        # The first report pass names the snapshot's physical item (e.g. Extract). The
+        # materialized model table uses the datasource caption. Only remap that exact
+        # alias when its sole owning table emitted every key component.
+        rel = tables[0]
+        item, display = rel.get("item"), _table_display(rel)
+        columns = {c["model_name"] for c in rel["columns"]}
+        if item and item not in table_names and display in table_names:
+            scatter_keys = [
+                {**spec, "table": display}
+                if spec.get("table") == item and set(spec.get("columns") or ()) <= columns
+                else spec
+                for spec in scatter_keys
+            ]
     for disp, block in _composite_key_columns_tmdl(scatter_keys, set(table_names)).items():
         path = f"definition/tables/{disp}.tmdl"
         if path in parts:

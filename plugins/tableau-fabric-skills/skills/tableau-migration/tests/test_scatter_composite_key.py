@@ -32,7 +32,12 @@ Two implementation choices are load-bearing and are asserted here:
 * **Report and model derive the same name from the same function.** Neither side looks the other's
   choice up, so there is no handshake table to drift; a rename is a one-place change.
 """
+import json
+
+import pytest
+
 import assemble_model as M
+import migrate_estate as E
 import twb_to_pbir as R
 
 
@@ -115,3 +120,87 @@ def test_a_non_scatter_worksheet_is_ignored():
 def test_no_ir_asks_for_nothing():
     assert R.scatter_composite_keys(None) == []
     assert R.scatter_composite_keys({}) == []
+
+
+@pytest.mark.parametrize("missing_model_column", [False, True])
+def test_bound_extract_scatter_requires_both_columns_on_its_materialized_table(
+        tmp_path, monkeypatch, missing_model_column):
+    # The Tableau view names the snapshot's Extract relation, while model assembly uses
+    # the datasource caption for that same materialized table.
+    fields = [
+        ("Shipment", "string", "dimension", "nominal", "None", "none:Shipment:nk"),
+        ("Segment", "string", "dimension", "nominal", "None", "none:Segment:nk"),
+        ("Delay", "real", "measure", "quantitative", "Avg", "avg:Delay:qk"),
+        ("Cost", "real", "measure", "quantitative", "Sum", "sum:Cost:qk"),
+    ]
+    dependencies = "".join(
+        f"<column name='[{n}]' datatype='{d}' role='{r}' type='{t}' />"
+        f"<column-instance name='[{i}]' column='[{n}]' derivation='{a}' pivot='key' type='{t}' />"
+        for n, d, r, t, a, i in fields
+    )
+    metadata = "".join(
+        f"<metadata-record class='column'><remote-name>{n}</remote-name>"
+        f"<local-name>[{n}]</local-name><parent-name>[Extract]</parent-name>"
+        f"<local-type>{d}</local-type></metadata-record>"
+        for n, d in (("Shipment", "string"), ("Segment", "string"), ("Delay", "real"), ("Cost", "real"))
+    )
+    workbook = f"""<workbook version='18.1'>
+      <datasources><datasource name='shipping' caption='Shipments'>
+        <connection class='excel' filename='Shipments.xlsx'>
+          <relation name='Sheet1$' table='[Sheet1$]' type='table' />
+        </connection>
+        <extract enabled='true'><connection class='hyper' dbname='Data/Shipments.hyper'>
+          <relation name='Extract' table='[Extract].[Extract]' type='table' />
+          <metadata-records>{metadata}</metadata-records>
+        </connection></extract>
+      </datasource></datasources>
+      <worksheets><worksheet name='Delay vs Cost'><table><view>
+        <datasource-dependencies datasource='shipping'>{dependencies}</datasource-dependencies>
+      </view><panes><pane><mark class='Circle' /><encodings>
+        <lod column='[shipping].[none:Shipment:nk]' />
+        <lod column='[shipping].[none:Segment:nk]' />
+      </encodings></pane></panes>
+      <cols>[shipping].[avg:Delay:qk]</cols><rows>[shipping].[sum:Cost:qk]</rows>
+      </table></worksheet></worksheets></workbook>"""
+    key = "_ScatterKey (Shipment + Segment)"
+    specs = R.scatter_composite_keys(R.parse_twb(workbook))
+    assert specs == [{"table": "Extract", "name": key, "columns": ["Shipment", "Segment"]}]
+    if missing_model_column:
+        # Keep the report's snapshot metadata intact, but remove a column from the model build.
+        migrate_model = E.migrate_datasource
+        def build_without_segment(source, **kwargs):
+            assert kwargs["scatter_keys"] == specs
+            assert metadata.count("<remote-name>Segment</remote-name>") == 1
+            from xml.etree import ElementTree as ET
+            root = ET.fromstring(source)
+            records = root.find(".//extract/connection/metadata-records")
+            [record] = [r for r in records if r.findtext("remote-name") == "Segment"]
+            records.remove(record)
+            return migrate_model(ET.tostring(root, encoding="unicode"), **kwargs)
+        monkeypatch.setattr(E, "migrate_datasource", build_without_segment)
+    result = E.migrate_workbook(workbook, name="Shipping", write_to=str(tmp_path))
+    assert result["pbip_status"] == "built"
+    project = (tmp_path / result["pbip_folder"]).parent
+    [report] = project.glob("*.Report")
+    ref = json.loads((report / "definition.pbir").read_bytes())
+    model = report / ref["datasetReference"]["byPath"]["path"]
+    table = (model / "definition" / "tables" / "Shipments.tmdl").read_text(encoding="utf-8-sig")
+    [part] = report.glob("definition/pages/*/visuals/*/visual.json")
+    visual = json.loads(part.read_bytes())["visual"]
+    assert visual["visualType"] == "scatterChart"
+    roles = visual["query"]["queryState"]
+    assert {"X", "Y"} <= roles.keys()
+    if missing_model_column:
+        assert "\tcolumn Segment\n" not in table
+        assert key not in table
+        assert "Category" not in roles
+        assert any("DataViewMappingError_ScatterGroupingValues" in p
+                   for p in result["viz_lint"]["problems"])
+    else:
+        assert f"column '{key}' =" in table
+        assert "FORMAT('Shipments'[Shipment]" in table and "FORMAT('Shipments'[Segment]" in table
+        [binding] = roles["Category"]["projections"]
+        assert binding["field"]["Column"] == {
+            "Expression": {"SourceRef": {"Entity": "Shipments"}}, "Property": key}
+        assert not result.get("pbip_ref_drops")
+        assert not result.get("viz_lint")

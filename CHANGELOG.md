@@ -12,6 +12,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.385.0` -> `2.386.0`): preserve multi-detail scatter grouping on
+  materialized extracts.** When a single physical extract table is emitted under the datasource
+  caption, place the hidden grouping key on that table only if it owns every key component. The
+  public Shipping KPI repro retains distinct groups without changing axis aggregations. Missing
+  components still surface in reference-drop and scatter diagnostics.
+
 ### Added
 
 - **`tableau-migration` (skill `2.384.0` -> `2.385.0`): protect the bound report and deploy handoffs.**

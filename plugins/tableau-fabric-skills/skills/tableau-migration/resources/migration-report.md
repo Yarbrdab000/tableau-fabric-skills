@@ -188,6 +188,10 @@ an openable, self-contained `.pbip`. The keys are **additive** (existing `name`,
   as `{visual, dropped:[...], emptied}`. The offending projections are removed (warn-never-wrong: dropped
   rather than mis-bound) and a visual that loses every projection is `emptied` to a placeholder zone;
   each drop also adds a matching `pbip_warnings` line. Empty (`[]`) when every reference resolves.
+  For a multi-detail scatter over a single materialized extract table, the model can use the
+  datasource caption even though the worksheet names the physical extract item. The scatter's
+  composite grouping key follows that rename only when the same model table owns every component.
+  Missing components still surface through the normal dropped-reference and scatter lint warnings.
 - **`date_rebind`** — present only when the report's date axes were rebound to the model's marked **Date**
   table (time intelligence runs through the calendar instead of the fact's raw date column):
   `{date_table, active_keys:[…]}`. The binder consumes the model build's date facts and rebinds ONLY the
