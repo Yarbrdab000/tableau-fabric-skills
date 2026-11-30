@@ -2879,6 +2879,100 @@ def test_scatter_layout_without_dimension_falls_back_to_card():
     assert parse_twb(_workbook(ws))["worksheets"][0]["visual_type"] == "card"
 
 
+def _raw_scatter_sheet(rows="[federated.abc].[none:Profit:qk]",
+                       cols="[federated.abc].[none:Sales:qk]", encodings=""):
+    raw_instances = "".join(
+        f"<column-instance column='[{name}]' derivation='None' name='[none:{name}:qk]' "
+        "pivot='key' type='quantitative' />" for name in ("Sales", "Profit")
+    )
+    return _worksheet("Raw Scatter", "Circle", rows, cols,
+                      deps_extra=_INST + raw_instances, encodings=encodings,
+                      filters="<aggregation value='false' />")
+
+
+def test_scatter_with_two_raw_numeric_axes_and_no_detail_uses_columns():
+    ir = parse_twb(_workbook(_raw_scatter_sheet()))
+    (vis,) = _visual_parts(emit_pbir(
+        ir, model_table="Fact",
+        field_map={"Sales": {"entity": "Fact", "property": "sales_amount"}})).values()
+    assert vis["visual"]["visualType"] == "scatterChart"
+    state = _query_state(vis)
+    assert set(state) == {"X", "Y"}
+    for role, prop in (("X", "sales_amount"), ("Y", "Profit")):
+        (projection,) = state[role]["projections"]
+        assert set(projection["field"]) == {"Column"}
+        assert projection["field"]["Column"]["Property"] == prop
+    filters = {f["field"]["Column"]["Property"]: f for f in vis["filterConfig"]["filters"]}
+    assert set(filters) == {"sales_amount", "Profit"}
+    assert filters["sales_amount"]["field"] == state["X"]["projections"][0]["field"]
+    assert filters["sales_amount"]["filter"]["From"][0]["Entity"] == "Fact"
+    for prop, container in filters.items():
+        query = container["filter"]
+        expr = query["Where"][0]["Condition"]["Not"]["Expression"]["In"]
+        (col,) = expr["Expressions"]
+        assert col["Column"]["Property"] == prop
+        assert col["Column"]["Expression"]["SourceRef"]["Source"] == query["From"][0]["Name"]
+        assert expr["Values"] == [[{"Literal": {"Value": "null"}}]]
+    assert not any("rebuilt as SUM" in w["reason"] for w in ir["warnings"])
+    assert any("Power BI can sample dense plots" in w["reason"] for w in ir["warnings"])
+
+
+def test_raw_scatter_does_not_change_an_authored_sum_or_existing_detail_grain():
+    authored = parse_twb(_workbook(_raw_scatter_sheet(rows="[federated.abc].[sum:Profit:qk]")))
+    (card,) = _visual_parts(emit_pbir(authored)).values()
+    assert card["visual"]["visualType"] == "multiRowCard"
+    assert any("rebuilt as SUM" in w["reason"] for w in authored["warnings"])
+
+    detail = parse_twb(_workbook(_raw_scatter_sheet(
+        encodings="<encodings><lod column='[federated.abc].[none:Category:nk]' /></encodings>")))
+    (scatter,) = _visual_parts(emit_pbir(detail)).values()
+    state = _query_state(scatter)
+    assert state["Category"]["projections"][0]["field"]["Column"]["Property"] == "Category"
+    for role in ("X", "Y"):
+        assert state[role]["projections"][0]["field"]["Aggregation"]["Function"] == 0
+
+
+@pytest.mark.parametrize("location", ["standalone", "dashboard-fixed", "dashboard-slicer"])
+def test_raw_scatter_excludes_blanks_without_pinning_slicer_ranges(location):
+    sheet = _raw_scatter_sheet().replace(
+        "</view>",
+        "<filter class='quantitative' column='[federated.abc].[none:Sales:qk]'>"
+        "<min>10</min><max>500</max></filter></view>")
+    dashboards = ""
+    if location != "standalone":
+        card = ("<zone name='Raw Scatter' param='[federated.abc].[none:Sales:qk]' "
+                "type-v2='filter' h='12000' w='20000' x='75000' y='10000' id='3' />"
+                if location == "dashboard-slicer" else "")
+        dashboards = "".join(
+            f"<dashboard name='Scatter Board {i}'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            "<zone name='Raw Scatter' h='90000' w='65000' x='5000' y='5000' id='2' />"
+            + card + "</zone></zones></dashboard>" for i in (1, 2))
+    visuals = _visual_parts(emit_pbir(parse_twb(_workbook(sheet, dashboards))))
+    charts = [v for v in visuals.values() if v["visual"]["visualType"] == "scatterChart"]
+    pages = 2 if dashboards else 1
+    assert len(charts) == pages
+    assert len({f["name"] for v in charts for f in v["filterConfig"]["filters"]}) == 2 * pages
+    chart = charts[0]
+    filters = {f["field"]["Column"]["Property"]: f for f in chart["filterConfig"]["filters"]}
+    assert len(chart["filterConfig"]["filters"]) == 2
+    assert set(filters) == {"Sales_Amount", "Profit"}
+    condition = filters["Sales_Amount"]["filter"]["Where"][0]["Condition"]
+    slicers = [v for v in visuals.values() if v["visual"]["visualType"] == "slicer"]
+    if location == "dashboard-fixed":
+        assert not slicers
+        bounds = condition["And"]["Left"]["And"]
+        nonblank = condition["And"]["Right"]
+    else:
+        assert len(slicers) == pages
+        (slicer_filter,) = slicers[0]["filterConfig"]["filters"]
+        bounds = slicer_filter["filter"]["Where"][0]["Condition"]["And"]
+        nonblank = condition
+    assert bounds["Left"]["Comparison"]["Right"]["Literal"]["Value"] == "10L"
+    assert bounds["Right"]["Comparison"]["Right"]["Literal"]["Value"] == "500L"
+    assert nonblank["Not"]["Expression"]["In"]["Values"] == [[{"Literal": {"Value": "null"}}]]
+
+
 def test_scatter_size_measure_already_on_axis_is_not_double_bound():
     enc = ("<encodings>"
            "<lod column='[federated.abc].[none:Category:nk]' />"
@@ -4275,6 +4369,52 @@ def test_date_parameter_control_emits_saved_date_preselection():
     assert cmp_["Right"]["Literal"]["Value"] == "datetime'2020-01-01T00:00:00'"
 
 
+@pytest.mark.parametrize("domain, expected", [
+    ("raw", "'1'"), ("display", "'line'"), ("unknown", None),
+])
+def test_parameter_control_selection_uses_its_bound_domain(domain, expected):
+    ws = _worksheet("Sales by Category", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            + _paramctrl_zone("Parameter 1") + "</zone></zones></dashboard>")
+    pb = {"slicers": {"[Parameter 1]": {"table": "Orders", "column": "Segment",
+                                      "selection_domain": domain}}}
+    if expected is None:
+        with pytest.raises(ValueError, match="selection_domain"):
+            migrate_twb_to_pbir(_workbook_with_params(ws, dash), param_binding=pb)
+        return
+    result = migrate_twb_to_pbir(_workbook_with_params(ws, dash), param_binding=pb)
+    slicers = [json.loads(text) for path, text in result["parts"].items()
+               if "/paramslicer-" in path]
+    assert len(slicers) == 1
+    saved = slicers[0]["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]
+    assert saved["From"][0]["Entity"] == "Orders"
+    assert saved["Where"][0]["Condition"]["In"]["Values"][0][0]["Literal"]["Value"] == expected
+
+
+def test_raw_numeric_parameter_selection_keeps_a_numeric_literal():
+    ws = _worksheet("Sales by Category", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            + _paramctrl_zone("Parameter 1") + "</zone></zones></dashboard>")
+    params = _PARAMS_DS.replace("datatype='string'", "datatype='integer'")
+    pb = {"slicers": {"[Parameter 1]": {"table": "Orders", "column": "Units",
+                                      "selection_domain": "raw"}}}
+    result = migrate_twb_to_pbir(
+        _workbook_with_custom_params(ws, params, dash), param_binding=pb)
+    slicers = [json.loads(text) for path, text in result["parts"].items()
+               if "/paramslicer-" in path]
+    assert len(slicers) == 1
+    saved = slicers[0]["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]
+    comparison = saved["Where"][0]["Condition"]["Comparison"]
+    assert comparison["Left"]["Column"]["Property"] == "Units"
+    assert comparison["Right"]["Literal"]["Value"] == "1L"
+
+
 def test_tableau_param_control_mode_maps_to_pbi_slicer_mode():
     # A Tableau parameter control's ``mode`` decides the slicer face: ``compact`` (Tableau's default
     # single-select presentation) and type-in pickers are DROPDOWNS; ``radio`` / ``slider`` are the
@@ -5331,6 +5471,35 @@ def test_custom_category_axis_title_emitted_on_objects():
     assert "valueAxis" not in _axis_objects_of(res)
 
 
+@pytest.mark.parametrize("role,override,axis_type,title", [
+    ("ok", None, "'Categorical'", "'Product Number'"),
+    ("nk", "Catalog ID", "'Categorical'", "'Catalog ID'"),
+    ("ok", "", "'Categorical'", None),
+    ("qk", None, "'Scalar'", None),
+])
+def test_integer_category_uses_tableau_continuity_and_caption(role, override, axis_type, title):
+    field = ("<column caption='Product Number' datatype='integer' name='[product_id]' "
+             "role='dimension' type='ordinal' />")
+    pill = (f"<column-instance column='[product_id]' derivation='None' "
+            f"name='[none:product_id:{role}]' pivot='key' type='ordinal' />")
+    style = (_axis_style(f"<format attr='title' scope='cols' value='{override}' />")
+             if override is not None else "")
+    ws = _worksheet("Sales by Product ID", "Bar", rows="[federated.abc].[sum:Sales:qk]",
+                    cols=f"[federated.abc].[none:product_id:{role}]",
+                    deps_extra=_INST + field + pill, style=style)
+    res = migrate_twb_to_pbir(
+        _workbook(ws), model_table="Orders",
+        field_map={"Product Number": {"entity": "Orders", "property": "product_id"}})
+    props = _axis_objects_of(res)["categoryAxis"][0]["properties"]
+    assert props["axisType"]["expr"]["Literal"]["Value"] == axis_type
+    assert props.get("titleText", {}).get("expr", {}).get("Literal", {}).get("Value") == title
+    if override == "":
+        assert props["showAxisTitle"]["expr"]["Literal"]["Value"] == "false"
+    [cat] = _query_state(_only_visual(res))["Category"]["projections"]
+    assert cat["field"] == {"Column": {"Expression": {"SourceRef": {"Entity": "Orders"}},
+                                      "Property": "product_id"}}
+
+
 def test_custom_value_axis_title_emitted_on_objects():
     # the measure shelf (rows on a column chart) drives the valueAxis title.
     style = _axis_style("<format attr='title' scope='rows' "
@@ -5730,6 +5899,52 @@ def test_measure_values_no_dimension_names_on_cols_is_card():
     assert vis["visual"]["visualType"] == "multiRowCard"
     vrefs = [p["queryRef"] for p in _query_state(vis)["Values"]["projections"]]
     assert vrefs == ["Sum(Orders.Sales_Amount)", "Sum(Orders.Profit)"]
+
+
+@pytest.mark.parametrize("member_list", ["absent", "explicit", "exclude"])
+def test_measure_values_preserves_dashboard_without_inventing_members(member_list):
+    filters = {
+        "absent": "",
+        "explicit": _mv_filter(["sum:Sales:qk", "sum:Profit:qk"]),
+        "exclude": """<filter class='categorical' column='[federated.abc].[:Measure Names]'>
+          <groupfilter function='except' /></filter>""",
+    }
+    ws = _worksheet(
+        "KPI strip", "Text", rows="", cols="[federated.abc].[:Measure Names]",
+        deps_extra=_INST,
+        encodings="<encodings><text column='[federated.abc].[Multiple Values]' /></encodings>",
+        filters=filters[member_list],
+    )
+    dashboard = """<dashboard name='KPI Overview'>
+      <size maxheight='600' maxwidth='900' />
+      <zones><zone h='100000' w='100000' x='0' y='0'>
+        <zone h='90000' w='90000' x='5000' y='5000' name='KPI strip' id='2' />
+      </zone></zones>
+    </dashboard>"""
+    result = migrate_twb_to_pbir(_workbook(ws, dashboard))
+    parts = result["parts"]
+    pages = json.loads(parts["definition/pages/pages.json"])["pageOrder"]
+    displays = [json.loads(parts[f"definition/pages/{p}/page.json"])["displayName"]
+                for p in pages]
+    if member_list == "exclude":
+        assert displays == ["No visuals rebuilt"]
+        assert _visual_parts(parts) == {}
+        assert any("Exclude" in w["reason"] for w in result["warnings"])
+        return
+    assert displays == ["KPI Overview"]
+    [visual] = [v["visual"] for v in _visual_parts(parts).values()]
+    if member_list == "explicit":
+        assert visual["visualType"] == "multiRowCard"
+        projections = visual["query"]["queryState"]["Values"]["projections"]
+        assert [p["queryRef"] for p in projections] == ["Sum(Orders.Sales_Amount)",
+                                                         "Sum(Orders.Profit)"]
+    else:
+        assert visual["visualType"] == "textbox"
+        assert "query" not in visual
+        assert "explicit Measure Names" in json.dumps(visual["objects"])
+        assert result["ir"]["worksheets"][0]["visual_type"] == "unsupported"
+        assert not result["candidate_records"]
+        assert any("could not be enumerated" in w["reason"] for w in result["warnings"])
 
 
 def test_measure_values_parameter_swap_members_are_deferred_with_warning():

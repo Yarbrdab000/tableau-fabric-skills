@@ -304,10 +304,19 @@ def test_deploy_report_update_existing(monkeypatch):
 
 
 # -- deploy_pbip order + byConnection payload reaching the report POST ----------------------
-def test_deploy_pbip_deploys_model_then_rebound_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mapped", [False, True], ids=["legacy-name", "compact-name"])
+def test_deploy_pbip_deploys_model_then_rebound_report(tmp_path, monkeypatch, mapped):
     bundle = tmp_path / "DemoBundle"
-    _write_model_folder(bundle / "DemoModel.SemanticModel")
-    _write_report_folder(bundle / "DemoReport.Report")
+    model_stem = "m0001" if mapped else "DemoModel"
+    model = bundle / f"{model_stem}.SemanticModel"
+    _write_model_folder(model)
+    (model / ".platform").write_text(json.dumps({
+        "metadata": {"type": "SemanticModel", "displayName": "Logical Model"},
+    }), encoding="utf-8")
+    if mapped:
+        (model / ".tableau-use-platform-name").touch()
+    _write_report_folder(bundle / "DemoReport.Report",
+                         pbir=_PBIR_BYPATH.replace("DemoModel", model_stem))
 
     calls = []
 
@@ -335,6 +344,8 @@ def test_deploy_pbip_deploys_model_then_rebound_report(tmp_path, monkeypatch):
     post_urls = [u for (m, u, _b) in calls if m == "POST"]
     assert post_urls[0].endswith("/semanticModels")
     assert post_urls[-1].endswith("/reports")
+    model_post = next(b for (m, u, b) in calls if m == "POST" and u.endswith("/semanticModels"))
+    assert model_post["displayName"] == ("Logical Model" if mapped else "DemoModel")
 
     # the report POST carried a byConnection definition.pbir wired to the deployed model id
     report_post = next(b for (m, u, b) in calls if m == "POST" and u.endswith("/reports"))

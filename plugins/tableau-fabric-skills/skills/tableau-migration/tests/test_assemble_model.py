@@ -252,8 +252,7 @@ def test_report_and_model_agree_on_dax_safe_measure_names():
 
 
 def test_dax_safe_measure_name_is_pure_and_idempotent():
-    # Pure helper, so it can be reasoned about on its own: bracket-free names pass through
-    # UNCHANGED (a single-datasource model must not churn), and applying it twice changes nothing.
+    # Ordinary names stay unchanged; outer whitespace follows the emitted declaration.
     from assemble_model import dax_safe_measure_name as f
     assert f("Profit Ratio") == "Profit Ratio"
     assert f("SUM([Sales])-SUM([Sales Target].[Sales Target])") == "SUM(Sales)-SUM(Sales Target.Sales Target)"

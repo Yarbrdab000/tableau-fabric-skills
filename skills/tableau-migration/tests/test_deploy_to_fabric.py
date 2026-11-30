@@ -4,6 +4,7 @@ These cover the PURE request-builders + folder I/O + LRO header parsing -- every
 thin ``_http`` network layer. No Fabric tenant or network is touched.
 """
 import base64
+import json
 import os
 import types
 
@@ -37,6 +38,48 @@ def test_read_model_folder_empty_raises(tmp_path):
     (tmp_path / "Empty.SemanticModel").mkdir()
     with pytest.raises(FileNotFoundError):
         D.read_model_folder(str(tmp_path / "Empty.SemanticModel"))
+
+
+@pytest.mark.parametrize("mapped,override,expected", [
+    (False, None, "FolderStem"),
+    (True, None, "Original Display Name"),
+    (True, "Existing Fabric Item", "Existing Fabric Item"),
+])
+def test_deploy_pbip_preserves_legacy_name_and_uses_mapped_display_name(
+        tmp_path, monkeypatch, mapped, override, expected):
+    model = tmp_path / "FolderStem.SemanticModel"
+    model.mkdir()
+    (model / ".platform").write_text(json.dumps({
+        "metadata": {"displayName": "Original Display Name"}}), encoding="utf-8")
+    if mapped:
+        (model / ".tableau-use-platform-name").write_text("1\n", encoding="utf-8")
+    report = tmp_path / "FolderStem.Report"
+    report.mkdir()
+    (report / ".platform").write_text(json.dumps({
+        "metadata": {"displayName": "Original Report Name"}}), encoding="utf-8")
+    (report / "definition.pbir").write_text(json.dumps({
+        "datasetReference": {"byPath": {"path": "../FolderStem.SemanticModel"}}}),
+        encoding="utf-8")
+    item_id = "00000000-0000-0000-0000-000000000001"
+
+    def model_deploy(parts, *, model_name, **kwargs):
+        payload = D.build_create_payload(model_name, parts)
+        assert payload["displayName"] == expected
+        assert {p["path"] for p in payload["definition"]["parts"]} == {".platform"}
+        return {"item_id": item_id}
+
+    def report_deploy(parts, *, report_name, **kwargs):
+        assert report_name == "Original Report Name"
+        ref = json.loads(parts["definition.pbir"])["datasetReference"]
+        assert "byPath" not in ref and item_id in ref["byConnection"]["connectionString"]
+        return {"status": "deployed"}
+
+    monkeypatch.setattr(D, "deploy_model", model_deploy)
+    monkeypatch.setattr(D, "deploy_report", report_deploy)
+    assert D.deploy_pbip(str(model), str(report), workspace="test", token="test",
+                         model_name=override)["report"]["status"] == "deployed"
+    args = types.SimpleNamespace(model_dir=str(model), model_name=override)
+    assert D._load_parts(args)[1] == expected   # standalone --model-dir also uses the same rule
 
 
 def test_win_long_path_prefixes_on_windows_noop_elsewhere():

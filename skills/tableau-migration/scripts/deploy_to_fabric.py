@@ -63,12 +63,14 @@ try:  # package or scripts-on-path
         fabric_definition_payload,
         migrate_tds_to_semantic_model,
         write_model_folder,
+        PLATFORM_NAME_MARKER,
     )
 except ImportError:
     from assemble_model import (
         fabric_definition_payload,
         migrate_tds_to_semantic_model,
         write_model_folder,
+        PLATFORM_NAME_MARKER,
     )
 
 try:  # package or scripts-on-path
@@ -630,29 +632,34 @@ def upgrade_cardinality(workspace_id, item_id, fabric_token, powerbi_token,
 # == PBIP bundle deploy (model then report, one workspace) ===================================
 
 def _model_name_from_folder(model_dir):
-    """``<Name>.SemanticModel`` folder path -> bare ``<Name>`` display name."""
-    name = os.path.basename(os.path.normpath(model_dir))
-    if name.lower().endswith(".semanticmodel"):
-        name = name[: -len(".SemanticModel")]
-    return name
+    """Honor .platform for mapped output, without retargeting legacy deployments."""
+    if os.path.isfile(_win_long_path(os.path.join(model_dir, PLATFORM_NAME_MARKER))):
+        name = _platform_display_name(model_dir)
+        if name is None:
+            raise ValueError(f"Mapped model {model_dir!r} has no valid .platform displayName; "
+                             "restore it or pass --model-name explicitly")
+        return name
+    return _folder_stem(model_dir, ".SemanticModel")
 
 
 def _report_name_from_folder(report_dir):
     """Report display name: the ``.platform`` ``metadata.displayName`` if present, else folder stem."""
-    name = os.path.basename(os.path.normpath(report_dir))
-    if name.lower().endswith(".report"):
-        name = name[: -len(".Report")]
-    platform = os.path.join(report_dir, ".platform")
-    if os.path.isfile(platform):
-        try:
-            with open(platform, encoding="utf-8-sig") as fh:
-                meta = (json.load(fh) or {}).get("metadata") or {}
-            disp = meta.get("displayName")
-            if disp:
-                return disp
-        except (OSError, ValueError):
-            pass
-    return name
+    return _platform_display_name(report_dir) or _folder_stem(report_dir, ".Report")
+
+
+def _folder_stem(item_dir, suffix):
+    name = os.path.basename(os.path.normpath(item_dir))
+    return name[:-len(suffix)] if name.lower().endswith(suffix.lower()) else name
+
+
+def _platform_display_name(item_dir):
+    platform = _win_long_path(os.path.join(item_dir, ".platform"))
+    try:
+        with open(platform, encoding="utf-8-sig") as fh:
+            display = (json.load(fh).get("metadata") or {}).get("displayName")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return display if isinstance(display, str) and display.strip() else None
 
 
 def _discover_single(dir_path, suffix):

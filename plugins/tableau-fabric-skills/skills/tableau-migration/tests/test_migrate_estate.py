@@ -1938,6 +1938,8 @@ def test_pbip_write_error_helpers_classify_and_record():
     import errno
     # classification matrix: projected over budget, WinError 206/3, POSIX ENAMETOOLONG -> path-length.
     assert me._classify_pbip_write_error(projected="x" * 260) == "path_too_long"
+    assert me._classify_pbip_write_error(projected="x" * 258 + "\U0001f600") == "path_too_long"
+    assert me._classify_pbip_write_error(projected="x" * 257 + "\U0001f600") == "write_error"
     assert me._classify_pbip_write_error(projected="x" * 100) == "write_error"
     e206 = OSError("too long"); e206.winerror = 206
     assert me._classify_pbip_write_error(e206, projected="x" * 50) == "path_too_long"
@@ -1969,6 +1971,77 @@ def test_longest_projected_path_matches_writer_layout(tmp_path):
     assert longest.endswith(os.path.join(
         "MyReport.Report", "definition", "pages", "p", "visuals", "v", "visual.json"))
     assert "MyModel.SemanticModel" not in longest  # a shorter model path is never the longest
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Desktop path budgets are Windows-only")
+def test_workbook_compacts_only_over_budget_model_folder(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+
+    from deploy_to_fabric import _model_name_from_folder
+
+    workbook = "Sales Review"
+    source_model = "Regional Sales Performance and Inventory Turnover Consolidated"
+    source = InMemoryTableauSource(workbooks={
+        workbook: SUPERSTORE_DASHBOARD_TWB.replace("caption='Superstore'", f"caption='{source_model}'")
+    })
+    first = migrate_estate(source, str(tmp_path / "base"))
+    out, = first["openable_outputs"]
+    baseline_parts = {
+        p.relative_to(Path(out["model_folder"])).as_posix(): p.read_bytes()
+        for p in Path(out["model_folder"]).rglob("*") if p.is_file()
+    }
+    assert "definition/tables/Orders.tmdl" in baseline_parts
+    legacy_name = _model_name_from_folder(out["model_folder"])
+    assert legacy_name.startswith("Regional Sales Performance")
+    legacy_length = max(me._windows_path_units(str(Path(out["model_folder"]) / name))
+                        for name in baseline_parts if name.endswith(".tmdl"))
+    assert first["workbooks"][0]["bound_model"] == legacy_name
+    assert "pbip_desktop_path" not in first["workbooks"][0]
+    # Crossing only the Save limit is sufficient: Desktop could open this tree before the fix.
+    monkeypatch.setattr(me, "DESKTOP_MODEL_SAVE_MAX", legacy_length - 1, raising=False)
+    result = migrate_estate(source, str(tmp_path / "next"))
+    outcome, = result["openable_outputs"]
+    assert result["workbooks"][0]["bound_model"] == "model"
+    assert Path(outcome["model_folder"]).name == "model.SemanticModel"
+    assert Path(outcome["pbip"]).name == Path(out["pbip"]).name
+    assert Path(outcome["report_folder"]).name == Path(out["report_folder"]).name
+    pbir = json.loads((Path(outcome["report_folder"]) / "definition.pbir").read_text("utf-8"))
+    assert pbir["datasetReference"]["byPath"]["path"] == "../model.SemanticModel"
+    assert _model_name_from_folder(outcome["model_folder"]) == legacy_name
+    for rel in (".platform", "definition/tables/Orders.tmdl"):
+        assert (Path(outcome["model_folder"]) / rel).read_bytes() == baseline_parts[rel]
+    entry, = result["workbooks"]
+    notice = entry["pbip_desktop_path"]
+    assert notice["status"] == "model_folder_shortened"
+    assert "Desktop model Save file:" in notice["message"]
+    assert "Desktop open file" not in notice["message"]
+    assert f"{legacy_length} UTF-16 units (limit {legacy_length - 1})" in notice["message"]
+    assert entry["pbip_warnings"][-1].endswith(notice["message"])
+    assert notice["message"] in (tmp_path / "next" / "summary.md").read_text("utf-8")
+
+    # A separately run CLI build must emit the warning next to the actual generated path.
+    inp = tmp_path / "in"
+    inp.mkdir()
+    (inp / f"{workbook}.twb").write_text(source.read_workbook(workbook), encoding="utf-8")
+    cli = tmp_path / "cli-"
+    assert me.main(["-i", str(inp), "-o", str(cli)]) == 0
+    stdout = capsys.readouterr().out
+    cli_report = json.loads((cli / "report.json").read_text("utf-8"))
+    assert f"[WARN] {workbook}: {cli_report['workbooks'][0]['pbip_desktop_path']['message']}" in stdout
+    assert cli_report["openable_outputs"][0]["pbip"] in stdout
+
+
+def test_pbip_directory_budget_is_checked_independently(tmp_path):
+    dest = str(tmp_path)
+    report_dir = os.path.join(dest, "Report.Report")
+    # The file is 250 UTF-16 units but its parent is 248. Counting code points
+    # or checking only the file limit misses it.
+    subdir = "a" * (248 - len(report_dir) - 1 - 2) + "\U0001f600"
+    issues = me._desktop_pbip_path_issues(dest, "Model", {}, "Report", {subdir + "/x": ""})
+    assert issues == [f"Desktop open directory: 248 UTF-16 units (limit 247) at "
+                      f"{os.path.join(report_dir, subdir)}"]
+    assert me._desktop_pbip_path_issues(dest, "Model", {}, "Report",
+                                        {subdir[1:] + "/x": ""}) == []
 
 
 def test_definition_of_done_write_failure_not_masked_by_published_carveout():
@@ -2037,7 +2110,14 @@ def test_pbip_long_path_downgraded_to_warning_still_builds(tmp_path, monkeypatch
     assert wb["pbip_status"] == "built"          # built, NOT "failed"/"skipped"
     assert "pbip_write_error" not in wb          # a warning, not a recorded failure
     assert any("MAX_PATH" in w for w in wb.get("pbip_warnings", []))
-    assert report["definition_of_done"]["status"] in ("pass", "warn")  # never "failed"
+    notice = wb["pbip_desktop_path"]
+    assert notice["status"] == "over_budget"
+    assert any(w.endswith(notice["message"]) for w in wb["pbip_warnings"])
+    assert "--physical-names" in notice["message"]
+    assert report["definition_of_done"]["status"] == "warn"
+    summary = (tmp_path / "b" / "summary.md").read_text(encoding="utf-8")
+    assert "Desktop may refuse to open or save" in summary
+    assert "The report opens" not in summary
 
 
 # A workbook whose only date column (Order Date) becomes the model's ACTIVE calendar date. The
@@ -2498,6 +2578,138 @@ def test_workbook_viz_fidelity_section_shape(tmp_path):
             assert f["tier"] in {"rebuilt", "rebuilt_with_deferrals"}
 
 
+@pytest.mark.parametrize("lint_crashes", [False, True])
+def test_workbook_fidelity_claim_requires_completed_lint(tmp_path, monkeypatch, lint_crashes):
+    import pbir_lint
+
+    lint = pbir_lint.lint_pbir_parts
+    calls = []
+
+    def inspect_final_parts(parts, *args, **kwargs):
+        visuals = [path for path in parts if path.endswith("/visual.json")]
+        assert visuals
+        calls.append(visuals)
+        if lint_crashes:
+            raise RuntimeError("lint unavailable")
+        return lint(parts, *args, **kwargs)
+
+    monkeypatch.setattr(pbir_lint, "lint_pbir_parts", inspect_final_parts)
+    result = migrate_workbook(SUPERSTORE_DASHBOARD_TWB, name="Exec Dashboard", write_to=tmp_path)
+    assert result["pbip_status"] == "built" and calls
+    [row] = [item for item in result["viz_fidelity"] if item["worksheet"] == "Sales by Category"]
+    assert row["status"] == "rebuilt"
+    assert row["evidence"] == ("emitted" if lint_crashes else "emitted+linted")
+    assert any("PBIR structural lint did not complete" in w
+               for w in result.get("pbip_warnings", [])) == lint_crashes
+
+
+def test_bound_rebuild_attributes_lint_to_its_own_emitted_visual(tmp_path):
+    import twb_to_pbir
+
+    calls = []
+    before = "definition/pages/page-before/visuals/v-before/visual.json"
+    after = "definition/pages/page-after/visuals/v-after/visual.json"
+
+    def viz(text, name, **bindings):
+        result = twb_to_pbir.migrate_twb_to_pbir(text, report_name=name, **bindings)
+        [rec] = [r for r in result["candidate_records"] if r["worksheet"] == "Sales by Category"]
+        old_page, old_visual = rec["page"], rec["visual"]
+        new_page, new_visual = ("page-before", "v-before") if not calls else ("page-after", "v-after")
+        old_prefix, new_prefix = (f"definition/pages/{old_page}/",
+                                  f"definition/pages/{new_page}/")
+        rec.update(page=new_page, visual=new_visual)
+        for path in list(result["parts"]):
+            if path.startswith(old_prefix):
+                new_path = path.replace(old_prefix, new_prefix, 1).replace(
+                    f"/visuals/{old_visual}/", f"/visuals/{new_visual}/")
+                doc = json.loads(result["parts"].pop(path))
+                if new_path.endswith("/page.json"):
+                    doc["name"] = new_page
+                elif doc.get("name") == old_visual:
+                    doc["name"] = new_visual
+                    if calls:
+                        doc["visual"]["visualType"] = "invalidVisualForEvidenceControl"
+                result["parts"][new_path] = json.dumps(doc)
+        metadata_path = "definition/pages/pages.json"
+        metadata = json.loads(result["parts"][metadata_path])
+        metadata["pageOrder"] = [new_page if p == old_page else p for p in metadata["pageOrder"]]
+        if metadata.get("activePageName") == old_page:
+            metadata["activePageName"] = new_page
+        result["parts"][metadata_path] = json.dumps(metadata)
+        calls.append([p for p in result["parts"] if p.endswith("/visual.json")])
+        return result
+
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "Exec Dashboard.twb").write_text(SUPERSTORE_DASHBOARD_TWB, encoding="utf-8")
+    out = tmp_path / "bundle"
+    migrate_estate(LocalFilesSource(str(source)), str(out), viz_stage=viz)
+    [result] = json.loads((out / "report.json").read_text(encoding="utf-8"))["workbooks"]
+    assert result["pbip_status"] == "built"
+    assert len(calls) == 2 and before in calls[0] and after in calls[1] and before not in calls[1]
+    [row] = [item for item in result["viz_fidelity"] if item["worksheet"] == "Sales by Category"]
+    assert row["status"] == "rebuilt"
+    assert any(p.startswith(f"{after}: ") and "invalidVisualForEvidenceControl" in p
+               for p in result["viz_lint"]["problems"])
+    assert row["evidence"] == "lint_failed"
+    assert row["lint_problems"] == [p for p in result["viz_lint"]["problems"]
+                                    if p.startswith(f"{after}: ")]
+    project = out / result["pbip_folder"]
+    pbip = json.loads(project.read_text(encoding="utf-8-sig"))
+    bound_part = project.parent / pbip["artifacts"][0]["report"]["path"] / after
+    assert json.loads(bound_part.read_text(encoding="utf-8-sig"))["visual"]["visualType"] == (
+        "invalidVisualForEvidenceControl")
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert "Structural lint findings: Sales by Category." in summary
+    assert "`rebuilt` describes emission, not a Power BI Desktop render." in summary
+
+
+def test_bound_lint_discloses_the_bad_copy_of_a_repeated_worksheet(tmp_path):
+    import twb_to_pbir
+
+    twb = SUPERSTORE_DASHBOARD_TWB.replace("</dashboards>", """
+    <dashboard name='Detail'>
+      <size maxwidth='1200' maxheight='800' />
+      <zones><zone name='Sales by Category' x='0' y='0' w='100000' h='100000' /></zones>
+    </dashboard>
+  </dashboards>""")
+
+    def viz(text, name, **bindings):
+        result = twb_to_pbir.migrate_twb_to_pbir(text, report_name=name, **bindings)
+        if not bindings:
+            return result
+        for rec in result["candidate_records"]:
+            page = f"definition/pages/{rec['page']}"
+            if json.loads(result["parts"][f"{page}/page.json"])["displayName"] != "Detail":
+                continue
+            part = f"{page}/visuals/{rec['visual']}/visual.json"
+            doc = json.loads(result["parts"][part])
+            doc["visual"]["visualType"] = "invalidRepeatedVisualControl"
+            result["parts"][part] = json.dumps(doc)
+        return result
+
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(workbooks={"Sales": twb}), str(out), viz_stage=viz)
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [entry] = report["workbooks"]
+    project = out / entry["pbip_folder"]
+    pointer = json.loads(project.read_text(encoding="utf-8-sig"))
+    report_dir = project.parent / pointer["artifacts"][0]["report"]["path"]
+    visuals = {}
+    for part in report_dir.glob("definition/pages/*/visuals/*/visual.json"):
+        page = json.loads((part.parents[2] / "page.json").read_text(encoding="utf-8-sig"))
+        doc = json.loads(part.read_text(encoding="utf-8-sig"))
+        visuals.setdefault(page["displayName"], []).append(
+            (part.relative_to(report_dir).as_posix(), doc["visual"]["visualType"]))
+    [detail], [overview] = visuals["Detail"], visuals["Overview"]
+    assert detail[1] == "invalidRepeatedVisualControl"
+    assert overview[1] != detail[1]
+    [row] = [r for r in entry["viz_fidelity"] if r["worksheet"] == "Sales by Category"]
+    assert row["status"] == "rebuilt" and row["evidence"] == "lint_failed"
+    [finding] = row["lint_problems"]
+    assert finding.startswith(f"{detail[0]}: ") and "invalidRepeatedVisualControl" in finding
+
+
 def test_fidelity_tier_classifies_each_bucket():
     # empty: no faithful visual emitted (unsupported / no visual type), regardless of status.
     assert me._fidelity_tier("warned", None, "manual attention required: unsupported visual type") == "empty"
@@ -2642,6 +2854,49 @@ def test_summary_counts_consolidated_workbooks():
         assert s["datasource_pbips_total"] == 2              # one project per workbook
         assert s["datasource_pbips_built"] == 2              # both build
         assert s["workbooks_pbip_built"] == 2
+
+
+def test_workbook_handoff_names_columns_bound_to_a_partition_scaffold(tmp_path):
+    hana_ds = _viz_ds("Hana Source", "federated.hana", "saphana.bb22", "saphana",
+                      "Stock (custom SQL)").replace("Amount", "StockAmount").replace(
+        "table='[dbo].[Stock (custom SQL)]' type='table' />",
+        "type='text'>SELECT Category, Amount AS StockAmount FROM Stock</relation>",
+    )
+    hana_ws = _viz_ws("Stock by Category", "federated.hana", "Hana Source").replace(
+        "Amount", "StockAmount")
+    source = _viz_wb(
+        _viz_ds("Sales Source", "federated.s1", "sqlserver.s1", "sqlserver", "Sales") + hana_ds,
+        _viz_ws("Sales by Category", "federated.s1", "Sales Source") + hana_ws)
+
+    # The same report columns against a real native-query partition are not at risk.
+    for label, twb in (("scaffold", source), ("live", source.replace("saphana", "sqlserver"))):
+        out = tmp_path / label
+        migrate_estate(InMemoryTableauSource(workbooks={"Stock workbook": twb}), str(out))
+        wb = json.loads((out / "report.json").read_text(encoding="utf-8-sig"))["workbooks"][0]
+        project = out / wb["pbip_folder"]
+        assert project.is_file()
+        [report_dir] = project.parent.glob("*.Report")
+        by_path = json.loads((report_dir / "definition.pbir").read_text(encoding="utf-8-sig"))
+        model = (report_dir / by_path["datasetReference"]["byPath"]["path"]).resolve()
+        table = (model / "definition" / "tables" / "Stock (custom SQL).tmdl").read_text(
+            encoding="utf-8-sig")
+        assert ("#table(type table [], {})" in table) == (label == "scaffold")
+        assert (".NativeQuery(" in table) == (label == "live")
+        parts = sorted(p for p in report_dir.rglob("visual.json") if '"StockAmount"' in
+                       p.read_text(encoding="utf-8-sig"))
+        assert len(parts) == 1
+        summary = (out / "summary.md").read_text(encoding="utf-8-sig")
+        if label == "scaffold":
+            assert wb["pbip_stub_column_bindings"] == [{
+                "part": parts[0].relative_to(report_dir).as_posix(),
+                "table": "Stock (custom SQL)",
+                "columns": ["Category", "StockAmount"],
+            }]
+            assert "Re-validate report bindings after completing partition scaffolds" in summary
+            assert "`Stock (custom SQL)` — `Category`, `StockAmount`" in summary
+        else:
+            assert "pbip_stub_column_bindings" not in wb
+            assert "Re-validate report bindings after completing partition scaffolds" not in summary
 
 
 def test_summary_consolidated_mixed_connector_workbook_still_builds():
@@ -3128,6 +3383,100 @@ def test_safe_folder_sanitizes_and_dedupes():
     assert me._safe_folder("", used) == "datasource"
 
 
+def test_physical_names_keep_display_names_and_resolving_project_paths(tmp_path):
+    root = tmp_path / "in"
+    root.mkdir()
+    ds_name = "Regional Operations Quarterly Performance Overview Including Forecast Variance"
+    wb_name = "Regional Operations Dashboard Overview Including Forecast Variance"
+    (root / f"{ds_name}.tds").write_text(WIDGET_SALES_TDS, encoding="utf-8")
+    model_caption = "Superstore: West / Retail"
+    (root / f"{wb_name}.twb").write_text(
+        SUPERSTORE_DASHBOARD_TWB.replace("caption='Superstore'", f"caption='{model_caption}'"),
+        encoding="utf-8",
+    )
+    mapping = {"schema": "physical-names/1", "assets": [
+        {"kind": "datasource", "input_relpath": f"{ds_name}.tds", "physical_name": "u0001"},
+        {"kind": "workbook", "input_relpath": f"{wb_name}.twb", "physical_name": "u0017"},
+    ]}
+    map_path = tmp_path / "names.json"
+    map_path.write_text(json.dumps(mapping), encoding="utf-8")
+    out = tmp_path / "out"
+    report = migrate_estate(LocalFilesSource(str(root)), str(out), physical_names=str(map_path),
+                            viz_advice=True)
+    assert report["physical_names"] == {
+        "schema": "physical-names/1", "sha256": hashlib.sha256(map_path.read_bytes()).hexdigest()}
+    assert report["datasources"][0]["name"] == ds_name
+    assert report["datasources"][0]["physical_name"] == "u0001"
+    assert report["workbooks"][0]["name"] == wb_name
+    assert report["workbooks"][0]["physical_name"] == "u0017"
+    assert report["workbooks"][0]["bound_model"] == "u0017"
+    for physical, model_display, report_display in (
+            ("u0001", ds_name, ds_name), ("u0017", model_caption, wb_name)):
+        project = out / "pbip" / physical
+        pointer = json.loads((project / f"{physical}.pbip").read_text(encoding="utf-8"))
+        assert pointer["artifacts"][0]["report"]["path"] == f"{physical}.Report"
+        for suffix, display in (("SemanticModel", model_display), ("Report", report_display)):
+            platform = json.loads((project / f"{physical}.{suffix}" / ".platform").read_text())
+            assert platform["metadata"]["displayName"] == display
+        pbir = json.loads((project / f"{physical}.Report" / "definition.pbir").read_text())
+        target = pbir["datasetReference"]["byPath"]["path"]
+        assert target == f"../{physical}.SemanticModel"
+        assert (project / f"{physical}.Report" / target / "definition" / "model.tmdl").is_file()
+    assert (out / "semantic_models" / "u0001.SemanticModel" / ".platform").is_file()
+    assert (out / "reports" / "u0017.Report" / ".platform").is_file()
+    assert (out / "reports" / "u0017.viz-advice.json").is_file()
+    assert (out / "semantic_models" / "u0001.SemanticModel" /
+            ".tableau-use-platform-name").is_file()
+    for physical in ("u0001", "u0017"):
+        assert (out / "pbip" / physical / f"{physical}.SemanticModel" /
+                ".tableau-use-platform-name").is_file()
+
+
+@pytest.mark.parametrize("assets, code", [
+    ([], "physical_names_unmapped_asset"),
+    ([{"kind": "datasource", "input_relpath": "Missing.tds", "physical_name": "u1"}],
+     "physical_names_unknown_asset"),
+    ([{"kind": "datasource", "input_relpath": "Sales.tds", "physical_name": "CON"}],
+     "physical_names_invalid_name"),
+])
+def test_physical_names_refuse_bad_or_incomplete_map_before_writing(tmp_path, assets, code):
+    root = tmp_path / "in"
+    root.mkdir()
+    (root / "Sales.tds").write_text(WIDGET_SALES_TDS, encoding="utf-8")
+    map_path = tmp_path / "names.json"
+    map_path.write_text(json.dumps({"schema": "physical-names/1", "assets": assets}))
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=code):
+        migrate_estate(LocalFilesSource(str(root)), str(out), physical_names=str(map_path))
+    assert not out.exists(), "invalid maps must be rejected before creating the output bundle"
+
+
+def test_physical_names_reject_case_insensitive_duplicate_names(tmp_path):
+    root = tmp_path / "in"
+    root.mkdir()
+    assets = []
+    for name, physical in (("Sales", "u1"), ("Returns", "U1")):
+        (root / f"{name}.tds").write_text(WIDGET_SALES_TDS, encoding="utf-8")
+        assets.append({"kind": "datasource", "input_relpath": f"{name}.tds",
+                       "physical_name": physical})
+    map_path = tmp_path / "names.json"
+    map_path.write_text(json.dumps({"schema": "physical-names/1", "assets": assets}))
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="physical_names_duplicate_name"):
+        migrate_estate(LocalFilesSource(str(root)), str(out), physical_names=str(map_path))
+    assert not out.exists()
+
+
+def test_capabilities_requires_no_input_or_output_and_reports_current_engine(capsys):
+    assert me.main(["--capabilities"]) == 0
+    expected_version = open(os.path.join(os.path.dirname(me.__file__), "..", "VERSION"),
+                            encoding="utf-8-sig").read().strip()
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": "tableau-engine-capabilities/1", "engine_version": expected_version,
+        "capabilities": {"physical_names": 1},
+    }
+
+
 def test_no_credentials_leak_into_bundle(fixtures_dir, tmp_path):
     # widget_sales.tds carries username='svc_widget'; it must not appear anywhere in the bundle.
     out = str(tmp_path / "b")
@@ -3153,6 +3502,42 @@ def test_rerun_clears_stale_semantic_model(fixtures_dir, tmp_path):
 
 
 # -- CLI ----------------------------------------------------------------------
+def test_cli_stops_before_shipping_a_reserved_table_pbip(tmp_path):
+    source = tmp_path / "in"
+    source.mkdir()
+    (source / "ReservedTable.tds").write_text(
+        WIDGET_SALES_TDS.replace("Sales", "Measures"), encoding="utf-8")
+    out = tmp_path / "out"
+
+    with pytest.raises(ValueError, match="Power BI Desktop.*Measures.*rename"):
+        me.main(["-i", str(source), "-o", str(out)])
+
+    assert not list(out.rglob("*.pbip"))
+
+
+@pytest.mark.parametrize("caption", ["Base Metric", "Base Metric&#32;", "&#32;Base Metric"])
+def test_cli_calc_dependency_uses_the_emitted_measure_name(tmp_path, caption):
+    source = tmp_path / "in"
+    source.mkdir()
+    tds = WIDGET_SALES_TDS.replace("caption='Total Amount'", f"caption='{caption}'")
+    tds = tds.replace("</datasource>", """
+  <column caption='Dependent Metric' datatype='real' name='[Calculation_Dependent]' role='measure'>
+    <calculation class='tableau' formula='[Calculation_001] + 1' />
+  </column>
+</datasource>""")
+    (source / "WhitespaceMetric.tds").write_text(tds, encoding="utf-8")
+    out = tmp_path / "out"
+
+    assert me.main(["-i", str(source), "-o", str(out)]) == 0
+    tables = list(out.rglob("_Measures.tmdl"))
+    assert len(tables) == 2, "check both the canonical model and the openable PBIP copy"
+    for path in tables:
+        text = path.read_text(encoding="utf-8-sig")
+        assert "measure 'Base Metric' = SUM('Sales'[Amount])" in text
+        assert "measure 'Dependent Metric' = [Base Metric] + 1" in text
+        assert "[Base Metric ]" not in text
+
+
 def test_cli_main_runs_offline(fixtures_dir, tmp_path, capsys):
     out = str(tmp_path / "b")
     rc = me.main(["-i", fixtures_dir, "-o", out])
@@ -4032,7 +4417,52 @@ def test_param_slicers_from_workbook_resolves_direct_column_slicer():
         "Region": {"model_table": "Orders", "model_name": "Region", "kind": "column"}}}}
     out = me._param_slicers_from_workbook(_PARAM_SLICER_TWB, rr)
     assert out == {"[Parameter 1]": {"table": "Orders", "column": "Region",
-                                     "single_select": True, "caption": "Region Parameter"}}
+                                     "single_select": True, "caption": "Region Parameter",
+                                     "selection_domain": "raw"}}
+
+
+@pytest.mark.parametrize("alias", ["Friendly category", None], ids=["aliased", "no-alias"])
+def test_bound_workbook_saves_parameter_selection_on_the_raw_column(tmp_path, alias):
+    alias_attr = f" alias='{alias}'" if alias else ""
+    aliases = (f"<aliases><alias key='&quot;CAT_A&quot;' value='{alias}' /></aliases>"
+               if alias else "")
+    twb = SUPERSTORE_DASHBOARD_TWB.replace(
+        "<datasources>", f"""<datasources>
+    <datasource hasconnection='false' inline='true' name='Parameters'>
+      <column caption='Category choice' name='[CategoryChoice]' datatype='string' role='measure'
+              type='nominal' param-domain-type='list' value='&quot;CAT_A&quot;'{alias_attr}>
+        <calculation class='tableau' formula='&quot;CAT_A&quot;' />
+        {aliases}
+        <members><member value='&quot;CAT_A&quot;'{alias_attr} />
+                 <member value='&quot;CAT_B&quot;' /></members>
+      </column>
+    </datasource>""", 1).replace(
+        "</connection>\n    </datasource>", """</connection>
+      <column caption='Chosen category' name='[ChosenCategory]' datatype='boolean'
+              role='dimension' type='nominal'>
+        <calculation class='tableau' formula='[Category] = [Parameters].[CategoryChoice]' />
+      </column>
+    </datasource>""", 1).replace(
+        "</zones>", """<zone id='9' type-v2='paramctrl' param='[Parameters].[CategoryChoice]'
+              mode='compact' x='75000' y='0' w='25000' h='20000' /></zones>""", 1)
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(workbooks={"Category report": twb}), str(out))
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [entry] = report["workbooks"]
+    project = out / entry["pbip_folder"]
+    pointer = json.loads(project.read_text(encoding="utf-8-sig"))
+    report_dir = project.parent / pointer["artifacts"][0]["report"]["path"]
+    [part] = report_dir.glob("definition/pages/*/visuals/paramslicer-*/visual.json")
+    visual = json.loads(part.read_text(encoding="utf-8-sig"))["visual"]
+    [projection] = visual["query"]["queryState"]["Values"]["projections"]
+    assert projection["field"]["Column"] == {
+        "Expression": {"SourceRef": {"Entity": "Orders"}}, "Property": "Category",
+    }
+    saved = visual["objects"]["general"][0]["properties"]["filter"]["filter"]
+    assert saved["From"][0]["Entity"] == "Orders"
+    condition = saved["Where"][0]["Condition"]["In"]
+    assert condition["Expressions"][0]["Column"]["Property"] == "Category"
+    assert condition["Values"] == [[{"Literal": {"Value": "'CAT_A'"}}]]
 
 
 def test_param_slicers_from_workbook_fail_closed_paths():

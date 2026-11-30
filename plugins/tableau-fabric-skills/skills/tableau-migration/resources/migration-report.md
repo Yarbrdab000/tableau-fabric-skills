@@ -114,6 +114,45 @@ The one-button estate orchestrator (`scripts/migrate_estate.py`) writes a self-d
 - `semantic_models/<Name>.SemanticModel/` — the canonical TMDL model per datasource (the deliverable).
 - `pbip/<Name>/<Name>.pbip` — an **openable Power BI project** per datasource (emitted by default;
   `--no-pbip` / `pbip=False` to skip), so each datasource opens directly in Power BI Desktop.
+
+### Short physical names
+
+To shorten Windows output paths without renaming source assets, pass `--physical-names names.json`
+to `migrate_estate.py` with the usual `-i` and `-o`. For example:
+
+```json
+{"schema":"physical-names/1","assets":[
+  {"kind":"workbook","input_relpath":"Sales/Overview.twbx","physical_name":"u0017"}
+]}
+```
+
+Map every discovered `workbook` and `datasource` exactly once, using paths relative to `-i`.
+When source twins share a directory and stem, map the one the engine converts (`.twbx` over
+`.twb`, `.tds` over `.tdsx`). Each name is 1–32 ASCII letters, digits, underscores or hyphens,
+starts with a letter or digit, is not a Windows device name, and is unique case-insensitively
+across both kinds. An invalid or incomplete map is rejected before the bundle is written.
+
+The ID replaces generated artifact path components, including the PBIP pointer, report/model
+folders, bound report's `byPath` target, and landed data. It does not change the names used
+to match a workbook to a published datasource. Display names remain those of the source assets:
+single-datasource workbook models use the original datasource name, consolidated models use the
+workbook name. Keep `.tableau-use-platform-name` with a mapped model to preserve `.platform`
+name inference when deploying the folder; `--model-name` still overrides it. The marker is not
+sent to Fabric. Without a map, the inferred Fabric name stays the same even if the converter
+shortens the model folder.
+
+On Windows, a workbook without an explicit map may get a `model.SemanticModel` folder if that
+change alone clears the projected Desktop path limits. The `.pbip` and `.Report` names, table
+names and inferred Fabric item name stay the same. `report.json` records the decision under
+`workbooks[].pbip_desktop_path`, and the CLI and `summary.md` name the original offending paths.
+Use the generated `.pbip`; keep both sibling folders with it and do not rename them manually.
+If paths are still over budget, the bundle can be written but Desktop may refuse to open or save
+it. Rebuild under a shorter root or use an explicit map and verify both Open and Save before handoff.
+
+`report.json` records per-asset `physical_name` and top-level map schema and SHA-256.
+`migrate_estate.py --capabilities` prints the engine version and `physical_names: 1` without
+needing `-i` or `-o`. Short IDs do not shorten table files, embedded data filenames, or report
+resources, so a sufficiently deep root can still exceed Desktop's path budget.
 - `pbip/<Workbook>/<Workbook>.pbip` — an **openable, self-contained workbook project** per workbook with
   a rebuildable embedded datasource: the Tier-1 rebuilt report bound *by path* to a sibling model rebuilt
   from the workbook's own embedded datasource.
@@ -129,6 +168,11 @@ an openable, self-contained `.pbip`. The keys are **additive** (existing `name`,
 - **`viz_fidelity[]`** — one row per rebuilt worksheet: `{worksheet, visual_type, status, reason}` with
   `status ∈ {"rebuilt", "warned"}`. A `warned` row (unsupported visual, no usable bindings) keeps the
   engine's `"manual attention required: …"` reason; `rebuilt` rows have `reason: null`.
+  For a bound project, read `evidence` alongside `status`: `emitted+linted` means the structural lint
+  completed and the worksheet's recorded visual parts were readable with no matching findings.
+  `lint_failed` includes exact visual-part diagnostics in `lint_problems`; `summary.md` names the
+  affected worksheets. `emitted` alone does not claim lint coverage. Neither status nor lint evidence
+  is a Desktop render check.
 - **`pbip_status`** — `"built"` when an openable workbook project was written, `"skipped"` when it could
   not be bound faithfully (the key is absent when `pbip=False`).
 - **`pbip_folder`** — `pbip/<Workbook>/<Workbook>.pbip` when built, else `null`.
@@ -207,6 +251,15 @@ preserving the original SQL); estate-wide, `summary["partitions_stubbed_total"]`
 manual M partition completion** section in `summary.md`. Auto-emitted custom SQL — the SQL Server
 family and the catalog-drill `Value.NativeQuery` for verified connectors (Databricks) — reports
 `partitions_stubbed: 0`.
+
+For model-bound workbook reports, **Re-validate report bindings after completing partition
+scaffolds** in `summary.md` names the tables and directly referenced columns whose M partition
+is still a placeholder. Each workbook's `pbip_stub_column_bindings` in `report.json` records the
+affected PBIR `part`, `table` and `columns`. A needs-review message on a real query is not a
+placeholder. When completing M, preserve the model column names and map `sourceColumn` to the
+actual query headers. If model columns change, update the PBIR references and verify the affected
+visuals after refresh. This handoff does not infer upstream casing or track indirect measure
+dependencies.
 
 ---
 

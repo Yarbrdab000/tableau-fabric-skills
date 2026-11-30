@@ -25,6 +25,10 @@ dax, reason, tables_used = translate_tableau_calc_to_dax(formula, resolver)
 - `reason` is `"ok"` on success, otherwise a short human-readable cause (goes in the migration report).
 - `tables_used` is the set of model tables the measure references.
 
+Emitted calculation measure names trim leading/trailing whitespace. Dependent DAX references
+and report bindings use that same name, including when Tableau formulas refer to an internal
+`Calculation_*` token. Interior whitespace in an ordinary caption is preserved.
+
 ---
 
 ## What translates (the safe subset)

@@ -152,9 +152,10 @@ def dax_safe_measure_name(name):
     what a person would have called it anyway, whereas swapping in parentheses keeps the noise
     without the meaning. Stripping can make two distinct names collide, which is safe here because
     the emitter already de-duplicates measure names (see ``_gen_measure``). The original is always
-    preserved verbatim on the ``TableauFormula`` annotation, so nothing is lost.
+    preserved verbatim on the ``TableauFormula`` annotation, so nothing is lost. Trim outer
+    whitespace on every path, matching the emitted declaration and all dependent references.
     """
-    text = str(name or "")
+    text = str(name or "").strip()
     if "[" not in text and "]" not in text:
         return text
     cleaned = text.replace("[", "").replace("]", "")
@@ -4484,8 +4485,9 @@ def translation_handoff_artifact(measure_report, calc_column_report, resolve, *,
         approved) / ``needs_review`` (stub or pending suggestion), with the per-status breakdown, an
         honest ``coverage_pct`` (``None`` when there are no calcs), and a ``categories`` map giving
         the Tier-1 router category counts across the needs-review calcs.
-      * ``needs_review`` -- a concise ``[{name, role, fallback_reason, category, has_suggestion,
-        blocked_by}]`` list for the check-in prompt. ``blocked_by`` (see
+      * ``needs_review`` -- a concise ``[{name, role, fallback_reason, category, category_guidance,
+        has_suggestion, blocked_by}]`` list for the check-in prompt. Guidance is repeated from
+        ``requests`` so triage does not depend on which list a reader opens. ``blocked_by`` (see
         ``_unmigrated_dependency_index``) names the referenced calcs that are THEMSELVES
         needs-review, so the flat list a reader triages says *which calc actually failed* rather
         than attributing a dependency's translator error to this one.
@@ -4570,6 +4572,7 @@ def translation_handoff_artifact(measure_report, calc_column_report, resolve, *,
                 needs_review.append({"name": name, "role": role,
                                      "fallback_reason": row.get("reason"),
                                      "category": routed["category"],
+                                     "category_guidance": routed["guidance"],
                                      "has_suggestion": has_suggestion,
                                      # repeated onto the FLAT list deliberately: that list is what
                                      # a reader triages, and it was the thing with no cascade
@@ -5768,6 +5771,9 @@ def _win_long_path(path):
     return "\\\\?\\" + ap
 
 
+PLATFORM_NAME_MARKER = ".tableau-use-platform-name"
+
+
 def write_model_folder(parts, dest_dir):
     """Write a parts dict to ``dest_dir`` (a ``<Name>.SemanticModel`` folder). Returns paths."""
     import os
@@ -5865,7 +5871,7 @@ PBIP_PROPERTIES_SCHEMA = ("https://developer.microsoft.com/json-schemas/fabric/"
 
 
 def write_local_pbip(parts, dest_dir, *, model_name, report_name=None, report_parts=None,
-                     swap_specs=None, project_name=None):
+                     swap_specs=None, project_name=None, report_display_name=None):
     """Write an **openable** Power BI project (``.pbip``) under ``dest_dir``:
 
     - ``<model_name>.SemanticModel/`` — the TMDL model (from ``parts``)
@@ -5885,6 +5891,16 @@ def write_local_pbip(parts, dest_dir, *, model_name, report_name=None, report_pa
     """
     import json
     import os
+    try:
+        from .openability_gate import unsupported_desktop_table_names
+    except ImportError:
+        from openability_gate import unsupported_desktop_table_names
+    unsupported_tables = unsupported_desktop_table_names(parts)
+    if unsupported_tables:
+        raise ValueError(
+            "Power BI Desktop rejects unsupported table name(s) %s; rename the source "
+            "relation (for example to 'Metrics') before requesting a local PBIP. "
+            "The PBIP was not written." % ", ".join(repr(t) for t in unsupported_tables))
     report_name = report_name or model_name
     project_name = project_name or model_name
     write_model_folder(parts, os.path.join(dest_dir, f"{model_name}.SemanticModel"))
@@ -5893,6 +5909,11 @@ def write_local_pbip(parts, dest_dir, *, model_name, report_name=None, report_pa
             report_parts = build_swap_report_parts(model_name, swap_specs, report_name=report_name)
         else:
             report_parts = build_thin_report_parts(model_name, report_name=report_name)
+    if report_display_name is not None:
+        report_parts = dict(report_parts)
+        platform = json.loads(report_parts[".platform"])
+        platform["metadata"]["displayName"] = report_display_name
+        report_parts[".platform"] = json.dumps(platform, indent=2)
     write_model_folder(report_parts, os.path.join(dest_dir, f"{report_name}.Report"))
     os.makedirs(_win_long_path(dest_dir), exist_ok=True)
     pbip_path = os.path.join(dest_dir, f"{project_name}.pbip")

@@ -57,7 +57,7 @@ try:  # works whether imported as a package or run with scripts/ on sys.path
     from .assemble_model import (assemble_import_model, assemble_local_import_model,
                                  materialize_bundled_flatfile_data, write_model_folder,
                                  write_local_pbip, migrate_datasource, list_workbook_datasources,
-                                 _extract_is_only_data, _win_long_path)
+                                 _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
     from .parameters import parse_parameters
     from .workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from .workbook_calc_usage import workbook_calc_usage
@@ -71,7 +71,7 @@ except ImportError:
     from assemble_model import (assemble_import_model, assemble_local_import_model,
                                 materialize_bundled_flatfile_data, write_model_folder,
                                 write_local_pbip, migrate_datasource, list_workbook_datasources,
-                                _extract_is_only_data, _win_long_path)
+                                _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
     from parameters import parse_parameters
     from workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from workbook_calc_usage import workbook_calc_usage
@@ -196,6 +196,69 @@ class LocalFilesSource(TableauSource):
 
     def describe(self):
         return {"kind": type(self).__name__, "root": str(self.root)}
+
+
+class PhysicalNamesError(ValueError):
+    pass
+
+
+def _validate_physical_name(name):
+    if (not isinstance(name, str)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", name) is None
+            or name.upper() in {"CON", "PRN", "AUX", "NUL"}
+            or re.fullmatch(r"(?:COM|LPT)[1-9]", name.upper())):
+        raise PhysicalNamesError(
+            "physical_names_invalid_name: expected a safe 1-32 character path component, "
+            "not a Windows device name")
+    return name
+
+
+def _load_physical_names(source, path, ds_ids, wb_ids):
+    """Validate the complete map against the adapter's deduplicated conversion population."""
+    if not isinstance(source, LocalFilesSource):
+        raise PhysicalNamesError("physical_names_invalid_source: requires LocalFilesSource")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise PhysicalNamesError(f"physical_names_invalid_map: {exc}") from exc
+    if (not isinstance(doc, dict) or set(doc) != {"schema", "assets"}
+            or doc["schema"] != "physical-names/1" or not isinstance(doc["assets"], list)):
+        raise PhysicalNamesError("physical_names_invalid_map: expected physical-names/1 schema and assets")
+    expected = {}
+    for kind, ids in (("datasource", ds_ids), ("workbook", wb_ids)):
+        for asset_id in ids:
+            rel = os.path.relpath(asset_id, source.root)
+            expected[(kind, os.path.normcase(rel))] = str(asset_id)
+    requested, used = {}, set()
+    for entry in doc["assets"]:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"kind", "input_relpath", "physical_name"}
+                or entry["kind"] not in ("datasource", "workbook")):
+            raise PhysicalNamesError("physical_names_invalid_map: invalid asset record")
+        rel = entry["input_relpath"]
+        if (not isinstance(rel, str) or not rel
+                or re.match(r"^(?:[A-Za-z]:|[/\\])", rel)
+                or any(p in ("", ".", "..") for p in rel.replace("\\", "/").split("/"))):
+            raise PhysicalNamesError("physical_names_invalid_map: input_relpath must be a relative asset path")
+        key = (entry["kind"], os.path.normcase(os.path.normpath(rel)))
+        if key in requested:
+            raise PhysicalNamesError("physical_names_duplicate_asset: an asset is mapped more than once")
+        physical = _validate_physical_name(entry["physical_name"])
+        if physical.lower() in used:
+            raise PhysicalNamesError("physical_names_duplicate_name: names must be case-insensitively unique")
+        used.add(physical.lower())
+        requested[key] = physical
+    unknown = sorted(set(requested) - set(expected))
+    if unknown:
+        raise PhysicalNamesError(f"physical_names_unknown_asset: {unknown}")
+    missing = sorted(set(expected) - set(requested))
+    if missing:
+        raise PhysicalNamesError(f"physical_names_unmapped_asset: {missing}")
+    names = {(kind, asset_id): requested[(kind, rel)]
+             for (kind, rel), asset_id in expected.items()}
+    return names, {"schema": doc["schema"], "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 class InMemoryTableauSource(TableauSource):
@@ -776,7 +839,7 @@ def _resolve_viz_stage(injected, layout=None):
 
 
 def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, ds_catalog=None,
-                            approved_calc_dax=None, storage_decisions=None):
+                            approved_calc_dax=None, storage_decisions=None, physical_name=None):
     """Drive the full per-datasource pipeline. Returns a report detail dict (never raises).
 
     When ``ds_catalog`` is given, a successfully migrated datasource records its source text +
@@ -785,6 +848,8 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
     """
     name = source.asset_name(ds_id)
     detail = {"name": name, "source_id": str(ds_id)}
+    if physical_name is not None:
+        detail["physical_name"] = physical_name
 
     try:
         text = source.read_datasource(ds_id)
@@ -840,7 +905,7 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
     # SQL Server/...) carries no flatfile_filename -> no-op; its connection string is left as-is.
     # Resolve the output folder name up-front (mutates used_folders -> call exactly once) so flat-file
     # data can land INSIDE the .pbip project below.
-    safe_base = _safe_folder(name, used_folders)
+    safe_base = physical_name if physical_name is not None else _safe_folder(name, used_folders)
 
     flatfile_path = None
     table_csv_paths = None
@@ -854,7 +919,8 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
             data_dir = os.path.join(pbip_dir, safe_base, safe_base + ".Data")
         else:
             data_dir = os.path.join(os.path.dirname(os.path.abspath(sm_dir)), "data",
-                                    re.sub(r"[^\w.-]+", "_", name) or "ds")
+                                    physical_name if physical_name is not None
+                                    else re.sub(r"[^\w.-]+", "_", name) or "ds")
         try:
             if os.path.isdir(data_dir):
                 shutil.rmtree(data_dir)  # clean rerun: never mix stale data files
@@ -911,12 +977,15 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
                       error=f"{type(exc).__name__}: {exc}")
         return detail
 
+    model_parts = out["parts"]
+    if physical_name is not None:
+        model_parts = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
     folder = safe_base + ".SemanticModel"
     dest = os.path.join(sm_dir, folder)
     try:
         if os.path.isdir(dest):
             shutil.rmtree(_win_long_path(dest))  # clear stale parts so a rerun never leaves renamed/dropped tables
-        write_model_folder(out["parts"], dest)
+        write_model_folder(model_parts, dest)
     except OSError as exc:
         detail.update(status="error", storage_decision=decision, error=f"write failed: {exc}")
         return detail
@@ -942,8 +1011,9 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
                         continue
                     _p = os.path.join(ds_pbip_dir, _child)
                     shutil.rmtree(_win_long_path(_p)) if os.path.isdir(_p) else os.remove(_win_long_path(_p))
-            write_local_pbip(out["parts"], ds_pbip_dir, model_name=safe_base,
-                             swap_specs=(report.get("field_parameters") or {}).get("specs") or None)
+            write_local_pbip(model_parts, ds_pbip_dir, model_name=safe_base,
+                             swap_specs=(report.get("field_parameters") or {}).get("specs") or None,
+                             **({"report_display_name": name} if physical_name is not None else {}))
             pbip_folder = f"pbip/{safe_base}/{safe_base}.pbip"
         except OSError:
             pbip_folder = None
@@ -2626,10 +2696,11 @@ def _param_slicers_from_workbook(twb_text, res_report):
     targets from the workbook's OWN filter calcs against the model's authoritative naming map, so a
     slicer only ever lands on a column the model actually emitted.
 
-    Returns ``{<param internal_name>: {"table", "column", "single_select", "caption"}}`` (possibly
-    empty), keyed the same way :func:`_param_binding_from_model` keys its slicers so the two merge
-    cleanly. Never raises -- any parse problem yields no slicers and the precise "not rebuilt as a
-    slicer yet" warning then stands.
+    Returns bindings with ``table``, ``column``, ``single_select``, ``caption`` and
+    ``selection_domain="raw"``: an equality filter compares the source column to the stored
+    parameter value, not its display alias. Keys match :func:`_param_binding_from_model` so the
+    two merge cleanly. Never raises -- any parse problem yields no slicers and the precise
+    "not rebuilt as a slicer yet" warning then stands.
     """
     try:
         params = parse_parameters(twb_text)
@@ -2674,7 +2745,8 @@ def _param_slicers_from_workbook(twb_text, res_report):
             info = col_idx.get(field.strip().lower())
             if info and info.get("model_table") and info.get("model_name"):
                 out[pid] = {"table": info["model_table"], "column": info["model_name"],
-                            "single_select": True, "caption": p.get("caption") or pid}
+                            "single_select": True, "caption": p.get("caption") or pid,
+                            "selection_domain": "raw"}
                 break
     return out
 
@@ -3321,14 +3393,14 @@ def _field_map_from_model(res_report):
 
 
 # -- Windows MAX_PATH guard for the openable .pbip write ----------------------------------------
-# A PBIR report nests deeply (``.Report/definition/pages/<page>/visuals/<visual>/visual.json``), so a
-# long output root can push a file path past the Windows MAX_PATH (260) limit -- where the OS raises a
-# cryptic ``WinError 3`` mid-write and the project lands half-written. We PROJECT the longest path
-# ``write_local_pbip`` will create and fail fast with an actionable message BEFORE writing, and we
-# CLASSIFY a write-time ``OSError`` as a path-length cause so a real failure is reported LOUD (failed),
-# never masked as a benign skip. (The ``\\?\`` long-path writer that would REMOVE the limit outright is
-# deliberately out of scope for this change -- the writer stays untouched here.)
-MAX_PATH = 260  # Windows limit incl. the terminating null -> a usable path length is 259 chars.
+# Desktop can refuse a path that the extended-length writer successfully creates.
+MAX_PATH = 260  # Windows limit including the terminating null: 259 usable UTF-16 units.
+DESKTOP_OPEN_DIR_MAX = 247
+DESKTOP_MODEL_SAVE_MAX = 256  # Observed on Desktop's TMDL Save, separate from the Open limit.
+
+
+def _windows_path_units(path):
+    return len(path.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def _projected_pbip_paths(dest, model_name, parts, report_name, report_parts):
@@ -3350,12 +3422,36 @@ def _projected_pbip_paths(dest, model_name, parts, report_name, report_parts):
 
 
 def _longest_projected_path(dest, model_name, parts, report_name, report_parts):
-    """The single longest projected ``.pbip`` file path (the MAX_PATH budget proxy). Never raises."""
-    longest = os.path.abspath(dest)
-    for p in _projected_pbip_paths(dest, model_name, parts, report_name, report_parts):
-        if len(p) > len(longest):
-            longest = p
-    return longest
+    """The longest projected ``.pbip`` file path in Windows UTF-16 units."""
+    return max(_projected_pbip_paths(dest, model_name, parts, report_name, report_parts),
+               key=_windows_path_units)
+
+
+def _desktop_pbip_path_issues(dest, model_name, parts, report_name, report_parts):
+    """Report the longest offending file, directory and model Save path independently."""
+    paths = list(_projected_pbip_paths(dest, model_name, parts, report_name, report_parts))
+    model_dir = os.path.join(os.path.abspath(dest), model_name + ".SemanticModel")
+    tmdl_paths = (os.path.join(model_dir, rel.replace("/", os.sep)) for rel in parts
+                  if rel.startswith("definition/") and rel.endswith(".tmdl"))
+    issues = []
+    for check, candidates, limit in (
+        ("Desktop open file (Windows MAX_PATH)", paths, MAX_PATH - 1),
+        ("Desktop open directory", map(os.path.dirname, paths), DESKTOP_OPEN_DIR_MAX),
+        ("Desktop model Save file", tmdl_paths, DESKTOP_MODEL_SAVE_MAX),
+    ):
+        longest = max(candidates, key=_windows_path_units, default="")
+        length = _windows_path_units(longest)
+        if length > limit:
+            issues.append(f"{check}: {length} UTF-16 units (limit {limit}) at {longest}")
+    return issues
+
+
+def _model_platform_uses_name(parts, name):
+    # With the marker, Fabric name inference uses .platform instead of the folder stem.
+    try:
+        return json.loads(parts.get(".platform", "{}"))["metadata"]["displayName"] == name
+    except (TypeError, ValueError, KeyError):
+        return False
 
 
 def _classify_pbip_write_error(exc=None, projected=None):
@@ -3365,7 +3461,7 @@ def _classify_pbip_write_error(exc=None, projected=None):
     (ERROR_FILENAME_EXCED_RANGE) / 3 (ERROR_PATH_NOT_FOUND -- the symptom of a too-long path once the
     parent dirs already exist), or a POSIX ``ENAMETOOLONG`` -> path-length. Anything else -> generic.
     """
-    if projected is not None and len(projected) >= MAX_PATH:
+    if projected is not None and _windows_path_units(projected) >= MAX_PATH:
         return "path_too_long"
     if getattr(exc, "winerror", None) in (3, 206):
         return "path_too_long"
@@ -3385,10 +3481,9 @@ def _record_pbip_write_failure(entry, warns, *, cause, dest, projected=None, exc
     cause and remedy. Additive: ``pbip_write_error`` is a new key; the ``pbip_warnings`` note is kept.
     """
     if cause == "path_too_long":
-        loc = f" ({len(projected)} chars: {projected})" if projected else ""
+        loc = f" ({_windows_path_units(projected)} UTF-16 units: {projected})" if projected else ""
         message = ("workbook .pbip output path exceeds the Windows MAX_PATH (260) limit" + loc +
-                   " -- re-run with a shorter output root (e.g. -o C:\\tfmig) or enable Windows long "
-                   "paths")
+                   " -- re-run with a shorter output root (e.g. -o C:\\tfmig)")
     elif exc is not None:
         message = f"workbook .pbip write failed ({exc})"
     else:
@@ -3396,7 +3491,7 @@ def _record_pbip_write_failure(entry, warns, *, cause, dest, projected=None, exc
     err = {"cause": cause, "message": message, "path": os.path.abspath(dest)}
     if projected is not None:
         err["projected_path"] = projected
-        err["projected_length"] = len(projected)
+        err["projected_length"] = _windows_path_units(projected)
     winerr = getattr(exc, "winerror", None)
     if winerr is not None:
         err["winerror"] = winerr
@@ -3572,62 +3667,42 @@ _COLOUR_TWIN_SUFFIX = " (colour)"
 _COLOUR_TWIN_DECL_RE = re.compile(r"^\tmeasure '([^']+ \(colour\))'\s*=", re.M)
 
 
-def _annotate_fidelity_evidence(fidelity, lint_problems, candidate_records, linted):
-    """Stamp each per-worksheet fidelity row with WHAT WAS ACTUALLY CHECKED (#173).
+def _annotate_fidelity_evidence(fidelity, lint_problems, candidate_records, report_parts):
+    """Record structural evidence from final report parts without changing status or tier (#173).
 
-    ``status: "rebuilt"`` asserts only that the visual emitter completed without raising and without
-    attaching a warning. It is a statement about OUR CODE, not about the emitted artifact -- so a
-    visual can be reported ``rebuilt`` and still fail to render, which is a false green at the source
-    and silently defeats any downstream gate keyed on that field. Reported from the field as a
-    scatter marked ``rebuilt`` carrying a live ``DataViewMappingError_ScatterGroupingValues``.
-
-    The honest answer was already being computed and discarded: ``lint_pbir_parts`` runs on the
-    SHIPPED report bytes a few lines below where ``viz_fidelity`` is built, and its problems are
-    prefixed with the part path, so they are attributable. ``rebuilt`` could not see them purely
-    because of ORDERING. This closes that by adding evidence AFTER the lint:
-
-      * ``"emitted"``        -- the emitter ran cleanly. All ``rebuilt`` used to mean.
-      * ``"emitted+linted"`` -- additionally: the shipped bytes were structurally linted and no
-                                finding names this worksheet's visual.
-      * ``"lint_failed"``    -- a lint finding DOES name it. The false-green case, now visible even
-                                though ``status`` still reads ``rebuilt``.
-
-    ADDITIVE, in the same spirit as ``tier``: ``status`` is not narrowed and no existing key changes,
-    so a consumer reading ``status`` is byte-identical. Narrowing ``rebuilt`` would be the more
-    honest end state but it is a breaking change to a field other teams consume, so it is theirs to
-    opt into rather than ours to impose.
-
-    FAIL-CLOSED ON THE CLAIM, which is the whole point: when the lint did not run (``linted`` false)
-    every row stays ``"emitted"``. Claiming ``"emitted+linted"`` because no problems were found, when
-    the reason no problems were found is that nothing looked, would recreate exactly the defect this
-    fixes one level up.
+    ``None`` means lint did not complete; an empty list means it completed with no findings.
+    Neither a successful emit nor a clean structural check establishes Desktop rendering.
     """
     rows = fidelity if isinstance(fidelity, list) else []
-    if not rows:
-        return rows
-    if not linted:
-        for row in rows:
-            if isinstance(row, dict):
-                row.setdefault("evidence", "emitted")
-        return rows
+    paths_by_sheet = {}
+    problems_by_path = {}
+    readable_paths = set()
+    if lint_problems is not None and report_parts:
+        from pbir_lint import _load_json
 
-    # visual name -> worksheet, from the viz stage's own record of what it emitted for what.
-    ws_by_visual = {}
-    for rec in (candidate_records or []):
-        if isinstance(rec, dict) and rec.get("visual") and rec.get("worksheet"):
-            ws_by_visual[str(rec["visual"])] = str(rec["worksheet"])
-
-    # A lint problem is prefixed with the part PATH; the visual name is its parent directory.
-    flagged = set()
-    for problem in (lint_problems or []):
-        text = str(problem)
-        for visual, worksheet in ws_by_visual.items():
-            if visual and visual in text:
-                flagged.add(worksheet)
+        for rec in candidate_records or []:
+            if isinstance(rec, dict) and all(rec.get(k) for k in ("page", "visual", "worksheet")):
+                path = f"definition/pages/{rec['page']}/visuals/{rec['visual']}/visual.json"
+                paths_by_sheet.setdefault(rec["worksheet"], set()).add(path)
+                if isinstance(_load_json(report_parts, path), dict):
+                    readable_paths.add(path)
+        for problem in lint_problems:
+            path, delimiter, _ = problem.partition(": ")
+            if delimiter and path in report_parts:
+                problems_by_path.setdefault(path, []).append(problem)
     for row in rows:
         if not isinstance(row, dict):
             continue
-        row["evidence"] = "lint_failed" if row.get("worksheet") in flagged else "emitted+linted"
+        row.pop("lint_problems", None)
+        paths = paths_by_sheet.get(row.get("worksheet"), set())
+        problems = [problem for path in sorted(paths) for problem in problems_by_path.get(path, [])]
+        if problems:
+            row["evidence"] = "lint_failed"
+            row["lint_problems"] = problems
+        elif paths and paths <= readable_paths:
+            row["evidence"] = "emitted+linted"
+        else:
+            row["evidence"] = "emitted"
     return rows
 
 
@@ -3673,6 +3748,32 @@ def _phantom_published_proxy_tables(model_parts):
             suffix = name[len("Server"):]
             out.append({"parameter": name, "database": dbs.get("Database" + suffix)})
     return out
+
+
+def _pbip_stub_column_bindings(model_parts, report_parts):
+    """Declared columns referenced directly by PBIR while their M partition is a scaffold."""
+    from assemble_model import emitted_partition_is_stub
+    from pbir_lint import _iter_model_refs
+    from reference_gate import build_model_surface
+
+    stubs = {path: text for path, text in model_parts.items()
+             if path.startswith("definition/tables/") and path.endswith(".tmdl")
+             and emitted_partition_is_stub(text)}
+    if not stubs:
+        return []
+    columns = build_model_surface(tmdl_parts=stubs)["columns"]
+    bindings = {}
+    for path, text in sorted(report_parts.items()):
+        if path.rsplit("/", 1)[-1] not in ("visual.json", "page.json", "report.json"):
+            continue
+        for kind, entity, prop in _iter_model_refs(json.loads(text)):
+            if kind != "Column":
+                continue
+            col = columns.get(entity.lower(), {}).get(prop.lower())
+            if col is not None:
+                bindings.setdefault((path, col["table"]), set()).add(col["name"])
+    return [{"part": path, "table": table, "columns": sorted(names)}
+            for (path, table), names in sorted(bindings.items())]
 
 
 def _visuals_projecting_stub_measures(model_parts, report_parts):
@@ -3864,7 +3965,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                            folder_rel, report_base, viz_name, viz=None, ds_catalog=None,
                            approved_calc_dax=None, wb_id=None, pbip_dir=None,
                            descriptor=None, combine_datasources=None, storage_decisions=None,
-                           semantic_colours=False):
+                           semantic_colours=False, model_display_name=None):
     """Rebuild ONE embedded datasource into a self-contained ``.pbip`` and record it on ``entry``.
 
     Extracted verbatim from ``_attach_workbook_pbip`` so a workbook with several embedded datasources
@@ -3938,7 +4039,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
         except Exception:
             calcs = dim_calcs = None
     try:
-        res = migrate_datasource(twb_text, model_name=model_safe,
+        res = migrate_datasource(twb_text, model_name=model_display_name or model_safe,
                                  storage_decision=_storage_decision_for(label, storage_decisions),
                                  datasource=(None if descriptor is not None else label),
                                  descriptor=descriptor,
@@ -4017,7 +4118,8 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
         # exactly one non-ambiguous entry. It returns None otherwise and the honest skip below
         # stands. A caller-side condition the callee never asked for is a second predicate that can
         # disagree with the first -- the same shape as a gate keyed on a proxy.
-        recovered = _rebuild_from_published_match(wb_detail, twb_text, model_safe, ds_catalog,
+        recovered = _rebuild_from_published_match(wb_detail, twb_text,
+                                                  model_display_name or model_safe, ds_catalog,
                                                   approved_calc_dax=approved_calc_dax)
         if recovered is not None:
             res = recovered
@@ -4053,6 +4155,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
             return
 
     report_parts = _rebind_report_byPath(result["parts"], model_safe)
+    final_viz = result
     # Authoritative emitted-model facts for the workbook path (additive). Recorded HERE, after any
     # published-datasource fallback recovery has settled which model actually won, and taken from
     # what the build PRODUCED rather than from the source inventory -- so the storage mode and the
@@ -4166,6 +4269,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                              if region_binding and _viz_accepts(viz, "region_binding") else {}))
             if isinstance(rebuilt, dict) and rebuilt.get("parts"):
                 report_parts = _rebind_report_byPath(rebuilt["parts"], model_safe)
+                final_viz = rebuilt
                 report_parts, wrapped_model_parts, row_wraps = _apply_row_predicate_wrapped_measures(
                     report_parts, res.get("parts"), rebuilt, res_report)
                 if row_wraps:
@@ -4333,38 +4437,57 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     # never run against real estate output, so their true firing rate is unmeasured on anything but
     # the corpus. Escalating a never-executed check straight to a build failure is the mistake the
     # 2.154.0 sequencing note exists to prevent -- fix what fires, prove zero, then escalate.
-    try:
-        _lint = _pbir_lint.lint_pbir_parts(report_parts or {})
-    except Exception:
-        _lint = []
+    _lint = None
+    if report_parts:
+        try:
+            _lint = _pbir_lint.lint_pbir_parts(report_parts)
+        except Exception as exc:
+            warns.append(_PBIP_WARN + f"PBIR structural lint did not complete ({type(exc).__name__}); "
+                         "the report was not verified by that check")
     # ``lint_visual_model_bindings`` runs inside ``lint_pbir_parts`` too when a surface is supplied;
     # here it is called without one, so the two result sets are disjoint by construction.
     if _lint:
         entry["viz_lint"] = {"count": len(_lint), "problems": _lint[:20]}
         warns.append(_PBIP_WARN + f"{len(_lint)} PBIR validity violation(s) in the emitted report "
-                     f"(pbir_lint R3-R9); first: {_lint[0]}")
-    # Now that the SHIPPED bytes have been linted, say so per worksheet (#173). ``status: rebuilt``
-    # is a claim about the emitter; this records what was actually checked, so a visual that lints
-    # dirty is visible even while ``status`` still reads ``rebuilt``. ``linted`` is keyed on there
-    # being report bytes to lint -- never on the absence of findings.
+                     f"(pbir_lint); first: {_lint[0]}")
     _annotate_fidelity_evidence(entry.get("viz_fidelity"), _lint,
-                                (result or {}).get("candidate_records"),
-                                bool(report_parts))
-    projected = _longest_projected_path(dest, model_safe, res.get("parts"), report_base, report_parts)
-    if os.name == "nt" and len(projected) >= MAX_PATH:
-        # 1a (long-path era): the writer lifts MAX_PATH via ``\\?\`` so the build no longer FAILS on a
-        # long path -- but a LOCAL .pbip nested this deep may not OPEN in Power BI Desktop unless Windows
-        # long paths are enabled. Warn (non-fatal) and proceed; a shorter -o yields a locally-openable
-        # project. A genuine write failure is still caught + reported LOUD below.
-        warns.append(_PBIP_WARN + (
-            f"workbook .pbip output path is {len(projected)} chars, at/over the Windows MAX_PATH "
-            f"({MAX_PATH}) limit -- the build proceeds via long-path (\\\\?\\) writes, but to OPEN this "
-            f".pbip locally in Power BI Desktop re-run with a shorter output root (e.g. -o C:\\tfmig) or "
-            f"enable Windows long paths"))
+                                final_viz.get("candidate_records"), report_parts)
+    model_parts = res["parts"]
+    if model_display_name is not None:
+        model_parts = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
+    path_notice = None
+    if os.name == "nt":
+        issues = _desktop_pbip_path_issues(dest, model_safe, model_parts, report_base, report_parts)
+        if issues:
+            compact = "model"
+            compact_model = None
+            compact_report = None
+            if (model_display_name is None and _windows_path_units(model_safe) > len(compact)
+                    and _model_platform_uses_name(model_parts, model_safe)):
+                compact_model = {**model_parts, PLATFORM_NAME_MARKER: "1\n"}
+                compact_report = _rebind_report_byPath(report_parts, compact)
+            if compact_report is not None and not _desktop_pbip_path_issues(
+                    dest, compact, compact_model, report_base, compact_report):
+                message = (
+                    f"Shortened the inner semantic-model folder from {model_safe}.SemanticModel "
+                    f"to {compact}.SemanticModel because the original paths exceed Power BI Desktop "
+                    f"limits ({'; '.join(issues)}). The report now binds to the shorter folder; "
+                    f"project, report, table and Fabric item names are unchanged. Open the "
+                    f".pbip and keep its sibling folders together; do not rename them by hand.")
+                path_notice = {"status": "model_folder_shortened", "message": message}
+                model_safe, model_parts, report_parts = compact, compact_model, compact_report
+            else:
+                path_notice = {"status": "over_budget", "message": (
+                    f"Power BI Desktop can refuse to open or save this project even though the bundle "
+                    f"can be written ({'; '.join(issues)}). No automatic folder change was applied. "
+                    f"Re-run with a shorter output root (e.g. -o C:\\tfmig) or use --physical-names "
+                    f"for shorter project folders. Enabling Windows long paths alone is not a reliable "
+                    f"fix. Verify open and Save in Desktop before handing off the project.")}
+    projected = _longest_projected_path(dest, model_safe, model_parts, report_base, report_parts)
     try:
         if os.path.isdir(dest):
             shutil.rmtree(_win_long_path(dest))
-        write_local_pbip(res["parts"], dest, model_name=model_safe, report_name=report_base,
+        write_local_pbip(model_parts, dest, model_name=model_safe, report_name=report_base,
                          report_parts=report_parts, project_name=report_base)
     except OSError as exc:
         # 1c: a write failure is reported LOUD (failed), classified (path-length vs generic), never a
@@ -4379,6 +4502,9 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                   bound_model=model_safe,
                   column_prune=res_report.get("column_prune"),
                   model_translation_handoff=res_report.get("translation_handoff"))
+    if path_notice:
+        entry["pbip_desktop_path"] = path_notice
+        warns.append(_PBIP_WARN + path_notice["message"])
     # How many pages the emitted report declares. A report is only openable if it declares at least
     # one -- Desktop crashes on an empty ``pageOrder`` rather than opening an empty report -- so this
     # feeds the definition-of-done's loud openability gate. Additive; read from the written PBIR so
@@ -4398,6 +4524,9 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     _needs_review = res_report.get("partitions_needs_review")
     if _needs_review:
         entry["partitions_needs_review"] = _needs_review
+    stub_bindings = _pbip_stub_column_bindings(model_parts, report_parts or {})
+    if stub_bindings:
+        entry["pbip_stub_column_bindings"] = stub_bindings
 
 
 def _connection_facts(descriptor):
@@ -4538,7 +4667,10 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
     primary, secondaries = _rank_primary_datasource(inventory, result.get("ir"))
     all_ds = [primary] + secondaries
     label = primary.get("label") or primary.get("caption") or primary.get("name")
-    model_safe = _fs_safe(primary.get("caption") or primary.get("name") or label, "Model")
+    physical_name = detail.get("physical_name")
+    original_name = primary.get("caption") or primary.get("name") or label or "Model"
+    model_safe = physical_name or _fs_safe(original_name, "Model")
+    model_display_name = original_name if physical_name is not None else None
     detail["bound_datasource"] = label
     viz_name = detail.get("name") or safe_base
     # Connection telemetry for the workbook path (additive). Recorded BEFORE the single/multi split
@@ -4556,7 +4688,9 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
                                viz_name=viz_name, viz=viz, ds_catalog=ds_catalog,
                                approved_calc_dax=approved_calc_dax, wb_id=wb_id, pbip_dir=pbip_dir,
                                storage_decisions=storage_decisions,
-                               semantic_colours=semantic_colours)
+                               semantic_colours=semantic_colours,
+                               **({"model_display_name": model_display_name}
+                                  if model_display_name is not None else {}))
         return
 
     # MULTIPLE embedded datasources: rebuild ALL of them into ONE semantic model as disconnected table
@@ -4568,7 +4702,9 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
     # report build is the SAME single-datasource path fed a pre-combined descriptor. Zero silent drops:
     # combine_descriptors is a total union, and a datasource that fails to parse is recorded loud and
     # excluded while the rest still land.
-    model_safe = _fs_safe(detail.get("name") or safe_base, "Model")
+    original_name = detail.get("name") or safe_base
+    model_safe = physical_name or _fs_safe(original_name, "Model")
+    model_display_name = original_name if physical_name is not None else None
     descriptors = []
     captions = []
     for ds in all_ds:
@@ -4593,7 +4729,9 @@ def _attach_workbook_pbip(detail, twb_text, result, safe_base, pbip_dir, viz=Non
                            approved_calc_dax=approved_calc_dax, wb_id=wb_id, pbip_dir=pbip_dir,
                            descriptor=combined, combine_datasources=all_ds,
                            storage_decisions=storage_decisions,
-                           semantic_colours=semantic_colours)
+                           semantic_colours=semantic_colours,
+                           **({"model_display_name": model_display_name}
+                              if model_display_name is not None else {}))
 
 
 def _attach_viz_advice(detail, result, safe_base, reports_dir):
@@ -4624,7 +4762,7 @@ def _attach_viz_advice(detail, result, safe_base, reports_dir):
 
 def _migrate_one_workbook(source, wb_id, viz, reports_dir, used_folders, pbip_dir=None,
                           ds_catalog=None, approved_calc_dax=None, viz_advice=False,
-                          storage_decisions=None, semantic_colours=False):
+                          storage_decisions=None, semantic_colours=False, physical_name=None):
     """Run the optional viz stage for one workbook. Returns a report detail dict (never raises).
 
     Beyond the back-compatible bare ``reports/<Name>.Report`` write, when ``pbip_dir`` is given the
@@ -4635,6 +4773,8 @@ def _migrate_one_workbook(source, wb_id, viz, reports_dir, used_folders, pbip_di
     """
     name = source.asset_name(wb_id)
     detail = {"name": name, "source_id": str(wb_id)}
+    if physical_name is not None:
+        detail["physical_name"] = physical_name
 
     try:
         text = source.read_workbook(wb_id)
@@ -4657,7 +4797,7 @@ def _migrate_one_workbook(source, wb_id, viz, reports_dir, used_folders, pbip_di
     output_folder = None
     safe_base = None
     if parts:
-        safe_base = _safe_folder(name, used_folders)
+        safe_base = physical_name if physical_name is not None else _safe_folder(name, used_folders)
         folder = safe_base + ".Report"
         dest = os.path.join(reports_dir, folder)
         try:
@@ -4977,7 +5117,7 @@ def migrate_workbook(source, *, write_to=None, wb_id=None, name=None, viz_stage=
                      approved_calc_dax=None, viz_advice=False, pbip=True,
                      ds_catalog=None, used_folders=None,
                      second_compile=False, authored=None, layout=None, storage_decisions=None,
-                     semantic_colours=False):
+                     semantic_colours=False, physical_name=None):
     """Migrate ONE Tableau workbook into an openable Power BI project (model + bound report).
 
     This is the public workbook primitive -- the same faithful rebuild+bind the estate performs per
@@ -5014,6 +5154,8 @@ def migrate_workbook(source, *, write_to=None, wb_id=None, name=None, viz_stage=
     if not write_to:
         raise ValueError(
             "migrate_workbook writes an openable project (model + bound report); pass write_to=<dir>")
+    if physical_name is not None:
+        _validate_physical_name(physical_name)
 
     if isinstance(source, TableauSource):
         single = source
@@ -5042,7 +5184,8 @@ def migrate_workbook(source, *, write_to=None, wb_id=None, name=None, viz_stage=
     detail = _migrate_one_workbook(single, wb_id, viz, reports_dir, used_folders, pbip_dir,
                                    ds_catalog=ds_catalog, approved_calc_dax=approved_calc_dax,
                                    viz_advice=viz_advice, storage_decisions=storage_decisions,
-                                   semantic_colours=semantic_colours)
+                                   semantic_colours=semantic_colours,
+                                   **({"physical_name": physical_name} if physical_name is not None else {}))
     if sc_detail is not None:
         detail["second_compile"] = sc_detail
     return detail
@@ -5440,7 +5583,7 @@ def _build_input_manifest(source, ds_ids, wb_ids):
 def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan=None,
                    rebind_bind_stage=None, approved_calc_dax=None, viz_advice=False,
                    second_compile=False, authored=None, layout=None, storage_decisions=None,
-                   semantic_colours=False):
+                   semantic_colours=False, physical_names=None):
     """Run the whole estate migration and write the output bundle. Returns the report dict.
 
     ``source`` is any :class:`TableauSource`. ``output_dir`` receives::
@@ -5497,6 +5640,14 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
     sibling zones cannot overlap by construction. It is bound into the viz stage once, so every
     workbook in the run uses the same engine. Omitted / ``None`` leaves the run byte-identical.
     """
+    names = names_record = None
+    if physical_names is not None:
+        if rebind_plan is not None:
+            raise PhysicalNamesError(
+                "physical_names_incompatible_option: physical names apply to local asset builds, "
+                "not additional rebind-plan builds")
+        ds_ids, wb_ids = source.list_datasources(), source.list_workbooks()
+        names, names_record = _load_physical_names(source, physical_names, ds_ids, wb_ids)
     sm_dir = os.path.join(output_dir, "semantic_models")
     pbip_dir = os.path.join(output_dir, "pbip") if pbip else None
     os.makedirs(output_dir, exist_ok=True)
@@ -5535,19 +5686,24 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
     used_folders = set()
 
     ds_catalog = {}
-    ds_ids = source.list_datasources()
-    wb_ids = source.list_workbooks()
+    if names is None:
+        ds_ids = source.list_datasources()
+        wb_ids = source.list_workbooks()
     ds_details = [_migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir,
                                           ds_catalog=ds_catalog,
                                           approved_calc_dax=approved_calc_dax,
-                                          storage_decisions=storage_decisions)
+                                          storage_decisions=storage_decisions,
+                                          **({"physical_name": names[("datasource", str(ds_id))]}
+                                             if names is not None else {}))
                   for ds_id in ds_ids]
     wb_details = [migrate_workbook(source, write_to=output_dir, wb_id=wb_id, viz_stage=viz,
                                    approved_calc_dax=approved_calc_dax, viz_advice=viz_advice,
                                    pbip=pbip, ds_catalog=ds_catalog, used_folders=used_folders,
                                    second_compile=second_compile, authored=authored,
                                    storage_decisions=storage_decisions,
-                                   semantic_colours=semantic_colours)
+                                   semantic_colours=semantic_colours,
+                                   **({"physical_name": names[("workbook", str(wb_id))]}
+                                      if names is not None else {}))
                   for wb_id in wb_ids]
 
     summary = _summarize(ds_details, wb_details, viz is not None)
@@ -5570,6 +5726,8 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
         "pending_gates": _pending_gates(summary),
         "fallbacks": fallbacks,
     }
+    if names_record is not None:
+        report["physical_names"] = names_record
     # MACHINE-level blockers, additive and read-only. Distinct from every other signal in this
     # report: these say nothing about the workbook, the model or the emitted PBIR -- they say this
     # BOX will fail to open the handover. Surfaced because a customer trial lost time to exactly
@@ -5899,7 +6057,7 @@ def _dod_fail_reason(w):
 
 
 def _dod_warn_reasons(w):
-    """Concise fidelity concerns for a workbook that built an openable ``.pbip`` but is NOT faithful.
+    """Concise fidelity and Desktop path concerns for a workbook with a bound ``.pbip``.
 
     A built ``.pbip`` is not the same as a faithful one: a stubbed calculated field, a warned or
     reference-dropped visual, or a review-stub table partition all mean the report opens but
@@ -5908,6 +6066,8 @@ def _dod_warn_reasons(w):
     Read-only; never raises; returns ``[]`` for a clean, fully-faithful build.
     """
     reasons = []
+    if (w.get("pbip_desktop_path") or {}).get("status") == "over_budget":
+        reasons.append("Power BI Desktop path limits exceeded; see Desktop path warnings")
     summary = (w.get("model_translation_handoff") or {}).get("summary") or {}
     needs_review = summary.get("needs_review") or 0
     if needs_review:
@@ -6043,8 +6203,8 @@ def _definition_of_done(wb_details, pbip_enabled):
 
     - **pass** -- an openable, model-bound report was produced AND it is fully faithful (no stubbed
       calc, no warned/reference-dropped visual, no review-stub partition).
-    - **warn** -- an openable, model-bound report was produced but with fidelity gaps that need review
-      before the migration is trusted (see ``_dod_warn_reasons``). Soft: exit status is unchanged.
+    - **warn** -- a model-bound report was produced but has fidelity or Desktop path concerns
+      (see ``_dod_warn_reasons``). Soft: exit status is unchanged.
     - **skipped** -- either openable projects were disabled (``--no-pbip``), or the workbook connects
       to a *published* Tableau datasource that was not co-migrated in the same run (the one honest
       carve-out: its ``.tds`` must be in scope to bind an openable report).
@@ -6124,7 +6284,7 @@ def _definition_of_done(wb_details, pbip_enabled):
     }
 
 
-def _dod_banner(dod):
+def _dod_banner(dod, *, desktop_path_warning=False):
     """Render the definition-of-done section for ``summary.md`` as a list of lines.
 
     Returns ``[]`` for a run with no workbook inputs, so a pure datasource run's summary head stays
@@ -6151,13 +6311,19 @@ def _dod_banner(dod):
         return out
     if status == "warn":
         warned = [w for w in dod.get("workbooks", []) if w.get("status") == "warn"]
+        if desktop_path_warning:
+            detail = (f"{len(warned)} of {total} workbook report(s) were rebuilt and bound into a "
+                      "`.pbip`, but need review before handoff. Power BI Desktop may refuse to open "
+                      "or save a project with a path warning (see the warnings below).")
+        else:
+            detail = (f"{len(warned)} of {total} workbook report(s) were rebuilt and bound into an "
+                      "openable `.pbip`, but with fidelity gaps that need review before the migration "
+                      "is trusted. The report opens, but under-represents the source until these are "
+                      "resolved (see the Workbooks table below).")
         out = [
             "## \u26a0\ufe0f DEFINITION OF DONE: WARN",
             "",
-            (f"{len(warned)} of {total} workbook report(s) were rebuilt and bound into an openable "
-             "`.pbip`, but with fidelity gaps that need review before the migration is trusted. The "
-             "report opens, but under-represents the source until these are resolved (see the "
-             "Workbooks table below)."),
+            detail,
             "",
         ]
         out += [f"- **{w.get('workbook')}** -- {w.get('reason')}" for w in warned]
@@ -6336,20 +6502,29 @@ def _openable_outputs(report, output_dir):
     return out
 
 
-def _openable_outputs_md(outs):
+def _desktop_path_notices(report):
+    return [(w["name"], w["pbip_desktop_path"]) for w in report.get("workbooks") or []
+            if w.get("pbip_desktop_path")]
+
+
+def _openable_outputs_md(outs, notices=()):
     """Render the top-of-summary 'Openable output(s)' section listing each absolute ``.pbip`` path;
     ``[]`` when none, so a ``--no-pbip`` run's summary head stays byte-identical."""
     if not outs:
         return []
-    lines = [
-        "## Openable output(s)",
-        "",
-        ("Open in Power BI Desktop by **double-clicking the `.pbip`** below (it is a small JSON "
-         "pointer -- correct and complete; never zip it). Absolute paths, copy-pasteable as-is:"),
-        "",
-    ]
+    over_budget = any(n["status"] == "over_budget" for _, n in notices)
+    lines = ["## " + ("Generated PBIP output(s)" if over_budget else "Openable output(s)"), ""]
+    lines += [("Double-click the `.pbip` in Power BI Desktop; see the path warnings below before "
+               "handing these projects off." if over_budget else
+               "Open in Power BI Desktop by **double-clicking the `.pbip`** below (it is a small JSON "
+               "pointer -- correct and complete; never zip it). Absolute paths, copy-pasteable as-is:"),
+              ""]
     lines += [f"- **{o['name']}** ({o['kind']}): `{o['pbip']}`" for o in outs]
     lines.append("")
+    if notices:
+        lines += ["### Power BI Desktop path warnings", ""]
+        lines += [f"- **{name}**: {notice['message']}" for name, notice in notices]
+        lines.append("")
     return lines
 
 
@@ -6409,17 +6584,19 @@ def _input_collision_banner(report):
 def _render_summary_md(report):
     """Render the human-readable ``summary.md`` from the report dict."""
     s = report["summary"]
+    path_notices = _desktop_path_notices(report)
     lines = [
         "# Tableau -> Fabric Estate Migration Report",
         "",
         f"_Generated {report['generated_at']} by `{report['tool']}` "
         f"from {report['source'].get('kind')}._",
         "",
-        *_dod_banner(report.get("definition_of_done")),
+        *_dod_banner(report.get("definition_of_done"),
+                     desktop_path_warning=any(n["status"] == "over_budget" for _, n in path_notices)),
         *_environment_banner(report.get("environment")),
         *_pending_gates_banner(report.get("pending_gates")),
         *_input_collision_banner(report),
-        *_openable_outputs_md(report.get("openable_outputs")),
+        *_openable_outputs_md(report.get("openable_outputs"), path_notices),
         "## Summary",
         "",
         f"- **Datasources:** {s['datasources_total']} total -> "
@@ -6525,6 +6702,27 @@ def _render_summary_md(report):
                 f"| {p.get('datasource')} | {p.get('table')} | {p.get('reason') or '-'} |"
             )
 
+    stub_bindings = {}
+    for workbook in report["workbooks"]:
+        for binding in workbook.get("pbip_stub_column_bindings", []):
+            key = (workbook["name"], binding["table"])
+            stub_bindings.setdefault(key, set()).update(binding["columns"])
+    if stub_bindings:
+        lines += [
+            "",
+            "## Re-validate report bindings after completing partition scaffolds",
+            "",
+            "These columns bind to the placeholder model schema. When completing the M partition, "
+            "preserve the model column names and map `sourceColumn` to the actual query headers. "
+            "If model columns must change, update the report bindings. Refresh in Power BI Desktop "
+            "and verify the affected visuals with data. `report.json` lists the affected PBIR parts "
+            "under each workbook's `pbip_stub_column_bindings`.",
+            "",
+        ]
+        for (workbook, table), names in sorted(stub_bindings.items()):
+            columns = ", ".join(f"`{name}`" for name in sorted(names))
+            lines.append(f"- **{workbook}**: `{table}` — {columns}")
+
     if report["fallbacks"]:
         lines += ["", "## Fallbacks (need a storage decision -- Import default / DirectLake opt-in)", ""]
         for f in report["fallbacks"]:
@@ -6532,6 +6730,9 @@ def _render_summary_md(report):
 
     if report["workbooks"]:
         lines += ["", "## Workbooks", "",
+                  "`rebuilt` describes emission, not a Power BI Desktop render. "
+                  "See each worksheet's `viz_fidelity.evidence` in `report.json` for what "
+                  "was checked in the bound report.", "",
                   "| Workbook | Viz | Visuals (rebuilt/warned) | Project (.pbip) | Bound model | Note |",
                   "|---|---|---|---|---|---|"]
         for w in report["workbooks"]:
@@ -6548,6 +6749,13 @@ def _render_summary_md(report):
             elif len(consolidated) > 1:
                 note = (note + " " if note else "") + (
                     f"{len(consolidated)} datasources consolidated into one model")
+            lint_failed = sorted({f["worksheet"] for f in fid
+                                  if f.get("evidence") == "lint_failed"})
+            if lint_failed:
+                sheets = ", ".join(name.replace("|", r"\|").replace("\n", " ")
+                                   for name in lint_failed)
+                note = (note + " " if note else "") + (
+                    f"Structural lint findings: {sheets}. See `viz_fidelity[].lint_problems`.")
             lines.append(
                 f"| {w['name']} | {w.get('viz_status', '')} | {rebuilt}/{warned} "
                 f"| {w.get('pbip_folder') or '-'} | {w.get('bound_model') or '-'} "
@@ -6780,10 +6988,15 @@ def main(argv=None):
         prog="migrate_estate",
         description="One-button Tableau -> Microsoft Fabric estate migration (offline-first).",
     )
-    parser.add_argument("-i", "--input", required=True,
+    parser.add_argument("-i", "--input",
                         help="folder of exported Tableau .tds / .twb files")
-    parser.add_argument("-o", "--output", required=True,
+    parser.add_argument("-o", "--output",
                         help="output bundle folder (semantic models + pbip + report.json + summary.md)")
+    parser.add_argument("--physical-names", metavar="JSON",
+                        help="complete physical-names/1 map of local assets to safe short folder names; "
+                             "original display names and published-datasource match keys are preserved")
+    parser.add_argument("--capabilities", action="store_true",
+                        help="print engine version and supported opt-in capabilities without building")
     parser.add_argument("--no-pbip", action="store_true",
                         help="skip the openable .pbip projects (emit only semantic_models/ folders)")
     parser.add_argument("--approved-dax", metavar="JSON",
@@ -6846,6 +7059,17 @@ def main(argv=None):
                              "never fully bypassed -- pass it explicitly only to reproduce a "
                              "pre-solver migration.")
     args = parser.parse_args(argv)
+    if args.capabilities:
+        with open(os.path.join(os.path.dirname(__file__), "..", "VERSION"),
+                  encoding="utf-8-sig") as fh:
+            version = fh.read().strip()
+        print(json.dumps({"schema": "tableau-engine-capabilities/1", "engine_version": version,
+                          "capabilities": {"physical_names": 1}}, sort_keys=True))
+        return 0
+    missing = [flag for flag, value in (("-i/--input", args.input), ("-o/--output", args.output))
+               if value is None]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
 
     try:
         approved_calc_dax = _load_approved_dax(args.approved_dax)
@@ -6876,6 +7100,12 @@ def main(argv=None):
     source = LocalFilesSource(args.input)
 
     if args.scan:
+        if args.physical_names is not None:
+            try:
+                _load_physical_names(source, args.physical_names,
+                                     source.list_datasources(), source.list_workbooks())
+            except PhysicalNamesError as exc:
+                parser.error(str(exc))
         manifest = scan_estate(source)
         os.makedirs(args.output, exist_ok=True)
         scan_path = os.path.join(args.output, "scan.json")
@@ -6916,11 +7146,16 @@ def main(argv=None):
               "pass --force to overwrite in place.")
         return 2
 
-    report = migrate_estate(source, args.output, pbip=not args.no_pbip,
-                            approved_calc_dax=approved_calc_dax, viz_advice=args.viz_advice,
-                            second_compile=second_compile, authored=authored,
-                            layout=args.layout, storage_decisions=storage_decisions,
-                            semantic_colours=args.semantic_colours)
+    try:
+        report = migrate_estate(source, args.output, pbip=not args.no_pbip,
+                                approved_calc_dax=approved_calc_dax, viz_advice=args.viz_advice,
+                                second_compile=second_compile, authored=authored,
+                                layout=args.layout, storage_decisions=storage_decisions,
+                                semantic_colours=args.semantic_colours,
+                                **({"physical_names": args.physical_names}
+                                   if args.physical_names is not None else {}))
+    except PhysicalNamesError as exc:
+        parser.error(str(exc))
     s = report["summary"]
     print(
         f"Datasources: {s['datasources_migrated']}/{s['datasources_total']} migrated "
@@ -6942,22 +7177,18 @@ def main(argv=None):
         print(f"[WARN] Nothing to migrate: no .twb/.twbx/.tds/.tdsx found under "
               f"{os.path.abspath(args.input)} (searched recursively). The bundle is empty.")
     openable = report.get("openable_outputs") or []
+    path_notices = _desktop_path_notices(report)
     if openable:
         # Emit REAL absolute paths automatically -- the agent should never have to be asked for the
         # output filepath, and can copy these straight to the user.
-        print(f"Openable projects: {len(openable)} (double-click the .pbip in Power BI Desktop)")
+        if any(n["status"] == "over_budget" for _, n in path_notices):
+            print(f"Generated PBIP projects: {len(openable)} (see Desktop path warnings below)")
+        else:
+            print(f"Openable projects: {len(openable)} (double-click the .pbip in Power BI Desktop)")
         for o in openable:
             print(f"  {o['name']} ({o['kind']}): {o['pbip']}")
-        # A project whose deepest file sits past the Windows MAX_PATH budget is written correctly
-        # (the writer uses ``\\?\``) but Power BI Desktop CANNOT READ it -- it opens showing an empty
-        # canvas, with every artifact present and correct on disk. Calling that "openable" on stdout
-        # while the explanation sits buried in report.json is the worst of both worlds, so surface it
-        # here, next to the claim it contradicts.
-        _too_long = [w for wb in (report.get("workbooks") or [])
-                     for w in (wb.get("pbip_warnings") or [])
-                     if "MAX_PATH" in w]
-        for w in _too_long:
-            print(f"[WARN] {w}")
+    for name, notice in path_notices:
+        print(f"[WARN] {name}: {notice['message']}")
     if s.get("needs_review_total"):
         print(f"Next step: OFFER the second-compiler pass -- {s['needs_review_total']} calculation(s) "
               f"stubbed -> present them to the user and run the second compiler only on an explicit GO "

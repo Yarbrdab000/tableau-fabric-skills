@@ -83,6 +83,9 @@ A `<drill-paths><drill-path name='…'><field>[…]</field>…` becomes a table-
 The block is injected **before** the table's `partition`. A hierarchy is emitted **only** if every level
 resolves to a column in a **single** table (TMDL hierarchies cannot span tables) — otherwise it is skipped
 and reported, never partially emitted. Hierarchy and level names are de-duplicated within their parent.
+If a hierarchy name also names a column (case-insensitively), it becomes `<name> Hierarchy`,
+with a numeric suffix if necessary. The columns and ordered level bindings are unchanged;
+the renamed hierarchy carries `annotation TableauHierarchyName` with its source name.
 
 ---
 

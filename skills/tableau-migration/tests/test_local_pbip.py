@@ -8,6 +8,8 @@ import json
 import os
 import sys
 
+import pytest
+
 HERE = os.path.dirname(__file__)
 SCRIPTS = os.path.join(os.path.dirname(HERE), "scripts")
 sys.path.insert(0, SCRIPTS)
@@ -65,6 +67,27 @@ def test_write_local_pbip_layout_and_schema(tmp_path):
         open(os.path.join(dest, "Superstore.Report", "definition.pbir"), encoding="utf-8").read()
     )
     assert pbir["datasetReference"]["byPath"]["path"] == "../Superstore.SemanticModel"
+
+
+@pytest.mark.parametrize("name", ["Measures", "'Measures'", "mEaSuReS"])
+def test_write_local_pbip_rejects_unsupported_table_before_writing(tmp_path, name):
+    parts = _model_parts()
+    parts["definition/tables/Orders.tmdl"] = f"table {name}\n\tcolumn Amount\n"
+    dest = tmp_path / "out"
+
+    with pytest.raises(ValueError, match="Power BI Desktop.*rename") as exc:
+        A.write_local_pbip(parts, str(dest), model_name="Ledger")
+
+    assert name.strip("'") in str(exc.value)
+    assert not dest.exists(), "reject before writing either model, report, or PBIP pointer"
+
+
+def test_write_local_pbip_checks_declarations_not_filenames_or_project_names(tmp_path):
+    parts = _model_parts()
+    parts["definition/tables/Measures.tmdl"] = parts.pop("definition/tables/Orders.tmdl")
+    parts["definition/tables/_Measures.tmdl"] = "table _Measures\n"
+    pbip = A.write_local_pbip(parts, str(tmp_path / "out"), model_name="Measures")
+    assert os.path.isfile(pbip)
 
 
 def test_write_local_pbip_distinct_report_name(tmp_path):

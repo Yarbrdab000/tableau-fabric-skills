@@ -12,7 +12,105 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.384.0` -> `2.385.0`): protect the bound report and deploy handoffs.**
+  Regression tests read the emitted project to verify saved parameter values and exact lint
+  findings on repeated worksheets. A mocked deploy checks that compact paths preserve Fabric
+  model identity and bind the report to the returned model ID. No migration behavior changed.
+
 ### Fixed
+
+- **`tableau-migration` (skill `2.383.0` -> `2.384.0`): report structural lint evidence from
+  the bound project (#173, handoff).** `summary.md` names worksheets with findings, and
+  `report.json` includes the exact visual-part diagnostics. An incomplete check or an absent
+  or unreadable visual part cannot count as clean. `rebuilt` still describes emission, not
+  a Desktop render; report and model definitions are unchanged.
+
+- **`tableau-migration` (skill `2.382.0` -> `2.383.0`): name report bindings that need
+  re-validation when a placeholder partition is replaced (#166 Case B).** The migration
+  summary identifies the affected tables and columns; `report.json` also names the exact
+  PBIR parts. A needs-review note on a real query does not trigger this warning. No report
+  bindings, upstream identifier casing, or model definitions are changed.
+
+- **`tableau-migration` (skill `2.381.0` -> `2.382.0`): preserve raw coordinate pairs on plain
+  Circle scatter plots (#197).** Put one unaggregated numeric column on each native scatter
+  axis rather than summing them into a card. Exclude blank coordinates without dropping real
+  zeroes; no hidden key or model change is needed. Authored aggregations and existing grouped
+  scatters are unchanged. The migration warning calls out Power BI's dense-plot sampling.
+
+- **`tableau-migration` (skill `2.380.0` -> `2.381.0`): shorten the workbook model folder when
+  that alone clears Power BI Desktop path limits (#194).** On Windows, the converter checks
+  Desktop's Open and model Save path budgets separately. It can bind the report to a shorter
+  `model.SemanticModel` folder without changing the `.pbip`, report, table, or inferred Fabric item
+  names. The CLI and migration summary explain any rename or remaining path problem; a bundle
+  that was written but is still over budget is not presented as ready to open.
+
+### Added
+
+- **`tableau-migration` (skill `2.379.0` -> `2.380.0`): document the interactive row-date grain
+  repair in the generated handoff (#204).** For a finite Daily/Weekly/Monthly switch, the work
+  order explains how to use static date columns and a single-select field parameter in the
+  visual's grouping well. The converter still reports the original calculation as unresolved;
+  it does not substitute a refresh-time column or claim an automatic repair.
+
+### Fixed
+
+- **`tableau-migration` (skill `2.378.0` -> `2.379.0`): keep discrete integer dimensions
+  categorical without changing their type (#198).** Confirmed nominal and ordinal integer
+  dimensions default to no summarization or thousands separators. A sole discrete integer
+  category uses a categorical axis and the Tableau caption unless the author overrides or hides
+  the title. Explicit supported number formats are kept; leading zeros are not guessed.
+
+### Added
+
+- **`tableau-migration` (skill `2.377.0` -> `2.378.0`): retain otherwise empty dashboards when
+  Measure Values has no member list (#202).** The authored page displays a static notice
+  explaining how to supply a Measure Names inclusion list in Tableau. The worksheet stays
+  warned and unsupported; no member binding is inferred.
+
+- **`tableau-migration` (skill `2.376.0` -> `2.377.0`): accept caller-supplied short physical
+  names for local estate assets (#205).** `--physical-names` validates a complete map before
+  writing and uses the IDs for generated artifact paths, while preserving report/model display
+  names and published-datasource lookup keys. The deployment helper reads the original model
+  name for mapped output and retains legacy folder-stem naming for unmapped models.
+  `--capabilities` advertises support without building a bundle.
+
+### Fixed
+
+- **`tableau-migration` (skill `2.375.0` -> `2.376.0`): save parameter selections in their bound
+  column's domain (#203).** Workbook-confirmed source-column equality slicers use the raw saved
+  value rather than its display alias. Label-keyed pickers retain alias selection, field-parameter
+  group-by overrides keep priority, and date/numeric raw controls retain typed literals. The binding
+  carries additive `selection_domain` provenance; invalid explicit domains fail instead of guessing.
+
+- **`tableau-migration` (skill `2.374.0` -> `2.375.0`): correct the table-calculation review
+  signpost and show guidance on both handoff lists (guidance half of #196).** Reviewers are
+  directed to verify the specific calculation is emitted and bound in the report, then use a
+  supported report or addressing-aware model route. A deliberate model stub is not treated as
+  proof that another layer carries it. `needs_review` now repeats `requests[].category_guidance`
+  additively, so the advice reaches the triage surface. This does not recover the missing
+  calculations; their numeric parity work remains open.
+
+- **`tableau-migration` (skill `2.373.0` -> `2.374.0`): stop before shipping a PBIP whose table
+  uses Desktop's reserved `Measures` name (#199).** The writer checks actual table declarations
+  before writing a project and names the source relation to rename; it does not silently rebind
+  DAX or change source navigation. The model's additive `desktop_table_names_supported` check
+  discloses the same limitation. `_Measures`, table filenames, and model/project display names
+  are not mistaken for the reserved table. Model-only output remains available.
+
+- **`tableau-migration` (skill `2.372.0` -> `2.373.0`): disambiguate hierarchy names that collide
+  with columns on their host table (#200).** The enrichment writer checks the actual emitted
+  table's columns and hierarchies case-insensitively before adding a drill path. A collision
+  gets a `Hierarchy` suffix (numbered when occupied), while its original name is retained in
+  `TableauHierarchyName`. The column identities and ordered level bindings do not change.
+
+- **`tableau-migration` (skill `2.371.0` -> `2.372.0`): trim calculation measure names consistently
+  in declarations, dependent DAX, and report bindings (#201).** A trailing-space Tableau caption
+  already emitted a trimmed declaration but seeded an untrimmed cross-calculation reference.
+  Both model/report naming rules now trim outer whitespace before their bracket-removal path.
+  Canonical CLI regressions inspect both model copies, with leading-space, trailing-space and
+  exact-name controls; interior caption whitespace is unchanged.
 
 - **`tableau-migration` (skill `2.370.0` → `2.371.0`): a Visual Calculation now walks an axis the
   visual actually groups on, instead of a hardcoded `ROWS`.**

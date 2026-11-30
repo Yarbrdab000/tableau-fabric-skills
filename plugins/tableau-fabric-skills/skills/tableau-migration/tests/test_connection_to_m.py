@@ -2502,6 +2502,37 @@ def test_emit_analysis_services_is_flagged_scaffold_not_m(cls):
     assert '(#"Server", #"Database")' not in body
 
 
+@pytest.mark.parametrize("map_id", [False, True])
+def test_integer_dimensions_keep_physical_type_but_do_not_sum(map_id):
+    # The only change to the source type of Order ID is that it is a physical integer.
+    xml = LIVE_SQLSERVER.replace("<local-type>string</local-type>",
+                                 "<local-type>integer</local-type>", 1)
+    field_id = "Logical Order Key" if map_id else "Order ID"
+    if map_id:
+        xml = xml.replace("<metadata-records>", """<cols>
+          <map key='[Logical Order Key]' value='[Orders].[Order ID]' />
+        </cols><metadata-records>""")
+    xml = xml.replace("</datasource>", f"""
+      <column caption='Order number' name='[{field_id}]' datatype='integer'
+              role='dimension' type='ordinal' />
+      <column name='[Quantity]' datatype='integer' role='measure' type='quantitative' />
+    </datasource>""")
+    desc = parse_tds(xml)
+    text = emit_table_tmdl_m(desc["relations"][0], desc, "DirectQuery")
+    key = text.split("\tcolumn Order_ID\n", 1)[1].split("\n\tcolumn ", 1)[0]
+    quantity = text.split("\tcolumn Quantity\n", 1)[1].split("\n\tpartition ", 1)[0]
+    assert "dataType: int64" in key and 'sourceColumn: "Order ID"' in key
+    assert "summarizeBy: none" in key
+    assert "formatString: 0\n" in key
+    assert "summarizeBy: sum" in quantity and "formatString: #,0" in quantity
+
+    # Authored formats can carry a domain-specific width; preserve the instruction, not a guess.
+    formatted = parse_tds(xml.replace("type='ordinal' />", "type='ordinal' default-format='n00000' />"))
+    text = emit_table_tmdl_m(formatted["relations"][0], formatted, "DirectQuery")
+    key = text.split("\tcolumn Order_ID\n", 1)[1].split("\n\tcolumn ", 1)[0]
+    assert "formatString: 00000\n" in key
+
+
 def test_emit_table_none_when_no_columns():
     rel = {"kind": "table", "name": "Empty", "item": "Empty", "columns": []}
     assert emit_table_tmdl_m(rel, {"connection_class": "sqlserver"}, "Import") is None

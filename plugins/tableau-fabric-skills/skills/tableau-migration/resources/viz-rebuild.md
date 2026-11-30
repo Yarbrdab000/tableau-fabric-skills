@@ -157,12 +157,25 @@ column/line/area). A shelf with a mixed or empty role is skipped, and non-cartes
 (matrix/pie/scatter/maps) ignore axis titles entirely (warn-never-wrong: never guess which axis a
 title belongs to). Title font/colour/size styling is a Tier-2 concern and is not reproduced.
 
+For a single unaggregated integer dimension on a discrete category axis, the rebuild explicitly
+selects `Categorical` and uses the source caption instead of the physical column name. Authored
+axis titles and hidden headers still win. In Import/DirectQuery models, a physical `int64` field
+identified as a nominal or ordinal dimension defaults to **Don't summarize** and no digit grouping.
+An explicit supported format is preserved; leading zeros are not inferred from a field name or
+from the raw values.
+
 ### Scatter / card / pie role mapping
 
 - **Scatter** (`scatterChart`): the measure on **columns** → `X`, the measure on **rows** → `Y`,
   the disaggregating dimension (`detail` or an axis dim) → `Category`, a `color` dimension →
-  `Series`, a `size` measure → `Size`. Two measures with *no* dimension fall back to a card
-  (orientation/series would be a guess), per the small-correct-slice rule.
+  `Series`, a `size` measure → `Size`. A plain, single-pane `Circle` with one raw numeric
+  `None`/`:qk` column on each axis from the same table and no marks encodings binds both
+  columns directly, without `Category` or a model key. Duplicate coordinate pairs share a
+  position. The visual excludes blank coordinates but keeps numeric zero. A dashboard's
+  fixed axis range still applies; interactive filters stay on the slicer path. Power BI can
+  sample dense plots; compare point coverage with Tableau
+  instead of treating the model's distinct-pair count as the rendered count. The fallback for
+  authored aggregates with no grouping dimension is unchanged.
 - **Card / KPI** (`card` for a single value, `multiRowCard` for several): a measure on the marks
   shelf (rows/cols) or on the `label`/`size` encoding with no dimension. A bare big-number KPI
   tile (e.g. `SUM(Sales)` on the Text encoding) is detected this way; the dedicated PBIR `kpi`
@@ -223,8 +236,12 @@ pseudo-fields.
 
 The ordered member list comes from the worksheet's categorical filter on `[:Measure Names]`
 (its `member` entries are in document = shelf order); a `<manual-sort>` dictionary is the
-fallback when no such filter is present. Routing by mark + where the (implicit) `Measure Names`
-pill sits:
+fallback when no such filter is present. If no member list can be recovered, the worksheet
+remains unsupported; the converter does not guess the measures. A dashboard that would
+otherwise be dropped for lack of rebuilt visuals keeps its original name and displays a notice:
+add an explicit Measure Names filter in Tableau, select the measures to keep, and migrate again.
+The notice is not a data visual. Routing depends on the mark and where the (implicit)
+`Measure Names` pill sits:
 
 | Tableau pattern                                                        | Result                                  |
 | ---------------------------------------------------------------------- | --------------------------------------- |
@@ -630,7 +647,7 @@ model, so it is supplied to the rebuild through the optional `param_binding` con
 
 ```
 param_binding = {
-  "slicers": { "<parameter internal_name>": {"table", "column", "single_select"?, "caption"?} },
+  "slicers": { "<parameter internal_name>": {"table", "column", "single_select"?, "caption"?, "selection_domain"?} },
   "flags":   { "<tableau filter token>":    {"entity", "measure", "value", "visuals", "status"?} }
 }
 ```
@@ -644,6 +661,12 @@ standing warning is dropped. `single_select` is **recorded** for a later (Tier-2
 pass but no single-select object is emitted yet (no verified PBIR shape — warn-never-wrong defers
 the toggle rather than risk an unfaithful visual). A value-picker (disconnected picker-table)
 parameter arrives in the same `{table, column}` slicer shape and rebuilds identically.
+
+Saved selections follow the **bound column's domain**, not merely the parameter's display text.
+Workbook-confirmed source-column equality bindings carry `selection_domain: "raw"` and save the
+stored member (`TECH_A`), never its display alias (`Technology A`). Date/numeric raw bindings use
+typed literals. Label-keyed model pickers retain display selection (`"display"`, also the legacy
+default when the marker is absent); field-parameter group-by selection overrides remain authoritative.
 
 The `flags` map carries a **model keep-flag** — a parameter-driven keep calc (e.g. a relative-date
 window selector that returns a keep-value to KEEP a mark and is `BLANK` otherwise) that the model

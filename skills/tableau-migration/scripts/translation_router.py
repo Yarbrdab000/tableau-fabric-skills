@@ -35,8 +35,8 @@ MODEL_OBJECT_PARAMETER = "model_object_parameter"
 
 # A table calc whose partition/order/scope (Tableau "Compute Using" addressing) is not recoverable
 # from the bare ``.tds`` -- the value is well-defined only against a worksheet's layout. The agent
-# supplies the addressing (from workbook context when a ``.twb`` is available) then emits the
-# windowed DAX (running total / OFFSET / RANKX / partition aggregate).
+# first checks whether the report carries the calc, then recovers addressing for a supported
+# report or model translation. A deliberate model stub is not evidence of report-layer coverage.
 MISSING_ADDRESSING_INTENT = "missing_addressing_intent"
 
 # An LOD whose result depends on the visual's dimensionality (INCLUDE/EXCLUDE, a bare LOD needing
@@ -87,15 +87,24 @@ _GUIDANCE = {
         "builds a field-parameter table per swap, and emit_value_parameters() builds the what-if "
         "table + value measure and returns a param_resolver that inlines the selection. Parse the "
         "parameter definitions from the .twb/.tds with parse_parameters() first. Rebind the calc to "
-        "the selected value; oracle-verify at a fixed selection when data is landed."
+        "the selected value; oracle-verify at a fixed selection when data is landed. If a finite "
+        "string parameter instead switches a row-level date between Daily, Weekly, and Monthly, "
+        "do not put SELECTEDVALUE in a refresh-time column. Create one static date column per "
+        "grain, using the source week start, and build a field parameter over those columns. Use "
+        "that field parameter in a single-select slicer and replace the stub in the visual's "
+        "grouping field well with the field parameter. Save the Tableau default and verify the "
+        "grouping and values at each selection. This is manual; keep the stub in review. See "
+        "resources/second-compiler.md#worked-example--a-row-date-grain-selector."
     ),
     MISSING_ADDRESSING_INTENT: (
-        "This is a table calculation whose partition/order/scope (Tableau 'Compute Using') is not "
-        "carried by the .tds. Recover the addressing from worksheet context (the .twb 'ordering-type' "
-        "+ <order>/<sort> and the rows/cols shelf layout) when available, then emit the windowed DAX: "
-        "cumulative -> running total or time-intelligence, prior value/offset -> OFFSET, rank -> RANKX "
-        "over the partition, partition size/row number -> COUNTROWS/RANKX over ALLSELECTED. State the "
-        "inferred partition + order for review; if addressing is unrecoverable, keep the stub."
+        "Check the workbook/report layer first: a table calculation may be carried by an emitted "
+        "Visual Calculation, but a deliberate model stub is not evidence that it is. Verify this "
+        "specific calc is emitted and bound in the visual. Recover its partition/order/scope "
+        "(Tableau 'Compute Using') from worksheet context: the .twb 'ordering-type', <order>/<sort> "
+        "and rows/cols shelf layout. Use a supported report Visual Calculation, or an "
+        "addressing-aware model translation only if it accepts the complete formula. If neither "
+        "path supports it, the calculation is still missing: keep the preserved-formula stub and "
+        "report the gap. Do not retry the plain measure path or assume 'by design' means handled."
     ),
     MISSING_OUTER_AGGREGATION: (
         "This LOD's result depends on the visual's dimensionality, so the deterministic tier will not "

@@ -97,14 +97,18 @@ def test_a_filter_pill_is_never_rewrapped():
 
 
 def test_continuous_disaggregated_measure_is_summed_and_warned():
-    block = _measure_branch()
-    assert 'if code == "qk":' in block
-    assert 'field["aggregation"] = "Sum"' in block
-    assert 'field["binding"] = "aggregation"' in block
-    # Warned, never silent: the rebuild is NOT what Tableau draws, and a reader comparing the two
-    # side by side has to be able to find out why the marks collapsed.
-    assert "warnings.append" in block
-    assert "disaggregated measure" in block
+    ds, token = "federated.source", "none:Sales:qk"
+    base = {(ds, "Sales"): {
+        "caption": "Sales", "role": "measure", "datatype": "real", "is_calc": False,
+    }}
+    instances = {(ds, token): {"column": "Sales", "derivation": "None"}}
+    index = {(ds, "Sales"): {"entity": "Orders", "property": "Sales", "datatype": "real"}}
+    warnings = []
+    field = T._resolve_field(ds, token, base, instances, index, {}, "Bar chart Example", warnings)
+    assert field["aggregation"] == "Sum"
+    assert field["binding"] == "aggregation"
+    (warning,) = warnings
+    assert "disaggregated measure 'Sales' rebuilt as SUM" in warning["reason"]
 
 
 def test_discrete_measure_pill_groups_rather_than_being_wrapped():

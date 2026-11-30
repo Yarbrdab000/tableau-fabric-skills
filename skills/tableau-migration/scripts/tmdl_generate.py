@@ -2077,7 +2077,29 @@ def _inject_display_folders(table_tmdl, folders):
 
 def _inject_hierarchies(table_tmdl, hierarchies):
     """Insert hierarchy blocks just before the table's first ``partition`` declaration."""
-    block = "".join(generate_hierarchy_tmdl(h["name"], h["levels"]) for h in hierarchies)
+    used = set()
+    for line in table_tmdl.splitlines():
+        for kind in ("column", "hierarchy"):
+            name = _decl_name(line, kind)
+            if name is not None:
+                used.add(name.casefold())
+    blocks = []
+    for h in hierarchies:
+        if not h["levels"]:
+            continue
+        name = h["name"]
+        final = name
+        if final.casefold() in used:
+            base = f"{name} Hierarchy"
+            final, n = base, 2
+            while final.casefold() in used:
+                final, n = f"{base} {n}", n + 1
+        used.add(final.casefold())
+        rendered = generate_hierarchy_tmdl(final, h["levels"])
+        if final != name:
+            rendered += tmdl_annotation_value("TableauHierarchyName", name)
+        blocks.append(rendered)
+    block = "".join(blocks)
     if not block:
         return table_tmdl
     idx = table_tmdl.find("\tpartition ")

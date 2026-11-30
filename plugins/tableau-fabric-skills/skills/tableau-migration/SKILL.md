@@ -189,11 +189,13 @@ Set two paths and run **every** later command from `$RUN`:
   (`…\<Workbook>.Report\definition\pages\<page>\visuals\<visual>\visual.json`), so a long root can push
   a file past the Windows **MAX_PATH (260)** limit. The build itself handles this — deep writes and the
   Fabric deploy use Windows extended-length (`\\?\`) paths, so a long root **no longer fails the build**
-  (and a long root deployed straight to Fabric is fine). The reason to keep it short is the **local**
-  `.pbip`: to open it in **Power BI Desktop** on a deep path you'd otherwise need Windows long paths
-  enabled, so a short root keeps the local project openable everywhere. (Only a genuinely unwritable path
-  still marks that workbook `failed` with a `path_too_long` reason in `report.json`.) To pin a different
-  root, pass `--root <dir>` to `new_run.py`.
+  (and a long root deployed straight to Fabric is fine). On Windows, a rebuilt workbook can use
+  `model.SemanticModel` when shortening only that inner folder brings the project within the
+  observed Desktop Open and model Save limits. The CLI and `summary.md` explain the change; the
+  `.pbip` name and the report folder stay the same. If a path is still over budget, shorten the
+  output root or use `--physical-names` before handing off the local project: **Power BI Desktop
+  can refuse it even with Windows long paths enabled**. To pin a different root, pass
+  `--root <dir>` to `new_run.py`.
 
 `in\` (fetched inputs) and `out\` (the built bundle) live **under `$RUN`, never under `$SKILL`** — that
 keeps the run clear of the skill's bundled sample datasources and never pollutes the installed skill.
@@ -513,10 +515,10 @@ Get-ChildItem .\out\semantic_models -Directory | ForEach-Object {
 }
 ```
 
-The deployed **model name** defaults to the `.SemanticModel` folder stem — a filesystem-safe form of the
-datasource name (spaces / parens / apostrophes may become `_`, sometimes doubled, e.g.
-`Databricks_Example_-_Tier_1__Lod_s_`). For a clean display name, add `--model-name "<Real Name>"` to
-that model's call.
+The deployed **model name** defaults to the `.SemanticModel` folder stem, except for a bundle
+built with `--physical-names`: that model uses its original `.platform` display name.
+`--model-name "<Real Name>"` overrides either default. See
+[short physical names](resources/migration-report.md#short-physical-names) for the local-build option.
 
 > **Avoid duplicate models for the same datasource.** The name a datasource gets depends on **how** it was
 > migrated: **standalone** it takes the sanitized folder stem above; **inside a workbook** it lands in that
