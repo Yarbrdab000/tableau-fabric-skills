@@ -60,7 +60,11 @@ try:  # works whether imported as a package or run with scripts/ on sys.path
                                  _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
     from .parameters import parse_parameters
     from .workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
-    from .workbook_calc_usage import workbook_calc_usage
+    from .workbook_calc_usage import (
+        workbook_calc_usage, related_fixed_lod_usage, qualified_worksheet_filters, keeps_only_true,
+        _worksheet_views,
+    )
+    from .calc_to_dax import related_fixed_lod_shape, row_filter_field_references
     from .tmdl_generate import tableau_measure_format_to_pbi
     from . import fetch_tds as F
 except ImportError:
@@ -74,7 +78,11 @@ except ImportError:
                                 _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
     from parameters import parse_parameters
     from workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
-    from workbook_calc_usage import workbook_calc_usage
+    from workbook_calc_usage import (
+        workbook_calc_usage, related_fixed_lod_usage, qualified_worksheet_filters, keeps_only_true,
+        _worksheet_views,
+    )
+    from calc_to_dax import related_fixed_lod_shape, row_filter_field_references
     from tmdl_generate import tableau_measure_format_to_pbi
     import fetch_tds as F
 
@@ -572,6 +580,7 @@ def extract_calculations(xml_text, *, include_dimensions=False):
     # the same calc collapses (as before) while a same-captioned calc with a DIFFERENT formula --
     # another datasource island's own version -- survives under an island-qualified name.
     seen = {}
+    filter_sources = {}
     used = set()  # every emitted name, lower-cased; keeps an island-qualified name unique
     # Map each <column> element (by object identity) to its owning datasource caption. In a
     # multi-datasource workbook the same caption means different things per datasource, so a calc's
@@ -586,7 +595,7 @@ def extract_calculations(xml_text, *, include_dimensions=False):
         for c in (x for x in ds_el.iter() if _local(x.tag) == "column"):
             col_ds.setdefault(id(c), ds_name)
 
-    def _claim(caption, formula, col_el):
+    def _claim(caption, formula, col_el, *, row_filter=False):
         """Reserve an emitted name for this calc, or ``None`` when it is a true duplicate.
 
         First sighting of a caption keeps the caption verbatim (byte-identical to the previous
@@ -594,14 +603,21 @@ def extract_calculations(xml_text, *, include_dimensions=False):
         differs is another island's calc and gets an island-qualified name when one is available.
         """
         low = caption.lower()
+        island = col_ds.get(id(col_el))
+        key = (low, formula, col_el.get("name"))
+        scoped_copy = False
+        if row_filter and island and key[2]:
+            sources = filter_sources.setdefault(key, set())
+            scoped_copy = bool(sources and island not in sources)
+            sources.add(island)
         forms = seen.get(low)
         if forms is None:
             seen[low] = {formula: caption}
             used.add(low)
             return caption
-        if formula in forms:
+        if formula in forms and not scoped_copy:
             return None
-        alt = _island_qualified_calc_name(caption, col_ds.get(id(col_el)), used)
+        alt = _island_qualified_calc_name(caption, island, used)
         if alt is None:
             return None
         forms[formula] = alt
@@ -634,7 +650,9 @@ def extract_calculations(xml_text, *, include_dimensions=False):
             if not include_dimensions:
                 skipped.append({"name": caption, "reason": f"non-measure calculated field (role={role})"})
                 continue
-            emitted = _claim(caption, formula, col)
+            row_filter = (col.get("datatype") == "boolean"
+                          and "[parameters]." in formula.casefold())
+            emitted = _claim(caption, formula, col, row_filter=row_filter)
             if emitted is None:
                 skipped.append({"name": caption, "reason": "duplicate calculated-field name"})
                 continue
@@ -656,6 +674,10 @@ def extract_calculations(xml_text, *, include_dimensions=False):
         if emitted != caption:
             entry["base_name"] = caption
         entry["datasource"] = col_ds.get(id(col))
+        if related_fixed_lod_shape(formula):
+            proof = related_fixed_lod_usage(root, entry["datasource"], internal_name, row_filter_field_references)
+            if proof is not None:
+                entry["related_fixed_lod_usage"] = proof
         # Tableau's declared result type, carried so the model build can recognise a STRING-valued
         # measure (a categorical label calc such as ``IF SUM([Profit]) < 0 THEN "negative" ELSE
         # "positive" END``) and give it a colour twin. Additive; absent when undeclared.
@@ -2766,17 +2788,44 @@ def _scope_flag_visuals(twb_text, res_report):
     fb = (res_report or {}).get("filter_bindings")
     if not isinstance(fb, dict) or not fb:
         return
-    try:
-        calc_usage = (workbook_calc_usage(twb_text) or {}).get("calcs") or {}
-    except Exception:
+    specs = [spec for spec in fb.values() if isinstance(spec, dict)]
+    legacy = [spec for spec in specs if not spec.get("source_datasource")]
+    scoped = [spec for spec in specs if spec.get("source_datasource")]
+    if legacy:
+        try:
+            calc_usage = (workbook_calc_usage(twb_text) or {}).get("calcs") or {}
+        except Exception:
+            calc_usage = {}
+        for spec in legacy:
+            entry = calc_usage.get(spec.get("calc_id"))
+            if isinstance(entry, dict) and entry.get("worksheets"):
+                spec["visuals"] = list(entry["worksheets"])
+    if not scoped:
         return
-    for spec in fb.values():
-        if not isinstance(spec, dict):
+    for spec in scoped:
+        spec["visuals"] = []
+    try:
+        root = ET.fromstring((twb_text or "").lstrip("\ufeff"))
+    except ET.ParseError:
+        return  # Empty scope is disclosed by the report emitter as unapplied.
+    raw_by_label = {}
+    for ds_group in root:
+        if _local(ds_group.tag) == "datasources":
+            for ds in ds_group:
+                raw = ds.get("name")
+                if raw:
+                    raw_by_label.setdefault(ds.get("caption") or raw, set()).add(raw)
+    views = list(_worksheet_views(root))
+    for spec in scoped:
+        raw_names = raw_by_label.get(spec["source_datasource"], ())
+        if len(raw_names) != 1:
             continue
-        cid = spec.get("calc_id")
-        entry = calc_usage.get(cid) if cid else None
-        if isinstance(entry, dict) and entry.get("worksheets"):
-            spec["visuals"] = list(entry["worksheets"])
+        raw, = raw_names
+        spec["visuals"] = sorted({
+            ws.get("name") for ws, view, _ in views if ws.get("name")
+            for cid, filt in qualified_worksheet_filters(ws, view, raw)
+            if cid == spec.get("calc_id") and keeps_only_true(filt)
+        })
 
 
 def _param_binding_from_model(res_report):
@@ -2876,6 +2925,8 @@ def _param_binding_from_model(res_report):
             "value": pred.get("value", 1),
             "visuals": list(spec.get("visuals") or []),
         }
+        if spec.get("source_caption"):
+            flags[token]["source_caption"] = spec["source_caption"]
 
     if not slicers and not flags and not values:
         return None

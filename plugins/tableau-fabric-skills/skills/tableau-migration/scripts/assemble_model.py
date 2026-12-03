@@ -54,6 +54,7 @@ try:  # package or scripts-on-path
     from .calc_to_dax import (
         translate_tableau_calc_to_dax,
         translate_tableau_calc_to_dax_typed,
+        related_fixed_lod_shape, translate_related_fixed_lod,
         translate_tableau_calc_to_column_dax,
         translate_tableau_calc_to_column_dax_typed,
         translate_aggregated_param_row_calc,
@@ -107,6 +108,7 @@ except ImportError:
     from calc_to_dax import (
         translate_tableau_calc_to_dax,
         translate_tableau_calc_to_dax_typed,
+        related_fixed_lod_shape, translate_related_fixed_lod,
         translate_tableau_calc_to_column_dax,
         translate_tableau_calc_to_column_dax_typed,
         translate_aggregated_param_row_calc,
@@ -1052,7 +1054,7 @@ def translate_flag_gated_measure(formula, resolver, flag_ref_lookup, *, param_re
 
 
 def _param_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
-                           reserved_names=None, skip_lower=None, resolve_for=None):
+                           reserved_names=None, skip_lower=None, resolve_for=None, island_tables=None):
     """Recognize a row-level BOOLEAN calc of parameter(s) vs a data column used as a keep-filter.
 
     The peer of :func:`build_date_window_flags` for the *general* parameter-range predicate — e.g.
@@ -1091,8 +1093,17 @@ def _param_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
     # ``resolve`` and is byte-for-byte unchanged.
     _island_dss = {(c or {}).get("datasource") for c in (calcs or [])}
     _island_dss = {d for d in _island_dss if d}
+    sources_by_id = {}
+    for calc in calcs or []:
+        cid, source = _calc_id_key(calc), calc.get("datasource")
+        if cid and source:
+            sources_by_id.setdefault(cid, set()).add(source)
 
     def _rc(calc):
+        source = calc.get("datasource")
+        if len(sources_by_id.get(_calc_id_key(calc), ())) > 1 and island_tables:
+            scope = island_tables.get(source, set()) & known_tables
+            return lambda caption: resolve.resolve_in_tables(caption, scope)
         if not resolve_for:
             return resolve
         return _best_scoped_resolver(
@@ -1170,6 +1181,11 @@ def _param_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
                 "predicate_dax": pred,
             },
         }
+        if len(sources_by_id.get(cid, ())) > 1:
+            authored_name = calc.get("base_name") or name
+            filter_bindings[name].update(source_datasource=calc["datasource"], source_caption=authored_name)
+            flag_measures[-1]["source_datasource"] = calc["datasource"]
+            flag_measures[-1]["source_caption"] = authored_name
     return flag_measures, filter_bindings
 
 
@@ -1335,7 +1351,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                    flag_measures=None, resolve_for=None, inline_calcs=None,
                    related_tables=None, conformed_hubs=None, calc_outer_aggs=None,
                    row_scalar_table=None, colour_palettes=None, semantic_colours=False,
-                   row_count_tables=None, relationships=None):
+                   row_count_tables=None, relationships=None, related_fixed_lod=None):
     """Translate ``calcs`` and render the ``_Measures`` table TMDL + a per-measure report.
 
     ``calcs`` is an iterable of ``{"name": str, "formula": str}``. Calcs whose name is in
@@ -1394,14 +1410,18 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
     # at the end). Keyed by both the calc caption and its internal id, case-insensitive.
     flag_source_lower = set()
     flag_ref_lookup = {}
+    scoped_flag_refs = {}
     for _fm in (flag_measures or []):
         _fm_name = _fm.get("measure")
-        for _k in (_fm.get("source_calc_name"), _fm.get("source_calc_id")):
+        for _k in (_fm.get("source_calc_name"), _fm.get("source_calc_id"), _fm.get("source_caption")):
             if _k:
                 _kl = str(_k).strip().lower()
                 flag_source_lower.add(_kl)
                 if _fm_name:
-                    flag_ref_lookup[_kl] = _fm_name
+                    if _fm.get("source_datasource"):
+                        scoped_flag_refs.setdefault(_kl, {})[_fm["source_datasource"]] = _fm_name
+                    else:
+                        flag_ref_lookup[_kl] = _fm_name
     measures_tmdl = ""
     report = []
     suggestions = []
@@ -1571,19 +1591,35 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
     pending = [c for c in (calcs or [])
                if (c.get("name") or "").lower() not in consumed_lower
                and not _superseded_by_table_calc(c, superseded)]
+    nullable_measures = set()
+
+    def translate(calc):
+        dax, reason, used, dtype = translate_tableau_calc_to_dax_typed(
+            calc.get("formula", ""), _arc(calc), param_resolver=param_resolver,
+            measure_refs=measure_refs, known_tables=known_tables, inline_calcs=inline_calcs,
+            related_tables=related_tables, conformed_hubs=conformed_hubs,
+            nullable_measures=nullable_measures)
+        if dax is None and related_fixed_lod and calc.get("related_fixed_lod_usage") is not None:
+            match = related_fixed_lod(calc)
+            if match is not None:
+                return match, bool(match[0])
+        return (dax, reason, used, dtype), False
+
     changed = True
     while changed and pending:
         changed = False
         still = []
         for calc in pending:
             cname = calc["name"]
-            cdax, _r, _t, cdtype = translate_tableau_calc_to_dax_typed(
-                calc.get("formula", ""), _arc(calc), param_resolver=param_resolver,
-                measure_refs=measure_refs, known_tables=known_tables, inline_calcs=inline_calcs,
-                related_tables=related_tables, conformed_hubs=conformed_hubs)
+            (cdax, _r, _t, cdtype), is_related_fixed = translate(calc)
             if cdax:
                 # The reference must name the measure as EMITTED, not as Tableau captioned it.
                 entry = (dax_safe_measure_name(cname), cdtype or "number")
+                if cdtype == "number" and (is_related_fixed or (
+                        nullable_measures and any(
+                            measure_refs.get(f["caption"].strip().lower(), (None,))[0] in nullable_measures
+                            for f in field_references(calc.get("formula", "")) if not f["qualified"]))):
+                    nullable_measures.add(entry[0])
                 measure_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
                 if tid:
@@ -1644,10 +1680,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             continue  # superseded by a synthesized date-window flag measure (emitted below).
         if _superseded_by_table_calc(calc, superseded):
             continue  # the addressed table-calc form (emitted below) is the faithful one.
-        dax, reason, _ = translate_tableau_calc_to_dax(
-            formula, _arc(calc), param_resolver=param_resolver, measure_refs=measure_refs,
-            known_tables=known_tables, inline_calcs=inline_calcs, related_tables=related_tables,
-            conformed_hubs=conformed_hubs)
+        (dax, reason, _, _), _ = translate(calc)
         # Parameter-driven ROW-LEVEL calc consumed under one outer aggregation (e.g.
         # MAX(DATEDIFF([Date Parameter], [Order Date]))). Measure mode (above) correctly stubs its
         # bare row-level column, and the row-level pre-router refused it (a parameter has no static
@@ -1686,9 +1719,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         # The MAX-of-a-row-level-boolean stubs above; collapse it to ``IF([<Flag>]=1, [Measure])``
         # using the synthesized keep-flag measure. Fail-closed inside the recognizer.
         flag_gated = False
-        if not dax and flag_ref_lookup:
+        if not dax and (flag_ref_lookup or scoped_flag_refs):
+            refs = {token: name for token, name in flag_ref_lookup.items() if token not in scoped_flag_refs}
+            for token, candidates in scoped_flag_refs.items():
+                match = candidates.get(calc.get("datasource"))
+                if match is not None:
+                    refs[token] = match
             _fdax, _freason = translate_flag_gated_measure(
-                formula, _arc(calc), flag_ref_lookup, param_resolver=param_resolver,
+                formula, _arc(calc), refs, param_resolver=param_resolver,
                 measure_refs=measure_refs, known_tables=known_tables,
                 related_tables=related_tables, conformed_hubs=conformed_hubs)
             if _fdax:
@@ -4918,6 +4956,9 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         )
 
     resolve = build_m_field_resolver(descriptor)
+    tables_by_source = {}
+    for relation in tables:
+        tables_by_source.setdefault(relation.get("source_datasource"), set()).add(_table_display(relation))
 
     # Island-scoped resolver factory (multi-datasource workbook consolidation). In a CONSOLIDATED
     # workbook the same field caption can map to DIFFERENT physical tables across datasource islands,
@@ -5111,7 +5152,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     _pred_flags, _pred_bindings = _param_predicate_flags(
         all_calcs, resolve, param_resolver, known_tables=set(table_names),
         reserved_names=reserved | {(fm.get("measure") or "").lower() for fm in flag_measures},
-        skip_lower=_band_flag_sources, resolve_for=_raw_scoped_resolver)
+        skip_lower=_band_flag_sources, resolve_for=_raw_scoped_resolver,
+        island_tables=tables_by_source if descriptor.get("table_map") else None)
     flag_measures.extend(_pred_flags)
     for _tok, _spec in _pred_bindings.items():
         filter_bindings.setdefault(_tok, _spec)
@@ -5323,6 +5365,19 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # tables (never Date), so this can only remove co-occurrence paths, never a genuine FK path
     # (fail-closed: a pair with no real FK path still correctly stubs).
     conformed_hubs = set(date_table_names) if date_table_names else None
+    physical_tables = set(table_names) - set(date_table_names)
+
+    def related_fixed_lod(calc):
+        shape = related_fixed_lod_shape(calc.get("formula", ""))
+        if not shape:
+            return None
+        source = calc.get("datasource")
+        scope = physical_tables & tables_by_source.get(source if descriptor.get("table_map") else None, set())
+        edges = [r for r in all_rels if r.get("from_table") in scope and r.get("to_table") in scope]
+        return translate_related_fixed_lod(
+            shape, lambda caption: resolve.resolve_in_tables(caption, scope), edges,
+            **calc["related_fixed_lod_usage"])
+
     measures_table, measure_report, assisted_suggestions = _measures_part(
         calcs, measure_resolve, consumed=consumed, param_resolver=param_resolver,
         calc_lookup=calc_lookup if calc_lookup is not None else _calc_lookup_from(calcs),
@@ -5351,7 +5406,7 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         resolve_for=_measure_scoped_resolver,
         flag_measures=flag_measures, inline_calcs=inline_calcs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
-        calc_outer_aggs=calc_outer_aggs)
+        calc_outer_aggs=calc_outer_aggs, related_fixed_lod=related_fixed_lod)
     parts["definition/tables/_Measures.tmdl"] = measures_table
     table_names.append("_Measures")
 

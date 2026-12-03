@@ -19,6 +19,8 @@ from calc_to_dax import (
     validate_dax,
     date_attribute_binding,
     build_table_adjacency,
+    related_fixed_lod_shape,
+    translate_related_fixed_lod,
     _tokenize,
     _CalcError,
 )
@@ -41,6 +43,65 @@ def _resolver(caption):
 
 def _tx(formula):
     return translate_tableau_calc_to_dax(formula, _resolver)[0]
+
+
+_RELATED_DAYS = ("{FIXED [Record ID]: MAX(DATEDIFF('day', {FIXED [Record ID]:"
+                 "MAX({FIXED [Record ID]:MAX([Delivery Date])})}, [As Of]))}")
+_RELATED_FIELDS = {
+    "Record ID": ("Engagement", "Id", "string"),
+    "Stage": ("Engagement", "Stage", "string"),
+    "Delivery Date": ("Delivery", "Date", "dateTime"),
+    "Account": ("Contact", "AccountId", "string"),
+    "Program": ("Program", "Name", "string"),
+}
+_DELIVERY_REL = {"from_table": "Delivery", "from_col": "EngagementId",
+                 "to_table": "Engagement", "to_col": "Id", "cardinality": "many_to_one"}
+_PROGRAM_RELS = [
+    {"from_table": "Engagement", "from_col": "ContactId", "to_table": "Contact",
+     "to_col": "Id", "cardinality": "many_to_one"},
+    {"from_table": "Engagement", "from_col": "ProgramId", "to_table": "Program",
+     "to_col": "Id", "cardinality": "many_to_one"},
+]
+
+
+def test_related_fixed_days_uses_visible_delivery_grain_then_unfiltered_latest():
+    shape = related_fixed_lod_shape(_RELATED_DAYS)
+    dax, reason, tables, dtype = translate_related_fixed_lod(
+        shape, _RELATED_FIELDS.get, [_DELIVERY_REL], context_fields=["Stage"],
+        shelf_avg=True, today_fields=["as of"])
+    assert (reason, tables, dtype) == ("ok", {"Delivery", "Engagement"}, "number")
+    assert "AVERAGEX(FILTER(SUMMARIZE('Delivery', 'Engagement'[Id])" in dax
+    assert "MAX('Delivery'[Date]), REMOVEFILTERS(), TREATAS({__key}, 'Delivery'[EngagementId])" in dax
+    assert "IF(NOT ISBLANK(__latest), DATEDIFF(__latest, TODAY(), DAY))" in dax
+    assert related_fixed_lod_shape(_RELATED_DAYS.replace("{FIXED [Record ID]:MAX", "{FIXED [Stage]:MAX")) is None
+
+
+@pytest.mark.parametrize(("evidence", "reason"), [
+    ({"shelf_avg": False}, "authored AVG"),
+    ({"today_fields": []}, "TODAY()"),
+    ({"context_fields": ["Delivery Date"]}, "below its key"),
+    ({"relationships": [{**_DELIVERY_REL, "is_active": False}]}, "unambiguous"),
+    ({"relationships": [_DELIVERY_REL, {**_DELIVERY_REL, "from_col": "OtherId"}]}, "unambiguous"),
+    ({"relationships": [{**_DELIVERY_REL, "cardinality": "many_to_many"}]}, "one-side"),
+])
+def test_related_fixed_days_refuses_unproven_filter_order_or_grain(evidence, reason):
+    kwargs = {"context_fields": ["Stage"], "shelf_avg": True, "today_fields": ["as of"],
+              "relationships": [_DELIVERY_REL], **evidence}
+    dax, actual, _, _ = translate_related_fixed_lod(related_fixed_lod_shape(_RELATED_DAYS),
+                                                    _RELATED_FIELDS.get, **kwargs)
+    assert dax is None and reason in actual
+
+
+def test_related_fixed_countd_counts_program_names_per_visible_account_not_engagement_rows():
+    shape = related_fixed_lod_shape("AVG({FIXED [Account]: COUNTD([Program])})")
+    dax, reason, tables, dtype = translate_related_fixed_lod(
+        shape, _RELATED_FIELDS.get, _PROGRAM_RELS, context_fields=[])
+    assert (reason, tables, dtype) == ("ok", {"Engagement", "Contact", "Program"}, "number")
+    assert "SUMMARIZE('Engagement', 'Contact'[AccountId])" in dax
+    assert "VALUES('Engagement'[ProgramId]), REMOVEFILTERS(), TREATAS({__key}, 'Contact'[AccountId])" in dax
+    assert "DISTINCTCOUNTNOBLANK('Program'[Name]), REMOVEFILTERS(), TREATAS(__targets, 'Program'[Id])), 0)" in dax
+    for edges, context in [(_PROGRAM_RELS[:1], []), (_PROGRAM_RELS, ["Stage"])]:
+        assert translate_related_fixed_lod(shape, _RELATED_FIELDS.get, edges, context_fields=context)[0] is None
 
 
 def _col(formula):

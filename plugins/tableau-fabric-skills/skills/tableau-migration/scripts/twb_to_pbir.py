@@ -7021,6 +7021,7 @@ def _resolve_visual_flags(param_binding, ws_by_name, warnings):
         entity = spec.get("entity") or "_Measures"
         literal = _semantic_numeric_literal(str(spec.get("value", 1)))
         visuals = spec.get("visuals") or []
+        source_caption = spec.get("source_caption") or token
         if literal is None:
             warnings.append(_warn(
                 "filter", measure,
@@ -7051,7 +7052,7 @@ def _resolve_visual_flags(param_binding, ws_by_name, warnings):
             # the view, where hide and exclude are indistinguishable. Where they differ, we decline
             # and say why: an honest gap beats a confidently wrong number.
             _tcf = next((t for t in (ws_by_name[ws_name].get("table_calc_filters") or ())
-                         if t.get("caption") == token), None)
+                         if t.get("caption") == source_caption), None)
             if _tcf and _tcf.get("peers"):
                 warnings.append(_warn(
                     "worksheet", ws_name,
@@ -7064,7 +7065,7 @@ def _resolve_visual_flags(param_binding, ws_by_name, warnings):
             name = _sanitize(f"flag-{ws_name}-{token}")
             by_ws.setdefault(ws_name, []).append(
                 _flag_filter_container(entity, measure, literal, name))
-            resolved.append((ws_name, token))
+            resolved.append((ws_name, source_caption))
     if resolved:
         _drop_resolved_flag_warnings(warnings, resolved)
     return by_ws

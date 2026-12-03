@@ -4610,6 +4610,19 @@ def test_resolve_visual_flags_decimal_value_emits_double_literal():
     assert lit == "1.5D"
 
 
+def test_datasource_qualified_flag_clears_only_the_authored_caption_on_its_own_sheet():
+    token = "Date Filter (Enrollment)"
+    binding = _flag_pb(["Enrollment KPIs"], token=token, measure=token + " Flag")
+    binding["flags"][token]["source_caption"] = "Date Filter"
+    warnings = [{"scope": "worksheet", "name": sheet,
+                 "reason": "aggregate/measure filter on 'Date Filter' is not mapped"}
+                for sheet in ("Enrollment KPIs", "Intake KPIs")]
+    flags = _resolve_visual_flags(binding, {"Enrollment KPIs": {}, "Intake KPIs": {}}, warnings)
+    assert set(flags) == {"Enrollment KPIs"}
+    assert flags["Enrollment KPIs"][0]["field"]["Measure"]["Property"] == token + " Flag"
+    assert [w["name"] for w in warnings] == ["Intake KPIs"]
+
+
 def test_resolve_visual_flags_non_numeric_value_warns_and_skips():
     warnings = []
     by_ws = _resolve_visual_flags(_flag_pb(["A"], value="abc"), {"A": {}}, warnings)

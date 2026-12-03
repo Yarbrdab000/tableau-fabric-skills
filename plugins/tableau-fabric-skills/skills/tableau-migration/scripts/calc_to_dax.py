@@ -533,7 +533,7 @@ def _tokenize(formula):
 class _Parser:
     def __init__(self, toks, resolver, tables_used, mode="measure", param_resolver=None,
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
-                 conformed_hubs=None, related_wrap=None, tablecalc=None):
+                 conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=()):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
@@ -557,6 +557,7 @@ class _Parser:
         # DAX measure reference ``[X]`` of the referenced measure's real dtype (so downstream
         # type checks stay fail-closed). Empty -> the prior "bare field not valid" fallback.
         self.measure_refs = measure_refs or {}
+        self.nullable_values = {f"[{name.replace(']', ']]')}]" for name in nullable_measures}
         # known_tables: the model's table display names, enabling object-id COUNT -> COUNTROWS('T')
         # with validation. Empty -> trust the hash-stripped relation token.
         self.known_tables = set(known_tables) if known_tables else set()
@@ -805,8 +806,18 @@ class _Parser:
                 if v == "<>":
                     return (f"NOT(EXACT({left[0]}, {right[0]}))", "bool")
                 raise _CalcError("ordered text comparison is case-sensitive in Tableau; no faithful DAX form")
-            return (f"{left[0]} {v} {right[0]}", "bool")
+            return (self._null_propagating_binary(left[0], v, right[0]), "bool")
         return left
+
+    def _null_propagating_binary(self, left, op, right):
+        dax = f"{left} {op} {right}"
+        nullable = list(dict.fromkeys(x for x in (left, right) if x in self.nullable_values))
+        if nullable:
+            # DAX would read a missing FIXED value as zero in subtraction or an equality test.
+            guard = " && ".join(f"NOT ISBLANK({x})" for x in nullable)
+            dax = f"IF({guard}, {dax})"
+            self.nullable_values.add(dax)
+        return dax
 
     def _in_list(self, left):
         # Tableau `x IN (a, b, ...)` set membership. Every list element must share the operand's
@@ -871,7 +882,7 @@ class _Parser:
                 continue
             self._expect_number(left)
             self._expect_number(right)
-            left = (f"{left[0]} {op} {right[0]}", "number")
+            left = (self._null_propagating_binary(left[0], op, right[0]), "number")
         return left
 
     def _mul(self):
@@ -1490,37 +1501,7 @@ class _Parser:
         The ambiguity search itself is NOT depth-capped (only the emitted path is), so a second
         simple path beyond the hop cap is still detected and correctly forces a stub.
         """
-        adj = self.related_tables or {}
-        hubs = self.conformed_hubs or frozenset()
-        found = None                       # the first complete simple path, if any
-        budget = _COUNTD_MAX_EXPLORE
-        stack = [(c_table, (c_table,), frozenset((c_table,)))]
-        while stack:
-            node, tpath, visited = stack.pop()
-            budget -= 1
-            if budget <= 0:
-                return None                # too dense -> fail closed
-            for neighbor, _this_col, _neighbor_col in adj.get(node, ()):  # undirected
-                if neighbor == f_table:
-                    if found is not None:
-                        return None        # a 2nd simple path -> ambiguous
-                    found = tpath + (f_table,)
-                elif neighbor in hubs:
-                    continue               # conformed hub: not a valid ENTITY transit node
-                elif neighbor not in visited:
-                    stack.append((neighbor, tpath + (neighbor,), visited | {neighbor}))
-        if found is None:
-            return None                    # disconnected islands
-        path = list(found)
-        if len(path) - 1 > _COUNTD_MAX_HOPS:
-            return None                    # unique but too deep to emit
-        edges = []
-        for a, b in zip(path, path[1:]):
-            pairs = [(tc, nc) for (nb, tc, nc) in adj.get(a, ()) if nb == b]
-            if len(pairs) != 1:
-                return None                # missing or parallel/multi-key edge -> ambiguous
-            edges.append(pairs[0])
-        return path, edges
+        return _unique_relationship_path(c_table, f_table, self.related_tables, self.conformed_hubs)
 
     def _chained_treatas_countd(self, path, edges, f_col, cond_dax):
         """Fold a chain of TREATAS along ``path`` (>=1 edge) for a cross-table COUNTD(IF ...).
@@ -2441,6 +2422,25 @@ def field_references(formula):
         toks = _tokenize(formula or "")
     except _CalcError:
         return []
+    return _field_reference_entries(toks)
+
+
+def row_filter_field_references(formula):
+    """Return field refs only for a tokenizable predicate with known row-local constructs."""
+    try:
+        toks = _tokenize(formula or "")
+    except _CalcError:
+        return None
+    for i, (kind, val) in enumerate(toks):
+        if (kind == "op" and val in ("{", "}")) or (
+            kind == "id" and toks[i + 1:i + 2] == [("op", "(")]
+            and val.upper() not in {"ISNULL", "IFNULL", "ZN", "IIF", "NOT", "AND", "OR", "IN"}
+        ):
+            return None
+    return _field_reference_entries(toks) if toks else None
+
+
+def _field_reference_entries(toks):
     seen, out = set(), []
     for kind, val in toks:
         if kind == "field":
@@ -2682,7 +2682,7 @@ def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measur
 
 def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, measure_refs=None,
                                         known_tables=None, inline_calcs=None, related_tables=None,
-                                        conformed_hubs=None):
+                                        conformed_hubs=None, nullable_measures=()):
     """Like ``translate_tableau_calc_to_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -2701,12 +2701,13 @@ def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, 
     return _translate_measure_toks(
         toks, resolver, param_resolver=param_resolver, measure_refs=measure_refs,
         known_tables=known_tables, inline_calcs=inline_calcs,
-        related_tables=related_tables, conformed_hubs=conformed_hubs)
+        related_tables=related_tables, conformed_hubs=conformed_hubs,
+        nullable_measures=nullable_measures)
 
 
 def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=None,
                             known_tables=None, inline_calcs=None, related_tables=None,
-                            conformed_hubs=None):
+                            conformed_hubs=None, nullable_measures=()):
     """Measure-mode parse + the shared post-parse guards, over an ALREADY-tokenized formula.
 
     Lifted verbatim out of ``translate_tableau_calc_to_dax_typed`` (which now delegates here, so
@@ -2723,7 +2724,7 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
             toks, resolver, tables_used, param_resolver=param_resolver,
             measure_refs=measure_refs, known_tables=known_tables,
             inline_calcs=inline_calcs, related_tables=related_tables,
-            conformed_hubs=conformed_hubs).parse()
+            conformed_hubs=conformed_hubs, nullable_measures=nullable_measures).parse()
         # Single-table only: terms spanning >1 table fall back (a relationship path
         # does not guarantee the DAX filter context reproduces Tableau's result).
         if len(tables_used) > 1:
@@ -3928,6 +3929,139 @@ def _parse_fixed_lod(toks):
     if not dims or expect_field:  # empty or trailing comma
         return None
     return dims, inner
+
+
+def _unique_relationship_path(start, end, adjacency, hubs=None):
+    found = None
+    budget = _COUNTD_MAX_EXPLORE
+    stack = [(start,)]
+    while stack:
+        path = stack.pop()
+        budget -= 1
+        if budget <= 0:
+            return None
+        for neighbor, _, _ in (adjacency or {}).get(path[-1], ()):
+            if neighbor == end:
+                if found is not None:
+                    return None
+                found = path + (end,)
+            elif neighbor not in path and neighbor not in (hubs or ()):
+                stack.append(path + (neighbor,))
+    if found is None or len(found) - 1 > _COUNTD_MAX_HOPS:
+        return None
+    edges = []
+    for a, b in zip(found, found[1:]):
+        pairs = [(tc, nc) for nb, tc, nc in adjacency[a] if nb == b]
+        if len(pairs) != 1:
+            return None
+        edges.append(pairs[0])
+    return list(found), edges
+
+
+def _fixed_call_args(toks, name):
+    toks = _strip_outer_parens(toks)
+    if (len(toks) < 3 or not _tok_is_kw(toks[0], name)
+            or toks[1] != ("op", "(") or toks[-1] != ("op", ")")):
+        return None
+    depth, args, start = 0, [], 2
+    for i, tok in enumerate(toks[2:-1], 2):
+        if tok[0] == "op" and tok[1] in "({":
+            depth += 1
+        elif tok[0] == "op" and tok[1] in ")}":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif not depth and tok == ("op", ","):
+            args.append(toks[start:i])
+            start = i + 1
+    return None if depth else args + [toks[start:-1]]
+
+
+def related_fixed_lod_shape(formula):
+    """Recognize the two supported relationship-backed FIXED rollups without binding fields."""
+    try:
+        toks = _tokenize(formula)
+    except _CalcError:
+        return None
+    avg = _fixed_call_args(toks, "AVG")
+    lod = _parse_fixed_lod(avg[0] if avg and len(avg) == 1 else toks)
+    if not lod or len(lod[0]) != 1:
+        return None
+    (grain,), inner = lod
+    agg = _parse_simple_agg(inner)
+    if avg and agg and agg[0] == "COUNTD":
+        return "countd", grain, agg[1], None, False
+    maximum = _fixed_call_args(inner, "MAX")
+    diff = _fixed_call_args(maximum[0], "DATEDIFF") if maximum and len(maximum) == 1 else None
+    if not diff or len(diff) != 3 or diff[0] != [("str", "day")]:
+        return None
+    end = _parse_simple_field(diff[2])
+    if not end and _fixed_call_args(diff[2], "TODAY") != [[]]:
+        return None
+    inner_lod = _parse_fixed_lod(diff[1])
+    while inner_lod and [d.casefold() for d in inner_lod[0]] == [grain.casefold()]:
+        agg = _parse_simple_agg(inner_lod[1])
+        if agg and agg[0] == "MAX":
+            return "days", grain, agg[1], end, not avg
+        maximum = _fixed_call_args(inner_lod[1], "MAX")
+        inner_lod = _parse_fixed_lod(maximum[0]) if maximum and len(maximum) == 1 else None
+    return None
+
+
+def translate_related_fixed_lod(shape, resolve, relationships, *, context_fields,
+                                shelf_avg=False, today_fields=()):
+    """Return typed DAX for supported workbook FIXED shapes, or a specific refusal."""
+    kind, grain_cap, value_cap, end, bare = shape
+    grain, value = resolve(grain_cap), resolve(value_cap)
+    if not grain or not value or grain[0] == value[0]:
+        return None, "related FIXED requires two distinct, datasource-scoped fields", set(), None
+    gt, gc, _ = grain
+    vt, vc, value_type = value
+    g, v = _dax_table(gt) + _dax_col(gc), _dax_table(vt) + _dax_col(vc)
+    relationships = [r for r in relationships if r.get("is_active") is not False]
+    graph = build_table_adjacency(relationships)
+    found = _unique_relationship_path(gt, vt, graph)
+    path, edges = found or ([], [])
+
+    def many_to_one(child, fk, parent, pk):
+        return any(r.get("cardinality") == "many_to_one"
+                   and (r["from_table"], r["from_col"], r["to_table"], r["to_col"])
+                   == (child, fk, parent, pk) for r in relationships)
+
+    if kind == "days":
+        if (value_type != "dateTime" or (bare and not shelf_avg)
+                or (end and (resolve(end) or end.casefold() not in today_fields))):
+            return None, "related FIXED days requires a date, TODAY(), and an authored AVG rollup", set(), None
+        if any((resolve(f) or (None,))[0] != gt for f in context_fields):
+            return None, "related FIXED days cannot discard a context filter below its key", set(), None
+        if len(edges) != 1:
+            return None, "related FIXED days needs one unambiguous detail-to-key join", set(), None
+        pk, fk = edges[0]
+        if gc != pk or not many_to_one(vt, fk, gt, pk):
+            return None, "related FIXED days grain must be the one-side relationship key", set(), None
+        fk_ref = _dax_table(vt) + _dax_col(fk)
+        # Context predicates proven constant per key are represented by membership. Re-read all
+        # deliveries for each surviving key, ignoring later view filters on the delivery rows.
+        dax = (f"AVERAGEX(FILTER(SUMMARIZE({_dax_table(vt)}, {g}), NOT ISBLANK({g})), VAR __key = {g} "
+               f"VAR __latest = CALCULATE(MAX({v}), REMOVEFILTERS(), TREATAS({{__key}}, {fk_ref})) "
+               "RETURN IF(NOT ISBLANK(__latest), DATEDIFF(__latest, TODAY(), DAY)))")
+        return dax, "ok", {gt, vt}, "number"
+
+    if context_fields:
+        return None, "related FIXED COUNTD cannot discard a context filter", set(), None
+    if len(edges) != 2:
+        return None, "related FIXED COUNTD needs one unambiguous shared detail table", set(), None
+    detail = path[1]
+    (gpk, gfk), (vfk, vpk) = edges
+    if not (many_to_one(detail, gfk, gt, gpk) and many_to_one(detail, vfk, vt, vpk)):
+        return None, "related FIXED COUNTD requires two many-to-one joins from its detail table", set(), None
+    detail_ref = _dax_table(detail)
+    dax = (f"AVERAGEX(SUMMARIZE({detail_ref}, {g}), VAR __key = {g} "
+           f"VAR __targets = CALCULATETABLE(VALUES({detail_ref}{_dax_col(vfk)}), "
+           f"REMOVEFILTERS(), TREATAS({{__key}}, {g})) "
+           f"RETURN COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK({v}), REMOVEFILTERS(), "
+           f"TREATAS(__targets, {_dax_table(vt)}{_dax_col(vpk)})), 0))")
+    return dax, "ok", {gt, detail, vt}, "number"
 
 
 def _parse_max_of_fixed(toks):

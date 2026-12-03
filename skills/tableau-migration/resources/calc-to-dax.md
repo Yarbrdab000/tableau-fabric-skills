@@ -211,8 +211,19 @@ and table calcs with no addressing spec, `SPLIT`/`TRIM` and other non-faithful r
 fields span more than one model table) all return `None`. (`{FIXED}` LODs and the supported table-calc and
 row-level forms above do translate — via their respective entry points.)
 
-> **Cross-table fallback is intentional.** Even when a relationship path exists, the DAX filter context is
-> not guaranteed to reproduce Tableau's blended result, so those measures are stubbed rather than guessed.
+> **Cross-table fallback is intentional.** A relationship alone does not establish Tableau's filter order.
+> For imported workbooks, two relationship-backed `FIXED` rollups are supported when the source
+> fields and active many-to-one joins are unambiguous in the same datasource:
+>
+> - Average the days since the latest detail date for each visible parent key. The date difference
+>   ends at `TODAY()`, and a bare LOD needs an authored `AVG` shelf. Only context predicates constant
+>   per parent key are supported. A key with no usable date does not contribute a zero or a goal glyph.
+> - Average a nonblank distinct count per visible group across a shared detail table, as in
+>   `AVG({FIXED [Account ID]: COUNTD([Program Name])})`. Context filters are not supported;
+>   eligible groups with no nonblank values count as zero.
+>
+> Ordinary view filters choose the groups in the average; they do not narrow the rows used to compute
+> each group's `FIXED` value. Unproven grain, filter order, or joins leave the original formula in review.
 
 ### Qualified references `[A].[B]` (tokenized cleanly, fall back with a specific reason)
 

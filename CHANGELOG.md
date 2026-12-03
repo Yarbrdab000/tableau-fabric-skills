@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.389.0` -> `2.390.0`): restore Salesforce participation and enrollment KPIs.**
+  Translate two relationship-backed `FIXED` averages at their authored engagement or account
+  grain, and keep missing participation values blank through goal comparisons. Scope reused
+  Tableau date-filter IDs to their own datasource and worksheet, so Service Delivery, Intake,
+  and Enrollment use the intended dates without duplicating unrelated predicates.
+
 - **`tableau-migration` (skill `2.388.0` -> `2.389.0`): bind Text/Label parameters to scalar readers.**
   A direct Tableau parameter label now uses the model's selection measure by internal ID, keeping
   the authored caption. If no scalar reader exists, the compiler skips the pill with a warning

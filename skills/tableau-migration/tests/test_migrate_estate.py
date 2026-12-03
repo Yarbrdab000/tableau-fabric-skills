@@ -4653,6 +4653,79 @@ def test_scope_flag_visuals_fail_closed(monkeypatch):
     assert "visuals" not in rr2["filter_bindings"]["X"]
 
 
+def test_reused_parameter_predicate_id_keeps_copies_and_scopes_only_true_filters():
+    formula = "[Start Date] &gt;= [Parameters].[From] OR ISNULL([Start Date])"
+    xml = f"""<workbook><datasources>
+      <datasource name='a' caption='Delivery'><column name='[Keep]' caption='Date Filter'
+        role='dimension' datatype='boolean'><calculation class='tableau' formula='{formula}'/></column></datasource>
+      <datasource name='b' caption='Enrollment'><column name='[Keep]' caption='Date Filter'
+        role='dimension' datatype='boolean'><calculation class='tableau' formula='{formula}'/></column></datasource>
+    </datasources><worksheets>
+      <worksheet name='A'><table><view>
+        <datasource-dependencies datasource='a'><column-instance name='[flag]' column='[Keep]'/></datasource-dependencies>
+        <filter column='[a].[flag]'><groupfilter function='member' member='true'/></filter>
+      </view></table></worksheet>
+      <worksheet name='B'><table><view>
+        <datasource-dependencies datasource='b'><column-instance name='[flag]' column='[Keep]'/></datasource-dependencies>
+        <filter column='[b].[flag]'><groupfilter function='union' op='manual'>
+          <groupfilter function='member' member='true'/>
+        </groupfilter></filter>
+      </view></table></worksheet>
+      <worksheet name='Both values'><table><view>
+        <filter column='[b].[Keep]'><groupfilter function='union' op='manual'>
+          <groupfilter function='member' member='true'/><groupfilter function='member' member='false'/>
+        </groupfilter></filter>
+      </view></table></worksheet>
+      <worksheet name='Selection false'><table><view>
+        <filter column='[a].[Keep]'><groupfilter function='member' member='false'/></filter>
+      </view></table></worksheet>
+    </worksheets></workbook>"""
+    measures, _, dimensions = me.extract_calculations(xml, include_dimensions=True)
+    assert not measures
+    assert [(row["datasource"], row["internal_name"]) for row in dimensions] == [
+        ("Delivery", "Keep"), ("Enrollment", "Keep")]
+    assert len({row["name"] for row in dimensions}) == 2
+    bindings = {r["name"]: {"source_datasource": r["datasource"], "calc_id": r["internal_name"]}
+                for r in dimensions}
+    me._scope_flag_visuals(xml, {"filter_bindings": bindings})
+    assert {v["source_datasource"]: v["visuals"] for v in bindings.values()} == {
+        "Delivery": ["A"], "Enrollment": ["B"]}
+    me._scope_flag_visuals("<malformed", {"filter_bindings": bindings})
+    assert all(v["visuals"] == [] for v in bindings.values())
+
+
+def test_related_fixed_evidence_reads_context_fields_and_authored_shelf_from_own_source():
+    xml = """<workbook><datasources>
+      <datasource name='a' caption='Delivery'>
+        <column name='[Days]' role='measure'><calculation class='tableau' formula="
+          {FIXED [Record]: MAX(DATEDIFF('day', {FIXED [Record]: MAX([Delivery Date])}, [As Of]))}"/></column>
+        <column name='[As Of]'><calculation class='tableau' formula='TODAY()'/></column>
+        <column name='[Keep]'><calculation class='tableau' formula='ISNULL([Stage])'/></column>
+      </datasource>
+      <datasource name='b' caption='Other'>
+        <column name='[As Of]'><calculation class='tableau' formula='NOW()'/></column>
+      </datasource>
+    </datasources><worksheets><worksheet name='View'><table><view>
+      <datasource-dependencies datasource='a'>
+        <column name='[Days]'/><column-instance name='[avg]' column='[Days]' derivation='Avg'/>
+        <column-instance name='[flag]' column='[Keep]'/>
+      </datasource-dependencies>
+      <datasource-dependencies datasource='b'>
+        <column name='[Days]'/><column-instance name='[max]' column='[Days]' derivation='Max'/>
+      </datasource-dependencies>
+      <filter column='[a].[flag]' context='true'/>
+      <filter column='[a].[Delivery Date]'/>
+    </view></table></worksheet></worksheets></workbook>"""
+
+    def proof(text):
+        measures, _, _ = me.extract_calculations(text, include_dimensions=True)
+        return next(row["related_fixed_lod_usage"] for row in measures if row["name"] == "Days")
+
+    assert proof(xml) == {"context_fields": ["Stage"], "shelf_avg": True, "today_fields": ["as of"]}
+    assert proof(xml.replace("ISNULL([Stage])", "RANK([Stage])"))["context_fields"] == [""]
+    assert proof(xml.replace("derivation='Avg'", "derivation='Max'"))["shelf_avg"] is False
+
+
 def test_rebuild_from_published_match_threads_parameters(monkeypatch):
     # The published-DS rebuild must thread the WORKBOOK's parameters into the model build -- without
     # it a parameter-driven flag measure (a Date Selection band) never reaches assemble on the

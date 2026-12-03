@@ -159,6 +159,101 @@ def _column_of_token(token: Optional[str], inst_cols: Dict[str, str]) -> Optiona
     return inst_cols.get(inst, inst)
 
 
+def qualified_worksheet_filters(ws, view, datasource):
+    """Yield (underlying field, filter element) for exactly one worksheet datasource."""
+    prefix = f"[{datasource}]."
+    deps = [dep for dep in _children_local(view, "datasource-dependencies")
+            if dep.get("datasource") == datasource]
+    instances = {_unbracket(ci.get("name")): _unbracket(ci.get("column"))
+                 for dep in deps for ci in _children_local(dep, "column-instance")}
+    for spec in _findall_local(ws, "filter"):
+        token = (spec.get("column") or "").strip()
+        if token.startswith(prefix):
+            yield _column_of_token(token, instances), spec
+
+
+def keeps_only_true(spec):
+    """Recognize an explicit single-member Boolean keep, not a default or exclusion."""
+    groups = _children_local(spec, "groupfilter")
+    if len(groups) != 1:
+        return False
+    member = groups[0]
+    if member.get("function") == "union":
+        attrs = {_local(key): value for key, value in member.attrib.items()}
+        groups = _children_local(member, "groupfilter")
+        if len(groups) != 1 or (attrs.get("op") != "manual"
+                                and attrs.get("ui-enumeration") != "inclusive"):
+            return False
+        member = groups[0]
+    return member.get("function") == "member" and (member.get("member") or "").strip().lower() == "true"
+
+
+def related_fixed_lod_usage(root, datasource, calc_id, row_filter_field_references):
+    """Return worksheet filter-order and rollup evidence for a relationship-backed FIXED."""
+    sources = [d for ds in _children_local(root, "datasources")
+               for d in _children_local(ds, "datasource")
+               if (d.get("caption") or d.get("name")) == datasource]
+    if len(sources) != 1 or not calc_id:
+        return None
+    source = sources[0]
+    if (_children_local(source, "filter")
+            or any(_findall_local(extract, "filter") for extract in _children_local(source, "extract"))):
+        return None
+    raw_ds = source.get("name")
+    bodies = {}
+    for c in _children_local(source, "column"):
+        definition = _first(c, "calculation")
+        if definition is not None and definition.get("formula"):
+            bodies[_unbracket(c.get("name"))] = definition.get("formula")
+
+    def fields(token, seen=()):
+        if not token or token in seen:
+            return {""}
+        if token not in bodies:
+            return {token}
+        # A context predicate must be row-local. An aggregation, table calc or LOD can
+        # depend on detail rows even when its visible field references are on the key table.
+        refs = row_filter_field_references(bodies[token])
+        if refs is None:
+            return {""}
+        found = set()
+        for ref in refs:
+            if not ref["qualified"]:
+                found.update(fields(ref["caption"], (*seen, token)))
+            elif len(ref["parts"]) != 2 or ref["parts"][0].casefold() != "parameters":
+                found.add("")
+        return found
+
+    contexts, derivations = set(), set()
+    uses = 0
+    for ws, view, _table in _worksheet_views(root):
+        deps = [dep for dep in _children_local(view, "datasource-dependencies")
+                if dep.get("datasource") == raw_ds]
+        if not any(_unbracket(c.get("name")) == calc_id
+                   for dep in deps for c in _children_local(dep, "column")):
+            continue
+        uses += 1
+        for dep in deps:
+            derivations.update((ci.get("derivation") or "").casefold()
+                               for ci in _children_local(dep, "column-instance")
+                               if _unbracket(ci.get("column")) == calc_id)
+        for token, spec in qualified_worksheet_filters(ws, view, raw_ds):
+            if (spec.get("context") or "").lower() == "true":
+                contexts.update(fields(token))
+        # An unqualified context filter has no proven source.
+        for spec in _findall_local(ws, "filter"):
+            if (spec.get("context") or "").lower() == "true" and "].[" not in (spec.get("column") or ""):
+                contexts.add("")
+    if not uses:
+        return None
+    return {
+        "context_fields": sorted(contexts),
+        "shelf_avg": derivations == {"avg"},
+        "today_fields": sorted(k.casefold() for k, body in bodies.items()
+                               if k and re.fullmatch(r"\s*TODAY\s*\(\s*\)\s*", body, re.IGNORECASE)),
+    }
+
+
 # -- formatting (colour-string) calc detection ---------------------------------
 def _mask_literals(formula: str):
     """Replace string literals with placeholders so keyword splitting can't break inside them.

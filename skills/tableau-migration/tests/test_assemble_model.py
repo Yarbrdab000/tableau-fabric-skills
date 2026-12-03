@@ -3167,6 +3167,32 @@ def test_param_predicate_flag_binding_carries_row_filter_metadata():
     }
 
 
+def test_related_fixed_nullable_goal_chain_reaches_earlier_dependents():
+    from calc_to_dax import related_fixed_lod_shape, translate_related_fixed_lod
+
+    fields = {"Record": ("Engagement", "Id", "string"), "When": ("Delivery", "Date", "dateTime")}
+    rels = [{"from_table": "Delivery", "from_col": "EngagementId", "to_table": "Engagement",
+             "to_col": "Id", "cardinality": "many_to_one"}]
+    calcs = [
+        {"name": "Met Goal", "formula": 'IF [Delta] = 0 THEN "met" END'},
+        {"name": "Delta", "formula": "[Calculation_days] - 30"},
+        {"name": "Days", "internal_name": "Calculation_days",
+         "formula": "AVG({FIXED [Record]: MAX(DATEDIFF('day', {FIXED [Record]: MAX([When])}, TODAY()))})",
+         "related_fixed_lod_usage": {"context_fields": []}},
+        {"name": "Ordinary", "formula": "1 - 30"},
+    ]
+
+    def translate(calc):
+        return translate_related_fixed_lod(related_fixed_lod_shape(calc["formula"]),
+                                           fields.get, rels, **calc["related_fixed_lod_usage"])
+
+    _, report, _ = am._measures_part(calcs, fields.get, related_fixed_lod=translate)
+    results = {row["measure"]: row["dax"] for row in report}
+    assert results["Delta"] == "IF(NOT ISBLANK([Days]), [Days] - 30)"
+    assert results["Met Goal"] == 'IF(IF(NOT ISBLANK([Delta]), [Delta] = 0), "met")'
+    assert results["Ordinary"] == "1 - 30"
+
+
 def test_stage2_inline_without_dim_calc_measure_stays_stub():
     # The forcing function: the SAME model + measure + date params but WITHOUT the date-window dim
     # calc gives the inliner no body to splice, so the consumer stays an honest fail-closed stub --
