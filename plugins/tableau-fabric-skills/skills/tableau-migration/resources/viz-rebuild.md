@@ -650,7 +650,8 @@ model, so it is supplied to the rebuild through the optional `param_binding` con
 ```
 param_binding = {
   "slicers": { "<parameter internal_name>": {"table", "column", "single_select"?, "caption"?, "selection_domain"?} },
-  "flags":   { "<tableau filter token>":    {"entity", "measure", "value", "visuals", "status"?} }
+  "flags":   { "<tableau filter token>":    {"entity", "measure", "value", "visuals", "status"?} },
+  "values":  { "<parameter internal_name>": {"table", "measure", "caption"?} }
 }
 ```
 
@@ -663,6 +664,11 @@ standing warning is dropped. `single_select` is **recorded** for a later (Tier-2
 pass but no single-select object is emitted yet (no verified PBIR shape — warn-never-wrong defers
 the toggle rather than risk an unfaithful visual). A value-picker (disconnected picker-table)
 parameter arrives in the same `{table, column}` slicer shape and rebuilds identically.
+
+A direct `[Parameters].[<id>]` Text/Label pill reads the model-confirmed scalar measure from
+`values`, matched by internal ID, while keeping the Tableau caption as its display label. This
+shows the selected value, not an aggregation of picker candidates. If no scalar reader exists,
+the label pill is skipped with a worksheet warning; ordinary datasource fields are unaffected.
 
 Saved selections follow the **bound column's domain**, not merely the parameter's display text.
 Workbook-confirmed source-column equality bindings carry `selection_domain: "raw"` and save the

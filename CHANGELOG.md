@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.388.0` -> `2.389.0`): bind Text/Label parameters to scalar readers.**
+  A direct Tableau parameter label now uses the model's selection measure by internal ID, keeping
+  the authored caption. If no scalar reader exists, the compiler skips the pill with a warning
+  instead of inventing a measure. This fixes the invalid goal reference on Salesforce Case
+  Management's Staff Capacity card without removing its date predicates.
+
 - **`tableau-migration` (skill `2.387.0` -> `2.388.0`): retain number formats on forwarding measures.**
   An EXCLUDE LOD or alias that forwards a model measure now inherits the nearest declared format
   unless it has its own. Expressions that compute a new value do not inherit an input's format.

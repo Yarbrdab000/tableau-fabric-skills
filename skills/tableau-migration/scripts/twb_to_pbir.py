@@ -1789,10 +1789,28 @@ def _resolve_shelf(text, ds_default, base_cols, instances, index, ds_caption,
     return fields
 
 
+def _resolve_parameter_label(field_id, base_cols, parameter_values_by_id, worksheet, warnings):
+    base = base_cols.get(("Parameters", field_id)) or {}
+    value = parameter_values_by_id.get(_norm_param_key(field_id))
+    caption = base.get("caption") or (value or {}).get("caption") or field_id
+    if value is None:
+        warnings.append(_warn("worksheet", worksheet,
+                              f"parameter '{caption}' has no model scalar measure (label skipped)"))
+        return None
+    return {
+        "caption": caption, "field_id": field_id, "instance": field_id,
+        "role": "measure", "datatype": tableau_type_to_simple(base.get("datatype")),
+        "is_calc": False, "derivation": "None", "aggregation": None,
+        "entity": value["table"], "property": value["measure"],
+        "binding": "measure", "kind": "value", "measure_rebound": True,
+        "native_query_ref": caption,
+    }
+
+
 def _parse_encodings(pane, ds_default, base_cols, instances, index, ds_caption,
                      worksheet, warnings, warn_special=True, internal_fields=None,
                      date_binding=None, row_count_binding=None, measure_binding=None,
-                     column_binding=None):
+                     column_binding=None, parameter_values_by_id=None):
     enc = {"color": None, "size": None, "label": None, "detail": None, "angle": None,
            "geo_levels": [], "detail_dims": [], "label_fields": []}
     if pane is None:
@@ -1810,11 +1828,16 @@ def _parse_encodings(pane, ds_default, base_cols, instances, index, ds_caption,
         if not role:
             continue
         ds, fid = _split_token_attr(child.get("column"))
-        f = _resolve_field(ds or ds_default, fid, base_cols, instances, index,
-                           ds_caption, worksheet, warnings, warn_special=warn_special,
-                           internal_fields=internal_fields, date_binding=date_binding,
-                           row_count_binding=row_count_binding, measure_binding=measure_binding,
-                           column_binding=column_binding)
+        parameter_label = role == "label" and ds == "Parameters"
+        if parameter_label:
+            f = _resolve_parameter_label(fid, base_cols, parameter_values_by_id or {},
+                                         worksheet, warnings)
+        else:
+            f = _resolve_field(ds or ds_default, fid, base_cols, instances, index,
+                               ds_caption, worksheet, warnings, warn_special=warn_special,
+                               internal_fields=internal_fields, date_binding=date_binding,
+                               row_count_binding=row_count_binding, measure_binding=measure_binding,
+                               column_binding=column_binding)
         if f:
             if enc[role] is None:
                 enc[role] = f
@@ -1827,7 +1850,8 @@ def _parse_encodings(pane, ds_default, base_cols, instances, index, ds_caption,
             # template order, so the card can project them all and no slot is silently dropped.
             # Additive: ``enc["label"]`` is untouched, so every existing reader is unchanged.
             if role == "label":
-                _lf_key = (f.get("caption"), f.get("field_id"), f.get("aggregation"))
+                _lf_key = (f.get("caption"), f.get("field_id"), f.get("aggregation"),
+                           parameter_label)
                 if _lf_key not in seen_label_fields:
                     seen_label_fields.add(_lf_key)
                     # Stamp the SOURCE TOKEN so the mark-label template (which addresses pills by
@@ -5516,7 +5540,7 @@ def _pane_has_ring_encodings(pane):
 def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date_binding=None,
                      row_count_binding=None, measure_binding=None, column_binding=None,
                      measure_palette=None, ds_color_palettes=None, workbook_root=None,
-                     shared_filters=None, set_defs=None):
+                     shared_filters=None, set_defs=None, parameter_values_by_id=None):
     name = ws.get("name")
     table = _first(ws, "table")
     if table is None:
@@ -5581,7 +5605,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                  ds_caption, name, warnings, warn_special=warn_special,
                                  internal_fields=internal_fields, date_binding=date_binding,
                                  row_count_binding=row_count_binding, measure_binding=measure_binding,
-                                 column_binding=column_binding)
+                                 column_binding=column_binding,
+                                 parameter_values_by_id=parameter_values_by_id)
     _tc_filters = []
     filters, swap_controls = _parse_filters(view, ds_default, base_cols, instances, index,
                                             ds_caption, name, warnings, warn_special=warn_special,
@@ -7532,6 +7557,9 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     # 49-worksheet workbook would otherwise walk it 49 times.
     shared_filters = _shared_view_filter_index(root)
     set_defs = _set_definitions(root)
+    parameter_values_by_id = {
+        _norm_param_key(pid): value for pid, value in _parameter_value_records(param_binding)
+    }
     worksheets = []
     for ws in ws_elems:
         parsed = _parse_worksheet(ws, index, ds_caption, warnings,
@@ -7542,7 +7570,8 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                                   measure_palette=measure_palette,
                                  ds_color_palettes=ds_color_palettes,
                                  workbook_root=root,
-                                 shared_filters=shared_filters, set_defs=set_defs)
+                                 shared_filters=shared_filters, set_defs=set_defs,
+                                 parameter_values_by_id=parameter_values_by_id)
         if parsed:
             worksheets.append(parsed)
     worksheet_names = {w["name"] for w in worksheets}
@@ -7765,7 +7794,7 @@ def _field_expression(field, model_table, field_map):
     if binding == "measure":
         expr = {"Measure": {"Expression": {"SourceRef": {"Entity": entity}},
                             "Property": prop}}
-        return expr, f"{entity}.{prop}", prop
+        return expr, f"{entity}.{prop}", field.get("native_query_ref") or prop
     column = {"Column": {"Expression": {"SourceRef": {"Entity": entity}},
                          "Property": prop}}
     if binding == "aggregation":
@@ -11243,6 +11272,12 @@ def _colour_leaf_fields(ws):
     return out
 
 
+def _parameter_value_records(param_binding):
+    for pid, value in ((param_binding or {}).get("values") or {}).items():
+        if isinstance(value, dict) and value.get("table") and value.get("measure"):
+            yield pid, value
+
+
 def _colour_param_values(param_binding):
     """``{normalised param key: {table, measure}}`` for every what-if parameter with a scalar reader.
 
@@ -11252,9 +11287,7 @@ def _colour_param_values(param_binding):
     (where ``param_binding`` is in scope) and carried on the IR, the same way parameter controls are.
     """
     out = {}
-    for pid, v in ((param_binding or {}).get("values") or {}).items():
-        if not isinstance(v, dict) or not v.get("table") or not v.get("measure"):
-            continue
+    for pid, v in _parameter_value_records(param_binding):
         rec = {"table": v["table"], "measure": v["measure"]}
         for key in (pid, v.get("caption")):
             k = _norm_param_key(key)

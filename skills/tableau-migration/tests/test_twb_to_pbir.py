@@ -4272,6 +4272,65 @@ def test_norm_param_key_strips_brackets_space_and_casefolds():
     assert _norm_param_key(None) == ""
 
 
+def _goal_label_workbook():
+    goal = ("<column caption='Goal' datatype='integer' name='[Parameter 3]' role='measure' "
+            "type='quantitative' param-domain-type='any' value='7'>"
+            "<calculation class='tableau' formula='7' /></column>")
+    ws = _worksheet(
+        "Sales and Goal", "Text", rows="", cols="", deps_extra=_INST,
+        encodings=("<encodings><text column='[federated.abc].[sum:Sales:qk]' />"
+                   "<text column='[Parameters].[Parameter 3]' /></encodings>"),
+    ).replace("</view>", f"<datasource-dependencies datasource='Parameters'>{goal}"
+                         "</datasource-dependencies></view>")
+    return _workbook_with_custom_params(ws, f"<datasource name='Parameters'>{goal}</datasource>")
+
+
+def test_direct_parameter_label_binds_to_the_models_scalar_reader_by_id():
+    xml = _goal_label_workbook().replace(
+        "<text column='[Parameters].[Parameter 3]' />",
+        "<text column='[federated.abc].[sum:Parameter 3:qk]' />"
+        "<label column='[Parameters].[Parameter 3]' />",
+    ).replace(
+        "<datasource-dependencies datasource='federated.abc'>",
+        "<datasource-dependencies datasource='federated.abc'>"
+        "<column caption='Goal' datatype='integer' name='[Parameter 3]' role='measure' />"
+        "<column-instance column='[Parameter 3]' derivation='Sum' name='[sum:Parameter 3:qk]' />",
+    )
+    result = migrate_twb_to_pbir(
+        xml,
+        param_binding={"values": {
+            "[Other]": {"table": "Other Picker", "measure": "Other Reader", "caption": "Goal"},
+            "[parameter 3]": {"table": "Goal Picker", "measure": "Selected Goal", "caption": "Goal"},
+        }},
+        field_map={"Goal": {"entity": "Orders", "property": "Wrong Goal"}},
+    )
+    [visual] = _visual_parts(result["parts"]).values()
+    sales, fact_goal, goal = _query_state(visual)["Values"]["projections"]
+    assert sales["field"]["Aggregation"]["Expression"]["Column"]["Property"] == "Sales_Amount"
+    assert fact_goal["field"]["Aggregation"]["Expression"]["Column"] == {
+        "Expression": {"SourceRef": {"Entity": "Orders"}}, "Property": "Wrong Goal",
+    }
+    assert goal["field"] == {"Measure": {
+        "Expression": {"SourceRef": {"Entity": "Goal Picker"}},
+        "Property": "Selected Goal",
+    }}
+    assert goal["nativeQueryRef"] == "Goal"
+
+
+def test_direct_parameter_label_without_scalar_reader_does_not_guess_by_caption():
+    result = migrate_twb_to_pbir(
+        _goal_label_workbook(),
+        param_binding={"values": {
+            "[Other]": {"table": "Other Picker", "measure": "Other Reader", "caption": "Goal"},
+        }},
+    )
+    [visual] = _visual_parts(result["parts"]).values()
+    [sales] = _query_state(visual)["Data"]["projections"]
+    assert sales["field"]["Aggregation"]["Expression"]["Column"]["Property"] == "Sales_Amount"
+    assert any("parameter 'Goal' has no model scalar measure" in w["reason"]
+               for w in result["warnings"])
+
+
 def test_parameter_control_resolved_by_param_binding_emits_slicer_and_clears_warning():
     # When the model build identifies the parameter's target column (param_binding["slicers"]), the
     # dashboard parameter control is rebuilt as a single-select slicer at its OWN zone and its
