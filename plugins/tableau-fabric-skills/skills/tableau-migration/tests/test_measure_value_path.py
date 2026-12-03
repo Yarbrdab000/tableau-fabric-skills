@@ -145,6 +145,17 @@ def test_a_computed_value_is_not_followed_past_the_computation():
     assert _flags(parts) == []
 
 
+def test_arithmetic_after_a_calculate_is_not_a_blank_value_path():
+    wrapper = """CALCULATE([Stub], 'T'[Status)] = "ignored)""text")"""
+    parts = _model([
+        ("Stub", "BLANK()"),
+        ("Wrapped", wrapper),
+        ("Adjusted", wrapper + " + 1"),
+    ])
+    got = [issue["detail"].split("'")[1] for issue in _flags(parts)]
+    assert got == ["Wrapped"], got
+
+
 def test_a_bare_alias_of_a_stub_is_flagged_without_any_calculate():
     """``Alias = [Stub]`` forwards the value with no wrapper at all."""
     parts = _model([("Stub", "BLANK()"), ("Alias", "[Stub]")])

@@ -81,7 +81,7 @@ try:  # package or scripts-on-path
     from .workbook_table_calcs import extract_table_calc_usages, extract_implicit_count_tables
     from .workbook_calc_usage import extract_calc_outer_aggs
     from .date_window_flag import build_date_window_flags
-    from .openability_gate import check_model_openability
+    from .openability_gate import check_model_openability, forwarded_value_source
     from . import linguistic as L
 except ImportError:
     from connection_to_m import (
@@ -134,7 +134,7 @@ except ImportError:
     from workbook_table_calcs import extract_table_calc_usages, extract_implicit_count_tables
     from workbook_calc_usage import extract_calc_outer_aggs
     from date_window_flag import build_date_window_flags
-    from openability_gate import check_model_openability
+    from openability_gate import check_model_openability, forwarded_value_source
     import linguistic as L
 
 
@@ -1424,10 +1424,10 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
     #     a caption. Renaming is the only way to keep both, so suffix the later one and hand the
     #     caller the emitted name to record on its report row.
     _emitted_measures = {}
-    _measure_parts = []
+    _measure_specs = []
 
     def _gen_measure(name, formula, dax=None, **kw):
-        """Emit one measure into ``_measure_parts``, keeping names unique. -> emitted name."""
+        """Register a measure with its unique emitted name."""
         base = dax_safe_measure_name(name).strip()
         expr = dax if dax else "BLANK()"
         prior = _emitted_measures.get(base.lower())
@@ -1444,7 +1444,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 n += 1
             final = "%s %d" % (base, n)
         _emitted_measures[final.lower()] = expr
-        _measure_parts.append(T.generate_measure_tmdl(final, formula, dax, **kw))
+        _measure_specs.append((final, formula, dax, kw))
         return final
     # Author-declared number format per calc (currency/percent/precision), decoded conservatively
     # at extraction onto ``format_string`` (see ``tableau_measure_format_to_pbi``). Keyed by BOTH
@@ -1885,7 +1885,18 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             cr["measure"], cr["tableau_formula"], cr["dax"],
             translated_by=cr.get("translated_by") or "deterministic (categorical colour measure)")
         report.append(cr)
-    measures_tmdl = "".join(_measure_parts)
+    formats = {name.casefold(): kw["format_string"] for name, _, _, kw in _measure_specs
+               if kw.get("format_string")}
+    if formats:
+        exprs = {name.casefold(): dax for name, _, dax, _ in _measure_specs}
+        for name, _, dax, kw in _measure_specs:
+            if not dax or kw.get("format_string"):
+                continue
+            source = forwarded_value_source(name, exprs, stop_at=formats)
+            if source and (fmt := formats.get(source.casefold())):
+                kw["format_string"] = fmt
+    measures_tmdl = "".join(T.generate_measure_tmdl(name, formula, dax, **kw)
+                            for name, formula, dax, kw in _measure_specs)
     return T.generate_measures_table_tmdl(measures_tmdl), report, suggestions
 
 

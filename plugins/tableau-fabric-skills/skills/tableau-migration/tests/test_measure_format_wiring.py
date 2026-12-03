@@ -13,6 +13,7 @@ The physical-column path is covered by ``test_default_format_wiring.py``; the sh
 from assemble_model import _measures_part
 from connection_to_m import extract_calcs
 from migrate_estate import extract_calculations
+from openability_gate import check_model_openability
 from tmdl_generate import generate_measure_tmdl, tableau_measure_format_to_pbi
 
 
@@ -138,3 +139,33 @@ def test_measures_part_byte_identical_without_any_format():
     calcs = [{"name": "Plain Sales", "formula": "SUM([Sales])"}]
     tmdl, _r, _s = _measures_part(calcs, resolve, known_tables={"Orders"})
     assert "formatString:" not in tmdl
+
+
+def test_exclude_measure_inherits_forwarded_format_without_changing_dax():
+    resolve = _resolver({
+        "Region": ("Orders", "Region", "string"),
+        "Profit": ("Orders", "Profit", "double"),
+        "Sales": ("Orders", "Sales", "double"),
+    })
+    calcs = [
+        {"name": "All Regions", "formula": "{EXCLUDE [Region]: [Margin]}"},
+        {"name": "Precision Alias", "formula": "[Explicit Precision]"},
+        {"name": "Explicit Precision", "formula": "{EXCLUDE [Region]: [Margin]}",
+         "format_string": "0.00%"},
+        {"name": "Adjusted Margin", "formula": "[Margin] + 1"},
+        {"name": "Adjusted Region Margin", "formula": "CUSTOM_DECIMAL([Margin])"},
+        {"name": "Margin", "formula": "SUM([Profit])/SUM([Sales])", "format_string": "0.0%"},
+    ]
+    expr = "CALCULATE([Margin], REMOVEFILTERS('Orders'[Region]))"
+    tmdl, report, _ = _measures_part(
+        calcs, resolve, known_tables={"Orders"},
+        approved_calc_dax={"Adjusted Region Margin": f"{expr} + 1"},
+    )
+    assert next(row for row in report if row["measure"] == "Adjusted Region Margin")["status"] == "assisted-approved"
+    assert f"measure 'All Regions' = {expr}\n\t\tformatString: 0.0%" in tmdl
+    assert f"measure 'Explicit Precision' = {expr}\n\t\tformatString: 0.00%" in tmdl
+    assert "measure 'Precision Alias' = [Explicit Precision]\n\t\tformatString: 0.00%" in tmdl
+    assert "measure 'Adjusted Margin' = [Margin] + 1\n\t\tlineageTag:" in tmdl
+    assert f"measure 'Adjusted Region Margin' = {expr} + 1\n\t\tlineageTag:" in tmdl
+    assert check_model_openability({"definition/tables/_Measures.tmdl": tmdl})["checks"][
+        "wrapper_keeps_base_format_string"]

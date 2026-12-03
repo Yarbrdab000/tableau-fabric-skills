@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.387.0` -> `2.388.0`): retain number formats on forwarding measures.**
+  An EXCLUDE LOD or alias that forwards a model measure now inherits the nearest declared format
+  unless it has its own. Expressions that compute a new value do not inherit an input's format.
+  This preserves percentage display metadata without changing DAX, including on Salesforce
+  Case Management's Staff Capacity wrapper.
+
 - **`tableau-migration` (skill `2.386.0` -> `2.387.0`): emit modern single-value KPI cards (#179).**
   Use `cardVisual` with the `Data` role for a single value, retaining its binding, display units,
   styling, and Tableau geometry. Compact spacing leaves room for callouts under wrapped titles.

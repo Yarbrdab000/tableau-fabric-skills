@@ -86,6 +86,17 @@ def test_a_wrapper_declaring_a_DIFFERENT_format_is_not_flagged():
     assert _flags(parts) == []
 
 
+def test_unformatted_alias_is_checked_against_nearest_explicit_format():
+    parts = _model([
+        ("Root", "SUM('T'[X])", None),
+        ("Override", "[Root]", "0.00%"),
+        ("Alias", "CALCULATE([Override], 'T'[Flag (active)] = 1)", None),
+    ])
+    flags = _flags(parts)
+    assert len(flags) == 1
+    assert "'Alias'" in flags[0]["detail"] and "'Override'" in flags[0]["detail"]
+
+
 def test_a_measure_that_COMPUTES_its_value_owns_its_own_format():
     """``DIVIDE([Count], [Total])`` legitimately formats as a percent though its inputs are counts.
 

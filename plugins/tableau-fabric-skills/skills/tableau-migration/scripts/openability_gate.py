@@ -213,9 +213,8 @@ def _calculate_value_arg(expr):
     reported ZERO affected models against a model since measured to have eleven -- the wrong
     population, inside the instrument built to find wrong populations.
 
-    Returns the inner text for ``CALCULATE(...)``, the expression itself when it is a bare
-    ``[Measure]`` alias, and ``None`` for anything else (arithmetic, ``DIVIDE``, an aggregation),
-    because at that point the value is computed rather than forwarded and this analysis stops.
+    Returns the first argument of a whole ``CALCULATE(...)`` call, the expression itself for a
+    bare ``[Measure]`` alias, and ``None`` for anything else, including arithmetic on the call.
     """
     if not expr:
         return None
@@ -224,23 +223,23 @@ def _calculate_value_arg(expr):
     if not m:
         return e if re.fullmatch(r"\[[^\]\[]+\]", e) else None
     i, depth = m.end(), 1
-    start = i
+    start, end = i, None
     while i < len(e):
         c = e[i]
-        if c == "'":                      # skip a quoted table name so its parens/commas don't count
-            j = e.find("'", i + 1)
-            i = len(e) if j < 0 else j
-        elif c == '"':
-            j = e.find('"', i + 1)
-            i = len(e) if j < 0 else j
+        if c in ("'", '"', "["):         # Parens and commas in names and strings aren't delimiters.
+            i = e.find("]" if c == "[" else c, i + 1)
+            if i < 0:
+                return None
         elif c == "(":
             depth += 1
         elif c == ")":
             depth -= 1
             if depth == 0:
-                return e[start:i].strip()
-        elif c == "," and depth == 1:
-            return e[start:i].strip()
+                if i != len(e) - 1:
+                    return None
+                return e[start:i if end is None else end].strip()
+        elif c == "," and depth == 1 and end is None:
+            end = i
         i += 1
     return None
 
@@ -284,33 +283,34 @@ def _value_path_bottoms_out_blank_expr(expr, exprs, seen=frozenset()):
     return False
 
 
-def _forwarded_value_source(name, exprs, seen=frozenset()):
-    """The measure whose value ``name`` ultimately FORWARDS, or ``None`` if it computes its own.
+def forwarded_value_source(name, exprs, *, stop_at):
+    """Find a chain's nearest explicitly formatted measure, or its terminal value source.
 
     Forwarding means ``[Other]`` or ``CALCULATE([Other], <filters>)`` to any depth: the filters
-    change which rows are seen, never what KIND of number comes back. That is what makes an
-    inherited format string mandatory rather than merely nice -- a wrapper that forwards a
-    percentage returns a percentage, so a missing ``formatString`` is not a style choice, it is a
-    lost one. Anything that computes (``DIVIDE``, arithmetic, an aggregation) returns ``None``,
-    because there the wrapper legitimately owns a different format from its inputs.
+    change which rows are seen, never what kind of number comes back. ``stop_at`` contains
+    casefolded names that declare a format, so an explicit format on an intermediate measure
+    wins over the root's. If the starting measure computes its own value or the chain repeats a
+    measure, return ``None``.
     """
-    key = (name or "").casefold()
-    if key in seen or key not in exprs:
-        return None
-    inner = _calculate_value_arg((exprs[key] or "").strip())
-    if inner is None:
-        return None
-    ref = re.fullmatch(r"\[([^\]\[]+)\]", inner.strip())
-    if ref:
-        deeper = _forwarded_value_source(ref.group(1), exprs, seen | {key})
-        return deeper or ref.group(1)
-    if re.match(r"CALCULATE\s*\(", inner.strip(), re.IGNORECASE):
-        nested = _calculate_value_arg(inner.strip())
-        nref = re.fullmatch(r"\[([^\]\[]+)\]", (nested or "").strip())
-        if nref:
-            deeper = _forwarded_value_source(nref.group(1), exprs, seen | {key})
-            return deeper or nref.group(1)
-    return None
+    key = name.casefold()
+    seen = {key}
+    source = None
+    while key in exprs:
+        inner = exprs[key]
+        while (inner := _calculate_value_arg(inner)) is not None:
+            ref = re.fullmatch(r"\[([^\]\[]+)\]", inner)
+            if ref:
+                break
+        else:
+            break
+        source = ref.group(1)
+        key = source.casefold()
+        if key in seen:
+            return None
+        if key in stop_at:
+            break
+        seen.add(key)
+    return source
 
 
 # FUNCTIONS THAT DO NOT EXIST IN DAX, mapped to what was meant. Tableau and Excel names an
@@ -955,10 +955,11 @@ def check_model_openability(parts, flatfile_headers=None, expected_endpoints=Non
     # (`DIVIDE`, arithmetic, an aggregation) legitimately owns a different format from its inputs
     # and is never flagged. Propagation is not broken in general here -- `Clients per Staff
     # (filtered)` inherits `#,##0;-#,##0` correctly -- it is the EXCLUDE/LOD path that drops it.
+    explicit_formats = {key for key, fmt in measure_format.items() if fmt}
     for key in sorted(measure_exprs):
         if measure_format.get(key):
             continue                      # carries its own format; an override is a real choice
-        src = _forwarded_value_source(key, measure_exprs)
+        src = forwarded_value_source(key, measure_exprs, stop_at=explicit_formats)
         if not src:
             continue                      # computes its own value, so owns its own format
         src_fmt = measure_format.get((src or "").casefold())

@@ -90,6 +90,11 @@ turn `parts` into a deploy or a local inspection:
 - `fabric_definition_payload(parts)` → base64 `InlineBase64` parts for the Fabric `createOrUpdate` REST call.
 - `write_model_folder(parts, dest_dir)` → a TMDL folder on disk for git / Desktop / review.
 
+A measure that only forwards another measure through an alias or `CALCULATE` inherits the nearest
+explicit number format in that chain if it has no format of its own. For example, an EXCLUDE LOD
+over a percentage keeps the percentage display without changing its DAX. Measures that compute
+a new value do not inherit an input's format.
+
 `assemble_import_model` (Import/DirectQuery) and `assemble_directlake_model` (the landed-Delta fallback) are
 the two assemblers underneath. Deploy itself is **delegated** — see
 [migration-orchestrator.md](migration-orchestrator.md) Phase 6 and `semantic-model-authoring`.
