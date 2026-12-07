@@ -2241,6 +2241,42 @@ def test_model_manifest_value_param_carries_label_picker():
     assert ds["picker"] == {"table": "Date Selection", "column": "Date Selection Label"}
 
 
+def test_aliased_text_parameter_picks_label_but_passes_raw_value_to_aggregation():
+    param = {"caption": "Metric", "internal_name": "[Selector]", "datatype": "string",
+             "domain": "list", "default": r'"\% Volume"', "members": ["Revenue", "% Volume", "Other"],
+             "aliases": {r'"\% Volume"': "Units"}}
+    calc = {"name": "Metric", "formula": """
+        IF [Parameters].[Selector] = 'Revenue' THEN SUM([Sales])
+        ELSEIF [Parameters].[Selector] = '% Volume' THEN AVG([Quantity]) END"""}
+    res = assemble_import_model(parse_tds(LIVE_SQLSERVER), model_name="Superstore",
+                                calcs=[calc], parameters=[param])
+    picker = res["report"]["model_manifest"]["parameters"][0]
+    assert picker["picker"] == {
+        "table": "Metric Parameter", "column": "Metric Parameter Label",
+        "select": {"column": "Metric Parameter Label", "value": "Units"}}
+    part = res["parts"]["definition/tables/Metric Parameter.tmdl"]
+    assert '{"% Volume", "Units"}' in part
+    assert '{"Other", "Other"}' in part
+    assert '''SELECTEDVALUE('Metric Parameter'[Metric Parameter], "% Volume")''' in part
+    measures = res["parts"]["definition/tables/_Measures.tmdl"]
+    assert '''IF(EXACT([Metric Value], "Revenue"), SUM('Orders'[Sales]), IF(EXACT([Metric Value], "% Volume"), AVERAGE('Orders'[Quantity])))''' in measures
+
+
+def test_field_switch_used_under_avg_is_not_promoted_to_a_sum_field_parameter():
+    param = {"caption": "Metric", "internal_name": "[Selector]", "datatype": "string",
+             "domain": "list", "default": '"Volume"', "members": ["Revenue", "Volume"]}
+    calc = {"name": "Picked Metric", "internal_name": "[Calculation_1234]",
+            "formula": """IF [Parameters].[Selector] = 'Revenue' THEN [Sales]
+                       ELSEIF [Parameters].[Selector] = 'Volume' THEN [Quantity] END"""}
+    res = assemble_import_model(
+        parse_tds(LIVE_SQLSERVER), model_name="Superstore", calcs=[calc], parameters=[param],
+        calc_outer_aggs={"calculation_1234": "AVG"})
+    assert res["report"]["model_manifest"]["parameters"][0]["kind"] == "value"
+    measures = res["parts"]["definition/tables/_Measures.tmdl"]
+    assert '''AVERAGEX('Orders', IF(EXACT([Metric Value], "Revenue"), 'Orders'[Sales], IF(EXACT([Metric Value], "Volume"), 'Orders'[Quantity])))''' in measures
+    assert "Total Sales" not in measures
+
+
 def test_model_manifest_naming_map_binds_columns_measures_params():
     mf = _manifest_param_model()["report"]["model_manifest"]
     naming = mf["naming"]

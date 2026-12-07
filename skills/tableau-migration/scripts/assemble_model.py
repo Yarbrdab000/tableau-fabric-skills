@@ -2031,7 +2031,7 @@ def _classify_parameters(parameters, fp, vp):
     for cp in (vp.get("consumed_params") or []):
         for k in _norm_param_keys(cp):
             value_tbl[k] = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
-                            cp.get("measure"))
+                            cp.get("measure"), cp.get("select"))
     field_tbl = {}     # controller key -> (field-parameter table name, display column a slicer binds to)
     field_sel = {}     # controller key -> {column, value} the slicer must OPEN ON (see below)
     for spec in (fp.get("specs") or []):
@@ -2060,11 +2060,13 @@ def _classify_parameters(parameters, fp, vp):
         vhit = next((value_tbl[k] for k in keys if k in value_tbl), None)
         fhit = next((field_tbl[k] for k in keys if k in field_tbl), None)
         if vhit is not None:
-            table, picker_col, value_measure = vhit
+            table, picker_col, value_measure, selection = vhit
             kind, model_object = "value", table
             # A what-if value param needs a control: expose the disconnected picker table column a
             # slicer binds to (the friendly Label column for an aliased list, else the value column).
             picker = {"table": table, "column": picker_col}
+            if selection:
+                picker["select"] = dict(selection)
             # ...and, separately, the SCALAR the model created to read the current selection
             # (``SELECTEDVALUE(...)``). The picker column is a column of candidate rows, so it
             # cannot stand in a scalar comparison; only this measure can. Carried additively for
@@ -5086,28 +5088,27 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
                 if r is not None else None)
         return _swap_locator_cache[ds]
 
-    label_aliases_by_controller = {}
-    defaults_by_controller = {}
-    for p in (parameters or []):
-        aliases = p.get("aliases") or {}
-        default = p.get("default")
-        if not aliases and default is None:
-            continue
-        for key in (p.get("caption"), p.get("internal_name")):
-            if not key:
-                continue
-            for k in (key.strip().lower(), key.strip("[]").strip().lower()):
-                if aliases:
-                    label_aliases_by_controller[k] = aliases
-                if default is not None:
-                    defaults_by_controller[k] = default
+    parameter_index = {
+        key.strip().strip("[]").strip().lower(): p
+        for attr in ("caption", "internal_name")
+        for p in (parameters or [])
+        if (key := p.get(attr))
+    }
+
+    def _has_non_sum_aggregation(calc, swap):
+        agg = (calc_outer_aggs or {}).get(_calc_id_key(calc)) \
+            or (calc_outer_aggs or {}).get((calc.get("name") or "").strip().lower())
+        return agg in {"AVG", "MIN", "MAX", "MEDIAN", "COUNT"} and \
+            swap["controller"].lower() in parameter_index
 
     fp = emit_field_parameters(
         all_calcs, field_locator=field_locator,
         used_names={n.lower() for n in table_names} | {"_measures"},
-        label_aliases_by_controller=label_aliases_by_controller,
-        defaults_by_controller=defaults_by_controller,
-        field_locator_for=_swap_locator_for)
+        label_aliases_by_controller={k: p.get("aliases") or {} for k, p in parameter_index.items()},
+        defaults_by_controller={k: p.get("default") for k, p in parameter_index.items()},
+        types_by_controller={k: p.get("datatype") for k, p in parameter_index.items()},
+        field_locator_for=_swap_locator_for,
+        use_scalar_aggregate=_has_non_sum_aggregation)
     consumed = fp["consumed"]
     consumed_lower = {c.lower() for c in consumed}
 

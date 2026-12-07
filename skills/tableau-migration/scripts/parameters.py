@@ -78,7 +78,7 @@ def _dax_string(value):
 def _unescape_member(raw):
     """A Tableau member/value string: strip the surrounding quotes and any backslash escapes."""
     s = (raw or "").strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+    if len(s) >= 2 and s[0] in "\"'" and s[-1] == s[0]:
         s = s[1:-1]
     return re.sub(r"\\(.)", r"\1", s)
 
@@ -111,8 +111,13 @@ def parse_parameters(xml):
                     "step": ch.get("granularity"),
                 }
             elif t == "members":
-                members = [_unescape_member(m.get("value"))
-                           for m in ch if _localname(m.tag) == "member" and m.get("value") is not None]
+                for m in ch:
+                    value = m.get("value")
+                    if _localname(m.tag) != "member" or value is None:
+                        continue
+                    members.append(_unescape_member(value))
+                    if m.get("alias"):
+                        aliases[value] = m.get("alias")
             elif t == "aliases":
                 for a in ch:
                     if _localname(a.tag) == "alias":
@@ -431,11 +436,24 @@ def date_picker_domain(date_cols, compared=None):
     return lo, hi
 
 
-def _emit_one_value_param(param, table_name, column_name, measure_name, date_domain=None):
+def _string_picker_labels(param):
+    """A label may be used as a picker key only if it identifies one underlying value."""
+    aliases = {_unescape_member(k): v for k, v in (param.get("aliases") or {}).items() if v}
+    labels = {m: aliases.get(m, m) for m in (param.get("members") or [])}
+    if all(value == label for value, label in labels.items()):
+        return {}, []
+    if len({label.casefold() for label in labels.values()}) != len(labels):
+        return {}, [f"parameter '{param.get('caption')}': duplicate display aliases; "
+                    "picker uses raw values to keep selections distinct"]
+    return labels, []
+
+
+def _emit_one_value_param(param, table_name, column_name, measure_name, date_domain=None,
+                          string_labels=None):
     """Build the TMDL for one value param. Returns ``(tmdl_text, dtype, warnings, picker_column)``
     or ``(None, None, [], None)`` if the param can't be represented as a value control.
     ``picker_column`` is the table column a slicer should bind to (the friendly Label column for an
-    aliased numeric list, else the value column)."""
+    aliased list, else the value column)."""
     datatype = param.get("datatype", "string")
     tmdl_type, dtype = _TYPE_MAP.get(datatype, ("string", "text"))
 
@@ -465,15 +483,19 @@ def _emit_one_value_param(param, table_name, column_name, measure_name, date_dom
         members = param.get("members") or []
         if not members:
             return None, None, [], None
-        rows = ", ".join("{" + _dax_string(m) + "}" for m in members)
-        # DATATABLE names its column "Value"; the model column carries the param's display name.
-        source = f'DATATABLE("Value", STRING, {{{rows}}})'
+        label_col = column_name + " Label" if string_labels else None
+        label_schema = ', "Label", STRING' if label_col else ""
+        rows = ", ".join(
+            "{" + _dax_string(m) + (", " + _dax_string(string_labels[m]) if label_col else "") + "}"
+            for m in members)
+        source = f'DATATABLE("Value", STRING{label_schema}, {{{rows}}})'
         default_literal = _dax_string(_unescape_member(param.get("default")))
         tmdl = _value_table_tmdl(
             table_name, display_col=column_name, source_col="Value", tmdl_type="string",
             fmt=None, source_expr=source, measure_name=measure_name,
-            default_literal=default_literal, measure_fmt=None)
-        return tmdl, dtype, [], column_name
+            default_literal=default_literal, measure_fmt=None,
+            label_col=label_col, label_source="Label")
+        return tmdl, dtype, [], label_col or column_name
 
     if datatype in ("date", "datetime"):
         # A Tableau date parameter has no member list -- it is a free date picker. Model it as a
@@ -679,7 +701,7 @@ def _detect_case_swap(f, role):
     for i, clause in enumerate(clauses):
         parts = re.split(r"(?is)\belse\b", clause)
         m = re.match(r"(?is)^\s*(.+?)\s*\bthen\b\s*\[([^\]]+)\]\s*$", parts[0])
-        if not m:
+        if not m or not _SIMPLE_MEMBER.fullmatch(m.group(1)):
             return None
         branches.append({"label": _unescape_member(m.group(1).strip()), "field": m.group(2).strip()})
         if len(parts) > 1:
@@ -874,7 +896,7 @@ class MeasureSynthesizer:
 
 
 def emit_field_parameter(display_name, swap, *, field_locator, used_names, label_aliases=None,
-                         measure_synth=None, default_key=None):
+                         measure_synth=None, default_key=None, controller_type=None):
     """Build a Power BI field-parameter table for one Tableau swap calc.
 
     ``field_locator(field) -> (table, column, is_measure) | None`` resolves a bare Tableau field
@@ -901,7 +923,10 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
     label_aliases = label_aliases or {}
 
     table_name = _uniquify(display_name, used_names)
-    norm_aliases = {_canon_num_key(k): v for k, v in label_aliases.items()}
+    def selector_key(value):
+        return value if controller_type == "string" else _canon_num_key(value)
+
+    norm_aliases = {selector_key(_unescape_member(k)): v for k, v in label_aliases.items() if v}
 
     # phase 1 -- resolve each branch field to its model home (drop unresolved, fail-closed)
     resolved, used_labels = [], set()
@@ -917,9 +942,9 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
         raw = br.get("label")
         if br.get("is_else") or raw is None:
             label = col
-        elif _canon_num_key(raw) in norm_aliases:
-            label = norm_aliases[_canon_num_key(raw)]
-        elif _is_numeric_literal(raw):
+        elif selector_key(raw) in norm_aliases:
+            label = norm_aliases[selector_key(raw)]
+        elif controller_type != "string" and _is_numeric_literal(raw):
             label = col  # numeric measure-swap selector -> use the field's own name
         else:
             label = raw
@@ -941,9 +966,9 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
     before = len(synth.definitions)
     entries, struct_entries = [], []
     default_index = 0
-    default_norm = _canon_num_key(default_key) if default_key is not None else None
+    default_norm = selector_key(_unescape_member(default_key)) if default_key is not None else None
     for order_i, (label, table, col, is_measure, raw) in enumerate(resolved):
-        if default_norm is not None and raw is not None and _canon_num_key(raw) == default_norm:
+        if default_norm is not None and raw is not None and selector_key(raw) == default_norm:
             default_index = order_i
         if role == "measure" and not is_measure:
             e_table, e_col = synth.aggregate(table, col)
@@ -981,7 +1006,8 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
 
 def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tables=None,
                           label_aliases_by_controller=None, field_locator_for=None,
-                          defaults_by_controller=None):
+                          defaults_by_controller=None, types_by_controller=None,
+                          use_scalar_aggregate=None):
     """Detect every field-swap calc in ``calcs`` and emit a field-parameter table per swap.
 
     Returns ``{parts:[(filename, tmdl)], table_names:[...], consumed:set(names), warnings:[...]}``.
@@ -1003,6 +1029,9 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
     controlling Tableau parameter's DEFAULT selection, so the emitted spec records which candidate
     a visual should seed with. Without it every swap seeds on its first branch, which is only the
     Tableau default by coincidence.
+
+    ``use_scalar_aggregate(calc, swap)`` identifies a measure swap whose raw branches must stay
+    available to the caller's scalar aggregate translator instead of receiving synthesized SUMs.
     """
     used = used_names if used_names is not None else set()
     if used_names is None and existing_tables:
@@ -1010,14 +1039,23 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
             used.add((t or "").lower())
     label_aliases_by_controller = label_aliases_by_controller or {}
     defaults_by_controller = defaults_by_controller or {}
+    types_by_controller = types_by_controller or {}
 
     swaps, swap_names_lower = [], set()
     for c in (calcs or []):
         name = c.get("name") or c.get("caption")
         sw = detect_field_swap(c.get("formula") or "", role=(c.get("role") or "measure"))
-        if sw and name:
-            swaps.append((name, sw, c))
-            swap_names_lower.add(name.lower())
+        if not sw or not name:
+            continue
+        scoped = field_locator_for(c) if field_locator_for is not None else None
+        locator = scoped if scoped is not None else field_locator
+        if sw["role"] == "measure" and locator and use_scalar_aggregate and use_scalar_aggregate(c, sw):
+            targets = [locator(b["field"]) for b in sw["branches"]]
+            if all(target and not target[2] for target in targets):
+                # Keep the original row expression for the authored aggregate iterator, not SUM.
+                continue
+        swaps.append((name, sw, locator))
+        swap_names_lower.add(name.lower())
 
     warnings = []
     for c in (calcs or []):
@@ -1042,17 +1080,13 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
     synth = MeasureSynthesizer(reserved_names=synth_reserved)
 
     parts, table_names, consumed, used_files, specs = [], [], set(), set(), []
-    for name, sw, calc in swaps:
+    for name, sw, locator in swaps:
         ctrl = (sw.get("controller") or "").lower()
         aliases = label_aliases_by_controller.get(ctrl, {})
-        locator = field_locator
-        if field_locator_for is not None:
-            scoped = field_locator_for(calc)
-            if scoped is not None:
-                locator = scoped
         res = emit_field_parameter(name, sw, field_locator=locator, used_names=used,
                                    label_aliases=aliases, measure_synth=synth,
-                                   default_key=defaults_by_controller.get(ctrl))
+                                   default_key=defaults_by_controller.get(ctrl),
+                                   controller_type=types_by_controller.get(ctrl))
         warnings.extend(res.get("warnings") or [])
         if not res.get("ok"):
             continue
@@ -1115,7 +1149,7 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
     not trip the cross-table fallback). ``consumed_params`` lists the SOURCE parameters that became
     what-if tables (``{caption, internal_name, table, measure, picker_column}``) so the model manifest
     can tag them kind="value" (model-owned); ``picker_column`` is the table column a slicer should bind
-    to (the friendly Label column for an aliased numeric list, else the value column).
+    to (the friendly Label column for an aliased list, else the value column).
     ``reserved_names`` is a shared lowercased set of every existing
     table/column/measure name so emitted names never collide; the caller seeds it with the data
     table + its columns + the translated measure names BEFORE calling this.
@@ -1136,9 +1170,12 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
         measure_name = _uniquify_reserved(caption + " Value", reserved)
         table_name = _uniquify_reserved(caption, reserved, prefer_suffix=" Parameter")
         column_name = table_name
+        string_labels, label_warnings = (
+            _string_picker_labels(p) if datatype == "string" and p.get("aliases") else ({}, []))
         tmdl, _dtype, warn, picker_column = _emit_one_value_param(
             p, table_name, column_name, measure_name,
-            date_domain=date_picker_domain(date_cols, compared_date_fields(p, calcs)))
+            date_domain=date_picker_domain(date_cols, compared_date_fields(p, calcs)),
+            string_labels=string_labels)
         if tmdl is None:
             reserved.discard(measure_name.lower())
             reserved.discard(table_name.lower())
@@ -1146,7 +1183,7 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
                 f"parameter '{caption}' (datatype {datatype}) is not a representable value "
                 f"control (no range/members); left unmodelled and its calcs will stub (=0)")
             continue
-        warnings.extend(warn)
+        warnings.extend(warn + label_warnings)
         fn = _safe_filename(table_name)
         base, ext = (fn[:-5], ".tmdl") if fn.endswith(".tmdl") else (fn, "")
         final, i = fn, 2
@@ -1162,6 +1199,11 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
                                 "internal_name": p.get("internal_name"),
                                 "table": table_name, "measure": measure_name,
                                 "picker_column": picker_column})
+        if datatype == "string" and p.get("aliases") and p.get("default") is not None:
+            raw = _unescape_member(p["default"])
+            if raw in (p.get("members") or []):
+                consumed_params[-1]["select"] = {
+                    "column": picker_column, "value": string_labels.get(raw, raw)}
         ref = dax_ref(None, measure_name, measure=True)
         # Register the param's COMPARISON dtype alongside its measure ref. ``_dtype`` is already the
         # translator's canonical vocab (number/text/bool/date -- see _TYPE_MAP), so a calc that

@@ -45,7 +45,7 @@ Coverage of the in-scope function catalog is currently ~74% and growing.
 | LOD `{INCLUDE …}` / `{EXCLUDE …}` | ❌ Stub (viz-filter-context dependent) |
 | Table calcs `WINDOW_*`/`RUNNING_*`/`RANK`/`INDEX`/`LOOKUP`/`SIZE`/`FIRST`/`LAST` | 🟡 The translator handles the subset whose addressing (Compute Using) is recoverable from a `.twb`/`.twbx`; a datasource-only migration preserves them as stubs |
 | `CASE`/`WHEN` (value mapping) | ✅ Translated to DAX `SWITCH` — searched `CASE WHEN c THEN r …` → `SWITCH(TRUE(), c, r, …)`, simple `CASE x WHEN v …` → `SWITCH(x, v, r, …)` (a 2-way collapses to `IF(EXACT(…))`, preserving Tableau's case-sensitive match). A *simple*-form `CASE` with a bare **row-level** comparand only stubs in *measure* mode — it translates as a calculated **column** |
-| `[Parameters].[X]`-driven `CASE`/`IF` field/measure swap | 🟡 Deterministic field-parameter + what-if-parameter emitters exist (`parameters.py`: `detect_field_swap` → `emit_field_parameters`/`emit_value_parameters`) and are exercised via the parameters / second-compiler path. The default datasource auto-run leaves the calc as a stub and routes it to the `model_object_parameter` handoff. Measure swap currently emits a **field parameter** (a calculation group is the documented richer alternative, not yet built) |
+| `[Parameters].[X]`-driven `CASE`/`IF` field/measure swap | 🟡 Supported workbook switches between grouping columns use native field parameters seeded from the saved Tableau choice. A switch between measures can also use a field parameter. Raw-column switches with a single supported non-SUM shelf aggregation (such as `AVG`) use a scalar measure at the authored aggregation instead. Text value pickers can show distinct Tableau aliases while calculations continue to read the underlying values. Unsupported shapes still route to review. |
 | Regex (`REGEXP_*`), arbitrary-format `DATEPARSE` | ❌ Stub (no faithful DAX equivalent) |
 | Cross-table calcs | ❌ Stub (filter context not guaranteed) |
 
@@ -69,9 +69,9 @@ Auto-derived from the `.tds` by `migrate_tds_to_semantic_model`; every object is
 
 ## Not migrated by v1 (not rebuilt)
 
-Calculated columns, sets / groups / bins, what-if parameters, calc groups, field parameters, perspectives,
-and other governance objects. The scripts do not auto-detect these; when the agent has the Tableau metadata
-it should enumerate any present and list them as manual follow-ups so the customer adds them deliberately.
+Sets / groups / bins, calc groups, perspectives, and other governance objects. When the agent has
+the Tableau metadata, it should enumerate any present and list them as manual follow-ups.
+Calculated columns, what-if parameters, and field parameters are rebuilt for supported shapes above.
 (Hierarchies, display folders, and RLS roles **are** rebuilt — see **Model objects** above and
 [security-governance.md](security-governance.md) for the RLS safety boundary.)
 

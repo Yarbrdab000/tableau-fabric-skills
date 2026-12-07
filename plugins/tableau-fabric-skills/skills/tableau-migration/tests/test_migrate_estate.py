@@ -4465,6 +4465,54 @@ def test_bound_workbook_saves_parameter_selection_on_the_raw_column(tmp_path, al
     assert condition["Values"] == [[{"Literal": {"Value": "'CAT_A'"}}]]
 
 
+@pytest.mark.parametrize(
+    "second_alias, picker_column, saved_value",
+    [("B", "Metric choice Label", "A"), ("a", "Metric choice", "Alpha")],
+    ids=["distinct-aliases", "duplicate-aliases"],
+)
+def test_bound_workbook_saves_the_value_picker_selection(
+        tmp_path, second_alias, picker_column, saved_value):
+    from pathlib import Path
+
+    twb = SUPERSTORE_DASHBOARD_TWB.replace(
+        "<datasources>", f"""<datasources>
+    <datasource hasconnection='false' inline='true' name='Parameters'>
+      <column caption='Metric choice' name='[MetricChoice]' datatype='string' role='measure'
+              type='nominal' param-domain-type='list' value='&quot;Alpha&quot;'>
+        <calculation class='tableau' formula='&quot;Alpha&quot;' />
+        <members><member value='&quot;Beta&quot;' alias='{second_alias}' />
+                 <member value='&quot;Alpha&quot;' alias='A' /></members>
+      </column>
+    </datasource>""", 1).replace(
+        "</connection>\n    </datasource>", """</connection>
+      <column caption='Selected metric' name='[SelectedMetric]' datatype='real'
+              role='measure' type='quantitative'>
+        <calculation class='tableau'
+          formula='IF [Parameters].[MetricChoice] = &quot;Alpha&quot; THEN SUM([Sales]) ELSE 1 END' />
+      </column>
+    </datasource>""", 1).replace(
+        "</zones>", """<zone id='9' type-v2='paramctrl' param='[Parameters].[MetricChoice]'
+              mode='compact' x='75000' y='0' w='25000' h='20000' /></zones>""", 1)
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(workbooks={"Metric report": twb}), str(out))
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [entry] = report["openable_outputs"]
+    [part] = Path(entry["report_folder"]).glob("definition/pages/*/visuals/paramslicer-*/visual.json")
+    visual = json.loads(part.read_text(encoding="utf-8-sig"))["visual"]
+    [projection] = visual["query"]["queryState"]["Values"]["projections"]
+    assert projection["field"]["Column"] == {
+        "Expression": {"SourceRef": {"Entity": "Metric choice"}}, "Property": picker_column,
+    }
+    saved = visual["objects"]["general"][0]["properties"]["filter"]["filter"]
+    assert saved["From"][0]["Entity"] == "Metric choice"
+    condition = saved["Where"][0]["Condition"]["In"]
+    assert condition["Expressions"][0]["Column"]["Property"] == picker_column
+    assert condition["Values"] == [[{"Literal": {"Value": f"'{saved_value}'"}}]]
+    tmdl = Path(entry["model_folder"]) / "definition" / "tables" / "Metric choice.tmdl"
+    assert """SELECTEDVALUE('Metric choice'[Metric choice], "Alpha")""" in tmdl.read_text(
+        encoding="utf-8-sig")
+
+
 def test_param_slicers_from_workbook_fail_closed_paths():
     # No usable column naming, a target the model never emitted, or no parameters at all -> {} so the
     # report keeps its precise "not rebuilt as a slicer yet" warning instead of a dangling slicer.

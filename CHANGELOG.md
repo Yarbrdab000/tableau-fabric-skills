@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.390.0` -> `2.391.0`): preserve workbook parameter selections and aggregations.**
+  Match quoted text selections to their native field-parameter targets and seed visuals with
+  the saved field, not the first option. Display distinct text aliases without changing the
+  values read by calculations. Keep the authored non-SUM aggregation on supported raw-column
+  switches instead of generating SUM measures.
+
 - **`tableau-migration` (skill `2.389.0` -> `2.390.0`): restore Salesforce participation and enrollment KPIs.**
   Translate two relationship-backed `FIXED` averages at their authored engagement or account
   grain, and keep missing participation values blank through goal comparisons. Scope reused

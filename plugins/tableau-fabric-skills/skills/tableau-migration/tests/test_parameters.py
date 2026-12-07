@@ -322,6 +322,38 @@ def test_emit_field_parameter_default_index_selects_the_tableau_default_branch()
                                   default_key="2.0")["default_index"] == 1
 
 
+@pytest.mark.parametrize("formula", [
+    """IF [Parameters].[p] = 'East' THEN [Segment]
+       ELSEIF "01" = [Parameters].[p] THEN [Region] END""",
+    """CASE [Parameters].[p] WHEN 'East' THEN [Segment] WHEN "01" THEN [Region] END""",
+])
+def test_text_swap_matches_xml_default_and_alias_without_treating_text_as_numeric(formula):
+    sw = P.detect_field_swap(formula, role="dimension")
+    result = P.emit_field_parameter(
+        "Breakdown", sw, field_locator=_loc, used_names=set(), controller_type="string",
+        default_key='"01"', label_aliases={'"1"': "Wrong numeric match"})
+    assert result["default_index"] == 1
+    assert [(e["label"], e["ref"]) for e in result["entries"]] == [
+        ("East", "'Orders'[Segment]"), ("01", "'Orders'[Region]")]
+
+
+def test_text_swap_reads_escaped_alias_keys():
+    sw = P.detect_field_swap(
+        """CASE [Parameters].[p] WHEN 'East' THEN [Segment] WHEN '% West' THEN [Region] END""",
+        role="dimension")
+    result = P.emit_field_parameter(
+        "Breakdown", sw, field_locator=_loc, used_names=set(), controller_type="string",
+        default_key=r'"\% West"', label_aliases={r'"\% West"': "West Region"})
+    assert result["default_index"] == 1
+    assert [e["label"] for e in result["entries"]] == ["East", "West Region"]
+
+
+def test_case_swap_rejects_nonliteral_member():
+    assert P.detect_field_swap(
+        'CASE [Parameters].[p] WHEN [Other Field] THEN [Segment] WHEN "East" THEN [Region] END',
+        role="dimension") is None
+
+
 @pytest.mark.parametrize("default_key", [None, "", "9", "Segment"])
 def test_emit_field_parameter_default_index_falls_back_to_first_branch(default_key):
     # absent / unmatched default -> the historical seed, so no existing workbook shifts.
