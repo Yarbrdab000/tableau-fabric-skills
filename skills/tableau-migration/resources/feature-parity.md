@@ -72,6 +72,19 @@ Auto-derived from the `.tds` by `migrate_tds_to_semantic_model`; every object is
 Sets / groups / bins, calc groups, perspectives, and other governance objects. When the agent has
 the Tableau metadata, it should enumerate any present and list them as manual follow-ups.
 Calculated columns, what-if parameters, and field parameters are rebuilt for supported shapes above.
+
+**Scalar parameter controls.** A Tableau numeric type-in or slider uses Power BI's native
+single-value input when the generated picker has at most 1,000 values, including its saved value.
+The textbox and the dependent calculation start at that same value. Larger pickers use a
+single-choice list rather than risk sampling away valid values. An unrestricted numeric parameter
+becomes a bounded, signed picker; its range and increment appear under **Parameter limitations**
+in `summary.md` and `parameter_warnings` in `report.json`. Authored increments are not silently
+coarsened. Date controls use a disconnected single-choice date column: supported authored lists and
+day ranges keep their choices, while unrestricted dates are limited to the data dates and saved
+value. Timestamp pickers with no authored list offer days plus the saved timestamp, not arbitrary
+times. Arbitrary text entered by a reader
+cannot feed a DAX measure in a standard PBIP, so the migration reports that gap instead of emitting a
+control disconnected from the calculation.
 (Hierarchies, display folders, and RLS roles **are** rebuilt — see **Model objects** above and
 [security-governance.md](security-governance.md) for the RLS safety boundary.)
 

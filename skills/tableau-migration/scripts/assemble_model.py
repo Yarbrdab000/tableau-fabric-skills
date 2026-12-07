@@ -2027,11 +2027,11 @@ def _classify_parameters(parameters, fp, vp):
     Classification is deterministic and driven by the two emitters' own consumed-source signals
     (``vp["consumed_params"]`` and each ``fp["specs"][*]["controller"]``), never by guessing.
     """
-    value_tbl = {}     # param key -> (what-if table, picker column a slicer binds to, value measure)
+    value_tbl = {}
     for cp in (vp.get("consumed_params") or []):
         for k in _norm_param_keys(cp):
             value_tbl[k] = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
-                            cp.get("measure"), cp.get("select"))
+                            cp.get("measure"), cp.get("select"), cp.get("input_style"))
     field_tbl = {}     # controller key -> (field-parameter table name, display column a slicer binds to)
     field_sel = {}     # controller key -> {column, value} the slicer must OPEN ON (see below)
     for spec in (fp.get("specs") or []):
@@ -2060,13 +2060,15 @@ def _classify_parameters(parameters, fp, vp):
         vhit = next((value_tbl[k] for k in keys if k in value_tbl), None)
         fhit = next((field_tbl[k] for k in keys if k in field_tbl), None)
         if vhit is not None:
-            table, picker_col, value_measure, selection = vhit
+            table, picker_col, value_measure, selection, input_style = vhit
             kind, model_object = "value", table
             # A what-if value param needs a control: expose the disconnected picker table column a
             # slicer binds to (the friendly Label column for an aliased list, else the value column).
             picker = {"table": table, "column": picker_col}
             if selection:
                 picker["select"] = dict(selection)
+            if input_style:
+                picker["input_style"] = input_style
             # ...and, separately, the SCALAR the model created to read the current selection
             # (``SELECTEDVALUE(...)``). The picker column is a column of candidate rows, so it
             # cannot stand in a scalar comparison; only this measure can. Carried additively for

@@ -4417,10 +4417,11 @@ def test_date_parameter_control_emits_saved_date_preselection():
     dash = ("<dashboard name='Dash'><zones>"
             "<zone h='100000' w='100000' x='0' y='0'>"
             "<zone h='90000' w='60000' x='0' y='0' name='Sales by Category' id='2' />"
-            + _paramctrl_zone("Start Param", mode="compact") +
+            + _paramctrl_zone("Start Param", mode="datetime") +
             "</zone></zones></dashboard>")
     pb = {"slicers": {"[Start Param]": {"table": "Start Date", "column": "Start Date",
-                                        "single_select": True, "caption": "Start Date"}}}
+                                        "single_select": True, "caption": "Start Date",
+                                        "input_style": "choice"}}}
     res = migrate_twb_to_pbir(
         _workbook_with_custom_params(ws, _DATE_PARAM_DS, dash), param_binding=pb)
     slicer_parts = [k for k in res["parts"] if "/paramslicer-" in k]
@@ -4432,6 +4433,9 @@ def test_date_parameter_control_emits_saved_date_preselection():
     assert cmp_["ComparisonKind"] == 0
     assert cmp_["Left"]["Column"]["Property"] == "Start Date"
     assert cmp_["Right"]["Literal"]["Value"] == "datetime'2020-01-01T00:00:00'"
+    assert _slicer_show_mode(v) == "'Dropdown'"
+    assert v["visual"]["objects"]["selection"][0]["properties"]["strictSingleSelect"] == (
+        {"expr": {"Literal": {"Value": "true"}}})
 
 
 @pytest.mark.parametrize("domain, expected", [

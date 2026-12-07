@@ -4525,6 +4525,86 @@ def test_param_slicers_from_workbook_fail_closed_paths():
     assert me._param_slicers_from_workbook("<workbook><datasources/></workbook>", other) == {}
 
 
+@pytest.mark.parametrize(("dtype", "current", "hi", "mode"), [
+    ("integer", "17", "100", "'Single'"),
+    ("real", "19.470149254", "100", "'Single'"),
+    ("real", "19.470149254", "12000", "'Dropdown'"),
+])
+def test_numeric_input_control_serializes_the_same_start_and_filter_as_the_model(
+        tmp_path, dtype, current, hi, mode):
+    from pathlib import Path
+
+    twb = SUPERSTORE_DASHBOARD_TWB.replace(
+        "<datasources>", f"""<datasources>
+    <datasource hasconnection='false' inline='true' name='Parameters'>
+      <column caption='Sales goal' name='[Goal]' datatype='{dtype}' role='measure'
+              type='quantitative' param-domain-type='range' value='{current}'>
+        <calculation class='tableau' formula='{current}' />
+        <range min='0' max='{hi}' granularity='1' />
+      </column>
+    </datasource>""", 1).replace(
+        "</connection>\n    </datasource>", """</connection>
+      <column caption='Gap to goal' name='[Gap]' datatype='real' role='measure' type='quantitative'>
+        <calculation class='tableau' formula='SUM([Sales]) - [Parameters].[Goal]' />
+      </column>
+    </datasource>""", 1).replace(
+        "</zones>", """<zone id='9' type-v2='paramctrl' param='[Parameters].[Goal]'
+              mode='type_in' x='75000' y='0' w='25000' h='20000' /></zones>""", 1)
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(workbooks={"Goal report": twb}), str(out))
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [entry] = report["openable_outputs"]
+    [file] = Path(entry["report_folder"]).glob("definition/pages/*/visuals/paramslicer-*/visual.json")
+    visual = json.loads(file.read_text(encoding="utf-8-sig"))["visual"]
+    objects = visual["objects"]
+    data = objects["data"][0]["properties"]
+    assert data["mode"]["expr"]["Literal"]["Value"] == mode
+    saved = objects["general"][0]["properties"]["filter"]["filter"]
+    assert saved["From"][0]["Entity"] == "Sales goal"
+    condition = saved["Where"][0]["Condition"]["Comparison"]
+    assert condition["Left"]["Column"]["Property"] == "Sales goal"
+    assert condition["Right"]["Literal"]["Value"] == current + "D"
+    if mode == "'Single'":
+        assert data["numericStart"]["expr"] == condition["Right"]
+        assert "parameter_warnings" not in report["workbooks"][0]
+    else:
+        assert "numericStart" not in data
+        [warning] = report["workbooks"][0]["parameter_warnings"]
+        assert warning == (
+            "parameter 'Sales goal' range exceeded 10000 rows; capped max=9998 (step preserved)")
+        assert f"## Parameter limitations\n\n- **Goal report**: {warning}" in (
+            out / "summary.md").read_text(encoding="utf-8")
+    tables = Path(entry["model_folder"]) / "definition" / "tables"
+    tmdl = (tables / "Sales goal.tmdl").read_text(encoding="utf-8-sig")
+    if dtype == "real":
+        assert f'ROW("Value", {current})' in tmdl
+    assert f"SELECTEDVALUE('Sales goal'[Sales goal], {current})" in tmdl
+    assert ('{"version":0}' in tmdl) == (mode == "'Single'")
+    assert ("selection" in objects) == (mode == "'Dropdown'")
+    assert "[Sales goal Value]" in (tables / "_Measures.tmdl").read_text(encoding="utf-8-sig")
+
+
+def test_datasource_reports_unsupported_free_form_text(tmp_path):
+    tds = WIDGET_SALES_TDS.replace("</datasource>", """
+  <column caption='Search term' name='[Term]' datatype='string' role='dimension'
+          param-domain-type='any' value='&quot;Widget&quot;' />
+  <column caption='Matching sales' name='[Matched]' datatype='real' role='measure'>
+    <calculation class='tableau'
+      formula='IF MIN([Category]) = [Parameters].[Term] THEN SUM([Amount]) ELSE 0 END' />
+  </column>
+</datasource>""")
+    out = tmp_path / "out"
+    migrate_estate(InMemoryTableauSource(datasources={"Sales": tds}), str(out))
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    [detail] = report["datasources"]
+    [warning] = detail["parameter_warnings"]
+    assert warning == (
+        "parameter 'Search term' (datatype string) is not a representable value control: "
+        "free-form text cannot drive a DAX scalar; no fixed text choices; left unmodelled for review")
+    assert f"## Parameter limitations\n\n- **Sales**: {warning}" in (
+        out / "summary.md").read_text(encoding="utf-8")
+
+
 def test_param_slicers_from_workbook_ignores_measure_naming_targets():
     # The resolved field must be a column-kind naming entry; a same-named measure/parameter entry is
     # not a valid slicer target (a slicer binds a column, never a measure).

@@ -562,7 +562,7 @@ def _str_param(caption="Segment Parameter", internal="[Parameter 2]", default='"
 def _date_param(caption="Start Date", internal="[Parameter 5]", default="#2020-01-01#"):
     # Mirrors the real Salesforce "Start Date" / "End Date": a free date picker (no member list),
     # datatype date, default a Tableau ``#YYYY-MM-DD#`` literal.
-    return {"caption": caption, "internal_name": internal, "datatype": "date", "domain": "range",
+    return {"caption": caption, "internal_name": internal, "datatype": "date", "domain": "any",
             "default": default, "format": None, "range": None, "members": [], "aliases": {}}
 
 
@@ -595,11 +595,52 @@ def test_emit_value_parameter_numeric_whatif():
     assert res["measure_names"] == ["Sales Multiplier Value"]
     _fn, tmdl = res["parts"][0]
     assert "GENERATESERIES(1.0, 100.0, 1.0)" in tmdl
-    assert 'ROW("Value", 19.47014925)' in tmdl               # off-grid default unioned in
+    assert 'ROW("Value", 19.470149254)' in tmdl             # preserve the exact saved choice
     assert "sourceColumn: [Value]" in tmdl                   # physical partition column is "Value"
-    assert "SELECTEDVALUE('Sales Multiplier'[Sales Multiplier], 19.47014925)" in tmdl
+    assert "SELECTEDVALUE('Sales Multiplier'[Sales Multiplier], 19.470149254)" in tmdl
+    assert '{"version":0}' in tmdl
+    assert res["consumed_params"][0]["input_style"] == "numeric"
     assert res["param_resolver"]("Sales Multiplier") == ("[Sales Multiplier Value]", "number")
     assert res["param_resolver"]("Parameter 7") == ("[Sales Multiplier Value]", "number")   # by internal name
+
+
+def test_unrestricted_real_goal_keeps_signed_fractions_and_discloses_bound():
+    p = dict(_num_param(default="30.125"), domain="any", range=None)
+    calc = {"formula": "[Sales] > [Parameters].[Sales Multiplier]"}
+    res = P.emit_value_parameters([p], calcs=[calc])
+    tmdl = res["parts"][0][1]
+    assert 'GENERATESERIES(-30125, 120475, 100), "Value", [Value] / 1000' in tmdl
+    assert "formatString: 0.000" in tmdl
+    assert res["consumed_params"][0]["input_style"] == "choice"
+    assert '"version":0' not in tmdl
+    assert any("unrestricted Tableau input" in w and "step 0.10" in w for w in res["warnings"])
+
+
+def test_wide_range_keeps_step_and_saved_choice_without_native_sampling():
+    p = _num_param(default="2500.123456789123", mn="0.0", mx="3000.0", step="0.2")
+    calc = {"formula": "[Parameters].[Sales Multiplier]"}
+    res = P.emit_value_parameters([p], calcs=[calc])
+    tmdl = res["parts"][0][1]
+    assert 'GENERATESERIES(0, 19996, 2), "Value", [Value] / 10' in tmdl
+    assert 'ROW("Value", 2500.123456789123)' in tmdl
+    assert res["consumed_params"][0]["input_style"] == "choice"
+    assert any("step preserved" in w for w in res["warnings"])
+
+
+@pytest.mark.parametrize(("param", "reason"), [
+    (_num_param(step="0"), "step must be positive"),
+    (_num_param(mn="1000000.0", mx="1000000.01", step="0.00000000001"),
+     "decimal grid exceeds exact numeric picker precision"),
+    (_num_param(default="NaN"), "outside supported picker precision"),
+    (_num_param(mn="5", mx="1"), "maximum is below minimum"),
+    (dict(_str_param(members=()), domain="any"), "free-form text cannot drive a DAX scalar"),
+])
+def test_unsafe_or_unrepresentable_scalar_input_is_reported(param, reason):
+    calc = {"formula": f"[Parameters].{param['internal_name']}"}
+    res = P.emit_value_parameters([param], calcs=[calc])
+    assert not res["parts"]
+    assert res["param_resolver"](param["caption"]) is None
+    assert any(reason in w for w in res["warnings"])
 
 
 def test_emit_value_parameter_string_slicer():
@@ -614,15 +655,14 @@ def test_emit_value_parameter_string_slicer():
 
 
 def test_emit_value_parameter_date_whatif():
-    # A DATE parameter is a free picker: a DISCONNECTED single-column date table spanning the model's
-    # own dates (CALENDARAUTO) + a SELECTEDVALUE capture measure defaulting to the Tableau #...# date.
     calc = {"name": "In Range", "role": "dimension",
             "formula": "[Closed Date] >= [Parameters].[Start Date]"}
     res = P.emit_value_parameters([_date_param()], calcs=[calc], reserved_names=set())
     assert res["table_names"] == ["Start Date"]
     assert res["measure_names"] == ["Start Date Value"]
     _fn, tmdl = res["parts"][0]
-    assert "CALENDARAUTO()" in tmdl                          # disconnected model-date domain
+    assert "CALENDAR(DATE(2020, 1, 1), DATE(2020, 1, 1))" in tmdl
+    assert "formatString: yyyy-MM-dd" in tmdl
     assert "dataType: dateTime" in tmdl
     assert "sourceColumn: [Date]" in tmdl                    # CALENDARAUTO's column is named "Date"
     assert "SELECTEDVALUE('Start Date'[Start Date], DATE(2020, 1, 1))" in tmdl
@@ -643,8 +683,8 @@ def test_date_param_picker_spans_the_wired_date_columns_not_every_date_in_the_mo
     _fn, tmdl = res["parts"][0]
     assert "CALENDARAUTO()" not in tmdl
     assert "Birthdate" not in tmdl
-    assert ("CALENDAR(MIN(MIN('Case'[CreatedDate]), DATE(2020, 1, 1)), "
-            "MAX(MAX('Case'[CreatedDate]), DATE(2020, 1, 1)))") in tmdl
+    assert ("CALENDAR(MIN(COALESCE(MIN('Case'[CreatedDate]), DATE(2020, 1, 1)), DATE(2020, 1, 1)), "
+            "MAX(COALESCE(MAX('Case'[CreatedDate]), DATE(2020, 1, 1)), DATE(2020, 1, 1)))") in tmdl
     assert "sourceColumn: [Date]" in tmdl  # CALENDAR names its column "Date", same as CALENDARAUTO
 
 
@@ -659,8 +699,8 @@ def test_date_param_picker_folds_several_wired_columns_deterministically():
     _fn, tmdl = res["parts"][0]
     assert "Birthdate" not in tmdl
     # sorted, so the same model always emits the same expression
-    assert "MIN(MIN(MIN('Case'[CreatedDate]), MIN('Engagement'[StartDate])), DATE(2020, 1, 1))" in tmdl
-    assert "MAX(MAX(MAX('Case'[CreatedDate]), MAX('Engagement'[StartDate])), DATE(2020, 1, 1))" in tmdl
+    assert "MINX({MIN('Case'[CreatedDate]), MIN('Engagement'[StartDate])}, [Value])" in tmdl
+    assert "MAXX({MAX('Case'[CreatedDate]), MAX('Engagement'[StartDate])}, [Value])" in tmdl
 
 
 def test_date_param_picker_keeps_every_candidate_when_no_compared_field_matches():
@@ -671,23 +711,55 @@ def test_date_param_picker_keeps_every_candidate_when_no_compared_field_matches(
     assert "MIN('Case'[CreatedDate])" in res["parts"][0][1]
 
 
-def test_date_param_picker_falls_back_to_calendarauto_without_wired_columns():
+def test_date_param_picker_without_model_dates_keeps_saved_value_and_discloses_limit():
     calc = {"name": "c", "role": "measure", "formula": "[Parameters].[Start Date]"}
     res = P.emit_value_parameters([_date_param()], calcs=[calc], reserved_names=set(), date_cols=set())
-    assert "CALENDARAUTO()" in res["parts"][0][1]
+    assert "CALENDAR(DATE(2020, 1, 1), DATE(2020, 1, 1))" in res["parts"][0][1]
+    assert any("no date columns identified" in w for w in res["warnings"])
 
 
 def test_emit_value_parameter_datetime_default_carries_time():
-    p = _date_param(caption="Cutoff", internal="[Parameter 9]", default="#2021-03-31 13:30:00#")
+    p = dict(_date_param(caption="Cutoff", internal="[Parameter 9]",
+                         default="#2021-03-31 13:30:00#"), datatype="datetime")
     calc = {"name": "c", "role": "measure", "formula": "[Parameters].[Cutoff]"}
     res = P.emit_value_parameters([p], calcs=[calc], reserved_names=set())
     _fn, tmdl = res["parts"][0]
-    assert "SELECTEDVALUE('Cutoff'[Cutoff], DATE(2021, 3, 31) + TIME(13, 30, 0))" in tmdl
+    assert """SELECTEDVALUE('Cutoff'[Cutoff], dt"2021-03-31T13:30:00")""" in tmdl
+    assert 'ROW("Date", dt"2021-03-31T13:30:00")' in tmdl
+    assert "formatString: yyyy-MM-dd HH:mm:ss" in tmdl
 
 
-def test_emit_value_parameter_date_unparseable_default_stubs():
+def test_date_list_and_stepped_range_do_not_offer_unlisted_days():
+    p = _date_param(default="#2020-02-29#")
+    calc = {"formula": "[Parameters].[Start Date]"}
+    date_cols = {("Orders", "Date")}
+    listed = dict(p, domain="list", members=["#2020-02-29#", "#2020-04-01#"])
+    ranged = dict(p, domain="range", range={"min": "#2020-02-22#", "max": "#2020-03-01#", "step": "7"})
+    a, b = (P.emit_value_parameters([spec], calcs=[calc], date_cols=date_cols)["parts"][0][1]
+            for spec in (listed, ranged))
+    assert 'SELECTCOLUMNS({DATE(2020, 2, 29), DATE(2020, 4, 1)}, "Date", [Value])' in a
+    assert 'SELECTCOLUMNS(GENERATESERIES(0, 8, 7), "Date", DATE(2020, 2, 22 + [Value]))' in b
+    assert "'Orders'[Date]" not in a + b
+
+
+@pytest.mark.parametrize("range_xml", [
+    '<range max="#2020-04-01#" granularity="1" />',
+    '<range min="#2020-01-01#" max="#2020-04-01#" granularity="month" />',
+    '<range min="#2020-01-01#" max="#2020-04-01#" granularity="1" unit="month" />',
+])
+def test_date_range_does_not_guess_missing_bounds_or_calendar_intervals(range_xml):
+    [param] = P.parse_parameters(
+        f'<datasource><column name="[Date choice]" datatype="date" param-domain-type="range"'
+        f' value="#2020-01-01#">{range_xml}</column></datasource>')
+    res = P.emit_value_parameters([param], calcs=[{"formula": "[Parameters].[Date choice]"}])
+    assert not res["parts"]
+    assert any("valid day bounds and increments" in w for w in res["warnings"])
+
+
+@pytest.mark.parametrize("default", ["", "#2021-02-29#", "#1899-01-01#"])
+def test_emit_value_parameter_date_unparseable_default_stubs(default):
     # No usable Tableau date literal -> fail closed (no table, no guessed anchor); the calc stubs.
-    p = _date_param(default="")
+    p = _date_param(default=default)
     calc = {"name": "c", "role": "measure", "formula": "[Parameters].[Start Date]"}
     res = P.emit_value_parameters([p], calcs=[calc], reserved_names=set())
     assert res["table_names"] == []
@@ -756,7 +828,7 @@ def test_emit_value_parameter_reports_consumed_source_params():
     assert res["consumed_params"] == [
         {"caption": "Sales Multiplier", "internal_name": "[Parameter 7]",
          "table": "Sales Multiplier", "measure": "Sales Multiplier Value",
-         "picker_column": "Sales Multiplier"}]
+         "picker_column": "Sales Multiplier", "input_style": "numeric"}]
     # a param that is NOT representable as a value control is not reported consumed
     res2 = P.emit_value_parameters(
         [_num_param(caption="Unused", internal="[Parameter 9]")],

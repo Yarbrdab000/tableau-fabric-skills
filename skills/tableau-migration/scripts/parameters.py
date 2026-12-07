@@ -29,6 +29,8 @@ from __future__ import annotations
 import re
 import uuid
 import xml.etree.ElementTree as ET
+from datetime import datetime
+from decimal import Decimal, InvalidOperation, localcontext
 
 try:
     from .tmdl_generate import q
@@ -46,6 +48,7 @@ _TYPE_MAP = {
 }
 
 _ROW_CAP = 10000  # guardrail: never emit a GENERATESERIES table wider than this many rows
+_WHAT_IF_CAP = 1000  # Power BI samples larger native Single value slicers
 
 
 def _localname(tag):
@@ -110,6 +113,8 @@ def parse_parameters(xml):
                     "max": ch.get("max"),
                     "step": ch.get("granularity"),
                 }
+                if col.get("datatype") in ("date", "datetime"):
+                    rng["extra_attributes"] = sorted(ch.attrib.keys() - {"min", "max", "granularity"})
             elif t == "members":
                 for m in ch:
                     value = m.get("value")
@@ -163,12 +168,24 @@ def referenced_parameters(params, calcs):
     return out
 
 
-def _default_number(param):
-    d = param.get("default")
+def _range_number(raw, fallback=None):
+    if raw in (None, ""):
+        return fallback
     try:
-        return float(d)
-    except (TypeError, ValueError):
-        return None
+        value = Decimal(str(raw))
+    except InvalidOperation as exc:
+        raise ValueError("not a number") from exc
+    # Beyond these limits the generated grid cannot be safely evaluated as a DAX double.
+    if not value.is_finite() or not -100 <= value.adjusted() <= 15:
+        raise ValueError("numeric value is outside supported picker precision")
+    return value
+
+
+def _range_literal(value, *, real):
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text + ".0" if real and "." not in text else text
 
 
 def _format_string(param, tmdl_type):
@@ -186,42 +203,60 @@ def _format_string(param, tmdl_type):
 
 
 def _synth_range(param):
-    """Resolve (min, max, step, default, warnings) for a numeric range param.
+    """Keep authored increments exact; disclose any finite substitute for unbounded input."""
+    with localcontext() as ctx:
+        ctx.prec = 150
+        return _bounded_numeric_range(param)
 
-    Tableau open-ended ranges (no max) get a synthesized max = max(default*4, min + step*20).
-    The Tableau step is preserved; if the row count would exceed the cap the MAX is lowered
-    (never the step) so granularity stays faithful. Returns floats + a list of warnings.
-    """
+
+def _bounded_numeric_range(param):
     rng = param.get("range") or {}
-    warnings = []
-    minv = float(rng["min"]) if rng.get("min") not in (None, "") else 0.0
-    step = float(rng["step"]) if rng.get("step") not in (None, "") else 1.0
+    caption = param.get("caption")
+    real = param.get("datatype") == "real"
+    free = param.get("domain") == "any"
+    minv = _range_number(rng.get("min"), Decimal(0))
+    default = _range_number(param.get("default"), minv)
+    step = _range_number(rng.get("step"), Decimal("0.01") if free and real else Decimal(1))
+    maxv = _range_number(rng.get("max"))
+    if not real and any(v is not None and v != v.to_integral_value()
+                        for v in (minv, maxv, step, default)):
+        raise ValueError("non-integer value in a whole-number picker")
     if step <= 0:
-        step = 1.0
-    default = _default_number(param)
-    if default is None:
-        default = minv
+        raise ValueError("step must be positive")
+    open_max = maxv is None
+    if free:
+        minv = min(default, Decimal(0)) - max(abs(default), Decimal(20))
+        maxv = max(default * 4, default + 20, Decimal(20))
+        if real:
+            while (maxv - minv) / step >= _ROW_CAP - 1:
+                step *= 10
+        elif maxv - minv >= _ROW_CAP:
+            # Keep an editable neighborhood of the saved goal even when it lies beyond the cap.
+            minv = max(minv, min(Decimal(0), default)) if abs(default) < _ROW_CAP else (
+                default - _ROW_CAP // 2)
+            maxv = max(default, min(maxv, minv + _ROW_CAP - 1))
+    elif open_max:
+        maxv = minv + step * max(20, round((max(default * 4, default) - minv) / step))
+    if maxv < minv:
+        raise ValueError("maximum is below minimum")
 
-    if rng.get("max") not in (None, ""):
-        maxv = float(rng["max"])
-    else:
-        synth = max(default * 4, minv + step * 20)
-        # Snap up to a whole number of steps above min, and ensure the default is included.
-        steps = max(1, round((synth - minv) / step))
-        maxv = minv + step * steps
-        if maxv < default:
-            maxv = minv + step * (int((default - minv) / step) + 1)
-        warnings.append(
-            f"parameter '{param.get('caption')}' had an open-ended Tableau range; "
-            f"synthesized max={_num(maxv)} (min={_num(minv)}, step={_num(step)})")
-
-    rows = int((maxv - minv) / step) + 1
-    if rows > _ROW_CAP:
-        maxv = minv + step * (_ROW_CAP - 1)
-        warnings.append(
-            f"parameter '{param.get('caption')}' range exceeded {_ROW_CAP} rows; "
-            f"capped max={_num(maxv)} (step preserved)")
-    return minv, maxv, step, default, warnings
+    count = int((maxv - minv) // step) + 1
+    extra = not _on_grid(default, minv, maxv, step)
+    warnings = []
+    if count + extra > _ROW_CAP:
+        # Reserve one row for the saved selection when lowering the maximum excludes it.
+        cap = minv + step * (_ROW_CAP - 1)
+        extra = not _on_grid(default, minv, cap, step)
+        count = _ROW_CAP - extra
+        maxv = minv + step * (count - 1)
+        if not free:
+            warnings.append(f"parameter '{caption}' range exceeded {_ROW_CAP} rows; "
+                            f"capped max={maxv:f} (step preserved)")
+    if free or open_max:
+        source = "unrestricted Tableau input" if free else "an open-ended Tableau range"
+        warnings.append(f"parameter '{caption}': {source} is approximated by a bounded "
+                        f"Power BI picker ({minv:f} to {maxv:f}, step {step:f})")
+    return minv, maxv, step, default, count + extra, warnings
 
 
 def _uniquify(name, used_lower):
@@ -234,7 +269,7 @@ def _uniquify(name, used_lower):
 
 def _value_table_tmdl(table_name, *, display_col, source_col, tmdl_type, fmt, source_expr,
                       measure_name, default_literal, measure_fmt, label_col=None,
-                      label_source=None):
+                      label_source=None, numeric_input=False):
     """One disconnected what-if table: a value column, a SELECTEDVALUE measure, a calculated
     partition (GENERATESERIES / DATATABLE), modelled on the existing _Measures/Date tables.
 
@@ -261,6 +296,8 @@ def _value_table_tmdl(table_name, *, display_col, source_col, tmdl_type, fmt, so
         return "\n".join(lines)
 
     blocks = [_column_block(display_col, tmdl_type, fmt, source_col)]
+    if numeric_input:
+        blocks[0] += '\n\n\t\textendedProperty ParameterMetadata =\n\t\t\t\t{"version":0}'
     if label_col:
         blocks.append(_column_block(label_col, "string", None, label_source))
     col_block = "\n" + "\n\n".join(blocks) + "\n"
@@ -289,19 +326,32 @@ def _value_table_tmdl(table_name, *, display_col, source_col, tmdl_type, fmt, so
 
 
 def _on_grid(value, minv, maxv, step):
-    """Whether ``value`` lands exactly on the GENERATESERIES grid ``min..max`` stepped by ``step``
-    (within float tolerance). An off-grid Tableau default (e.g. 19.47 on a 1..100 step-1 series)
-    must be unioned into the series or it cannot be selected."""
-    try:
-        v, lo, hi, st = float(value), float(minv), float(maxv), float(step)
-    except (TypeError, ValueError):
-        return True  # no usable default -> nothing to union in
-    if st == 0:
+    """An off-grid saved value needs its own row, even if it is close to a grid member."""
+    if value is None:
         return True
-    if v < lo - 1e-9 or v > hi + 1e-9:
-        return False
-    k = round((v - lo) / st)
-    return abs(lo + k * st - v) <= 1e-9
+    v, lo, hi, st = (Decimal(str(n)) for n in (value, minv, maxv, step))
+    with localcontext() as ctx:
+        ctx.prec = 150
+        return lo <= v <= hi and (v - lo) % st == 0
+
+
+def _numeric_grid(minv, maxv, step, *, real):
+    if not real or all(v == v.to_integral_value() for v in (minv, maxv, step)):
+        lo, hi, inc = (_range_literal(n, real=real) for n in (minv, maxv, step))
+        return f"GENERATESERIES({lo}, {hi}, {inc})"
+
+    # A DOUBLE series adds the step repeatedly: its 0.3 can miss the slicer's exact 0.3.
+    # Generate integer grid coordinates, then divide exactly once per value.
+    places = max(len(_range_literal(n, real=False).partition(".")[2]) for n in (minv, step))
+    with localcontext() as ctx:
+        ctx.prec = 150
+        lo = int(minv.scaleb(places))
+        inc = int(step.scaleb(places))
+        hi = lo + inc * int((maxv - minv) // step)
+    scale = 10 ** places
+    if max(abs(lo), abs(hi), inc, scale) > 2 ** 53:
+        raise ValueError("decimal grid exceeds exact numeric picker precision")
+    return f'SELECTCOLUMNS(GENERATESERIES({lo}, {hi}, {inc}), "Value", [Value] / {scale})'
 
 
 def _emit_numeric_list_value_param(param, table_name, value_col, measure_name, tmdl_type, dtype):
@@ -351,22 +401,68 @@ _DATE_DEFAULT_RE = re.compile(
     r"^#(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}):(\d{1,2}))?#$")
 
 
-def _date_default_literal(param):
-    """Parse a Tableau date/datetime default (``#2020-01-01#`` or ``#2020-01-01 13:30:00#``) into a
-    DAX ``DATE(y, m, d)`` literal (plus ``+ TIME(h, mi, s)`` when a non-midnight time part is
-    present). Returns ``None`` when the default is missing or is not a Tableau date literal, so the
-    caller fails closed rather than inventing a non-deterministic date anchor."""
-    raw = (param.get("default") or "").strip()
-    m = _DATE_DEFAULT_RE.match(raw)
+def _picker_datetime(raw):
+    m = _DATE_DEFAULT_RE.fullmatch((raw or "").strip())
     if not m:
         return None
-    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    lit = f"DATE({y}, {mo}, {d})"
-    if m.group(4) is not None:
-        hh, mi, ss = int(m.group(4)), int(m.group(5)), int(m.group(6))
-        if (hh, mi, ss) != (0, 0, 0):
-            lit = f"{lit} + TIME({hh}, {mi}, {ss})"
-    return lit
+    try:
+        value = datetime(*(int(p or 0) for p in m.groups()))
+    except ValueError:
+        return None
+    return value if value >= datetime(1900, 3, 1) else None
+
+
+def _date_literal(value):
+    if value.hour or value.minute or value.second:
+        return f'dt"{value.isoformat(timespec="seconds")}"'
+    return f"DATE({value.year}, {value.month}, {value.day})"
+
+
+def _date_picker_source(param, default, date_domain):
+    """Return the exact authored date domain where supported, otherwise a disclosed fallback."""
+    default_literal = _date_literal(default)
+    domain = param.get("domain")
+    rng = param.get("range") or {}
+    if domain == "list":
+        dates = [_picker_datetime(raw) for raw in param.get("members") or []]
+        if not dates or None in dates or default not in dates:
+            raise ValueError("date list has invalid values or does not contain the saved value")
+        if param["datatype"] == "date" and any(value.time() != datetime.min.time() for value in dates):
+            raise ValueError("date-only list contains timestamps")
+        values = ", ".join(_date_literal(value) for value in dict.fromkeys(dates))
+        warnings = ([f"parameter '{param.get('caption')}': date choices use dates, not Tableau aliases"]
+                    if param.get("aliases") else [])
+        return f'SELECTCOLUMNS({{{values}}}, "Date", [Value])', warnings
+    if domain == "range" and rng:
+        lo, hi = (_picker_datetime(rng.get(k)) for k in ("min", "max"))
+        step = str(rng.get("step") or "1")
+        if (not lo or not hi or lo > hi or lo.time() != datetime.min.time()
+                or hi.time() != datetime.min.time() or not step.isdecimal()
+                or len(step) > 7 or int(step) == 0 or param["datatype"] != "date"
+                or rng.get("extra_attributes")):
+            raise ValueError("only date ranges with valid day bounds and increments are supported")
+        step = int(step)
+        if not lo <= default <= hi or default.time() != lo.time() or (default - lo).days % step:
+            raise ValueError("saved date is outside the authored date grid")
+        if (hi - lo).days // step >= _ROW_CAP:
+            raise ValueError(f"authored date range exceeds {_ROW_CAP} choices")
+        if step == 1:
+            return f"CALENDAR({_date_literal(lo)}, {_date_literal(hi)})", []
+        series = f"GENERATESERIES(0, {(hi - lo).days}, {step})"
+        return f'SELECTCOLUMNS({series}, "Date", DATE({lo.year}, {lo.month}, {lo.day} + [Value]))', []
+
+    lo, hi = date_domain or (default_literal, default_literal)
+    if date_domain:
+        lo = f"MIN(COALESCE({lo}, {default_literal}), {default_literal})"
+        hi = f"MAX(COALESCE({hi}, {default_literal}), {default_literal})"
+    source = f"CALENDAR({lo}, {hi})"
+    if default.time() != datetime.min.time():
+        source = f'DISTINCT(UNION({source}, ROW("Date", {default_literal})))'
+    detail = "data dates and the saved value" if date_domain else "the saved day (no date columns identified)"
+    if param["datatype"] == "datetime":
+        detail += "; only the saved timestamp can include a time of day"
+    label = "date range without authored bounds" if domain == "range" else "unrestricted date picker"
+    return source, [f"parameter '{param.get('caption')}': {label} is limited to {detail}"]
 
 
 _FIELD_TOKEN_RE = re.compile(r"\[([^\]]+)\]")
@@ -415,7 +511,7 @@ def date_picker_domain(date_cols, compared=None):
     The honest domain is the date fields the parameter is actually COMPARED AGAINST -- exactly the
     dates it exists to bracket. Falls back to the full candidate set when nothing matches (a domain
     that is too wide is merely awkward; one that excludes the real dates would be wrong), and the
-    caller falls back to ``CALENDARAUTO()`` when there are no candidates at all.
+    caller uses the saved date when there are no candidates at all.
     """
     cols = sorted({(t, c) for t, c in (date_cols or ()) if t and c})
     if not cols:
@@ -426,10 +522,7 @@ def date_picker_domain(date_cols, compared=None):
             cols = narrowed
 
     def _fold(fn, terms):
-        expr = terms[0]
-        for t in terms[1:]:
-            expr = f"{fn}({expr}, {t})"
-        return expr
+        return terms[0] if len(terms) == 1 else f"{fn}X({{{', '.join(terms)}}}, [Value])"
 
     lo = _fold("MIN", [f"MIN({dax_ref(t, c)})" for t, c in cols])
     hi = _fold("MAX", [f"MAX({dax_ref(t, c)})" for t, c in cols])
@@ -450,8 +543,7 @@ def _string_picker_labels(param):
 
 def _emit_one_value_param(param, table_name, column_name, measure_name, date_domain=None,
                           string_labels=None):
-    """Build the TMDL for one value param. Returns ``(tmdl_text, dtype, warnings, picker_column)``
-    or ``(None, None, [], None)`` if the param can't be represented as a value control.
+    """Build one scalar picker; the optional last item names its report control contract.
     ``picker_column`` is the table column a slicer should bind to (the friendly Label column for an
     aliased list, else the value column)."""
     datatype = param.get("datatype", "string")
@@ -460,29 +552,38 @@ def _emit_one_value_param(param, table_name, column_name, measure_name, date_dom
     if datatype in ("integer", "real"):
         # A discrete LIST parameter enumerates explicit members -> a DATATABLE of exactly those
         # values. Only a true 'range' parameter (a slider) keeps the GENERATESERIES path below.
-        if param.get("domain") == "list" and (param.get("members") or []):
-            return _emit_numeric_list_value_param(
-                param, table_name, column_name, measure_name, tmdl_type, dtype)
-        minv, maxv, step, default, warnings = _synth_range(param)
-        # A double series stays decimal-typed so the UNION below can't coerce/truncate the default.
-        nfmt = _dec if tmdl_type == "double" else _num
-        series = f"GENERATESERIES({nfmt(minv)}, {nfmt(maxv)}, {nfmt(step)})"
+        if param.get("domain") == "list":
+            if not param.get("members"):
+                raise ValueError("numeric list has no choices")
+            return (*_emit_numeric_list_value_param(
+                param, table_name, column_name, measure_name, tmdl_type, dtype), None)
+        minv, maxv, step, default, count, warnings = _synth_range(param)
+        real = datatype == "real"
+
+        def nfmt(value):
+            return _range_literal(value, real=real)
+
+        series = _numeric_grid(minv, maxv, step, real=real)
         # Keep an off-grid Tableau default selectable by unioning it into the series.
         if not _on_grid(default, minv, maxv, step):
             series = f'DISTINCT(UNION({series}, ROW("Value", {nfmt(default)})))'
         fmt = _format_string(param, tmdl_type)
+        if real and not fmt.endswith("%"):
+            places = max(len(nfmt(v).partition(".")[2]) for v in (minv, step, default))
+            fmt = "0." + "0" * max(2, min(places, 12))
+        numeric_input = 1 < count <= _WHAT_IF_CAP
         default_literal = nfmt(default)
         # GENERATESERIES emits its column literally named "Value".
         tmdl = _value_table_tmdl(
             table_name, display_col=column_name, source_col="Value", tmdl_type=tmdl_type,
             fmt=fmt, source_expr=series, measure_name=measure_name,
-            default_literal=default_literal, measure_fmt=fmt)
-        return tmdl, dtype, warnings, column_name
+            default_literal=default_literal, measure_fmt=fmt, numeric_input=numeric_input)
+        return tmdl, dtype, warnings, column_name, "numeric" if numeric_input else "choice"
 
     if datatype == "string":
         members = param.get("members") or []
         if not members:
-            return None, None, [], None
+            raise ValueError("free-form text cannot drive a DAX scalar; no fixed text choices")
         label_col = column_name + " Label" if string_labels else None
         label_schema = ', "Label", STRING' if label_col else ""
         rows = ", ".join(
@@ -495,36 +596,21 @@ def _emit_one_value_param(param, table_name, column_name, measure_name, date_dom
             fmt=None, source_expr=source, measure_name=measure_name,
             default_literal=default_literal, measure_fmt=None,
             label_col=label_col, label_source="Label")
-        return tmdl, dtype, [], label_col or column_name
+        return tmdl, dtype, [], label_col or column_name, None
 
     if datatype in ("date", "datetime"):
-        # A Tableau date parameter has no member list -- it is a free date picker. Model it as a
-        # DISCONNECTED single-column date table spanning the model's own date range (CALENDARAUTO,
-        # which auto-derives min..max from every date column in the model) so a slicer offers the
-        # real data domain, plus a SELECTEDVALUE capture measure that falls back to the Tableau
-        # default date. The table stays disconnected (value-param tables are never wired into
-        # relationships), so a downstream calc reads the picked date as a VALUE via the measure --
-        # without filtering through a relationship, the invariant a date-range filter needs to
-        # compute (e.g.) a prior period outside the selected range. CALENDARAUTO names its column
-        # "Date". Fail closed on a default that is not a Tableau date literal (no guessed anchor).
-        default_literal = _date_default_literal(param)
-        if default_literal is None:
-            return None, None, [], None
-        # Span the date columns the model actually wires up, not every date it happens to hold, and
-        # always widen to include the Tableau default so the fallback value stays SELECTABLE (and the
-        # range can never come out empty or inverted on a column with no rows).
-        source_expr = "CALENDARAUTO()"
-        if date_domain:
-            lo, hi = date_domain
-            source_expr = (f"CALENDAR(MIN({lo}, {default_literal}), "
-                           f"MAX({hi}, {default_literal}))")
+        default = _picker_datetime(param.get("default"))
+        if default is None or (datatype == "date" and default.time() != datetime.min.time()):
+            raise ValueError("invalid saved date or timestamp")
+        source_expr, warnings = _date_picker_source(param, default, date_domain)
+        fmt = "yyyy-MM-dd HH:mm:ss" if datatype == "datetime" else "yyyy-MM-dd"
         tmdl = _value_table_tmdl(
             table_name, display_col=column_name, source_col="Date", tmdl_type="dateTime",
-            fmt=None, source_expr=source_expr, measure_name=measure_name,
-            default_literal=default_literal, measure_fmt=None)
-        return tmdl, dtype, [], column_name
+            fmt=fmt, source_expr=source_expr, measure_name=measure_name,
+            default_literal=_date_literal(default), measure_fmt=fmt)
+        return tmdl, dtype, warnings, column_name, "choice"
 
-    return None, None, [], None
+    raise ValueError(f"unsupported datatype {datatype}")
 # FIELD PARAMETERS  (Tableau dimension/measure *swap* calcs -> Power BI field parameter)
 # =============================================================================
 #
@@ -1172,16 +1258,18 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
         column_name = table_name
         string_labels, label_warnings = (
             _string_picker_labels(p) if datatype == "string" and p.get("aliases") else ({}, []))
-        tmdl, _dtype, warn, picker_column = _emit_one_value_param(
-            p, table_name, column_name, measure_name,
-            date_domain=date_picker_domain(date_cols, compared_date_fields(p, calcs)),
-            string_labels=string_labels)
-        if tmdl is None:
+        date_domain = (date_picker_domain(date_cols, compared_date_fields(p, calcs))
+                       if datatype in ("date", "datetime") else None)
+        try:
+            tmdl, _dtype, warn, picker_column, input_style = _emit_one_value_param(
+                p, table_name, column_name, measure_name, date_domain=date_domain,
+                string_labels=string_labels)
+        except (ValueError, InvalidOperation) as exc:
             reserved.discard(measure_name.lower())
             reserved.discard(table_name.lower())
             warnings.append(
                 f"parameter '{caption}' (datatype {datatype}) is not a representable value "
-                f"control (no range/members); left unmodelled and its calcs will stub (=0)")
+                f"control: {exc}; left unmodelled for review")
             continue
         warnings.extend(warn + label_warnings)
         fn = _safe_filename(table_name)
@@ -1199,6 +1287,8 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
                                 "internal_name": p.get("internal_name"),
                                 "table": table_name, "measure": measure_name,
                                 "picker_column": picker_column})
+        if input_style:
+            consumed_params[-1]["input_style"] = input_style
         if datatype == "string" and p.get("aliases") and p.get("default") is not None:
             raw = _unescape_member(p["default"])
             if raw in (p.get("members") or []):

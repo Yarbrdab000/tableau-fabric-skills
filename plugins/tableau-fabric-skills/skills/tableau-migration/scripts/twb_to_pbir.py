@@ -6980,6 +6980,8 @@ def _resolve_parameter_controls(dashboards, params, warnings, param_binding=None
                     rec["resolved"]["selection_domain"] = domain
                 if isinstance(bound.get("select"), dict):
                     rec["resolved"]["select"] = dict(bound["select"])
+                if bound.get("input_style") in ("numeric", "choice"):
+                    rec["resolved"]["input_style"] = bound["input_style"]
                 records.append(rec)
                 continue
             records.append(rec)
@@ -13580,7 +13582,8 @@ def _slicer_preselection_object(field, model_table, field_map):
     }}}}
 
 
-def _slicer_json(name, field, position, model_table, field_map, *, mode=None, warnings=None):
+def _slicer_json(name, field, position, model_table, field_map, *, mode=None, warnings=None,
+                 single_select=False, numeric_start=None):
     # THE floor, applied here so it cannot be missed by a caller. A Power BI DROPDOWN slicer's own
     # chrome costs 76px -- header 28 + selector 32 + padding 8/8 -- and below that the header or the
     # selector is CLIPPED and the control is unusable. It is a validation-invisible rendering bug in
@@ -13592,7 +13595,7 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
     # the PARAMETER-CONTROL path did not, so raising the shared constant fixed the filter slicers
     # and left nine parameter slicers between 44px and 75px still clipped (issue #100). A caller
     # that grows a slicer beyond the floor keeps its own height untouched.
-    if position and str(mode or "").lower() == "dropdown":
+    if position and str(mode or "").lower() in ("dropdown", "single"):
         try:
             if float(position.get("height") or 0) < SLICER_DROPDOWN_MIN_H:
                 position = dict(position)
@@ -13628,6 +13631,13 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
     # Stamp the open-on selection AFTER formatting so neither clobbers the other's ``objects``.
     if pre:
         out["visual"].setdefault("objects", {}).setdefault("general", []).append(pre)
+    if single_select:
+        out["visual"]["objects"]["selection"] = [{"properties": {
+            "singleSelect": _bool_literal(True), "strictSingleSelect": _bool_literal(True)}}]
+    if numeric_start is not None:
+        # The native Single slicer loads its textbox from numericStart, not the selection filter.
+        out["visual"]["objects"]["data"][0]["properties"]["numericStart"] = {
+            "expr": {"Literal": {"Value": numeric_start}}}
     return out
 
 
@@ -15777,7 +15787,7 @@ def _comparison_preselection_object(entity, prop, literal):
     }}}}
 
 
-def _param_control_preselection_object(pc, res):
+def _param_control_preselection_object(pc, res, *, numeric_start=None):
     """A model-resolved scalar parameter control's exact open-on selection, else ``None``.
 
     Global rule, not caption-based: when a dashboard parameter control is bound to a real picker
@@ -15799,7 +15809,7 @@ def _param_control_preselection_object(pc, res):
         lit = _semantic_datetime_literal(cur)
         return _comparison_preselection_object(entity, prop, lit) if lit else None
     if dtype in ("integer", "real"):
-        lit = _semantic_numeric_literal(cur)
+        lit = numeric_start or _semantic_numeric_literal(cur)
         return _comparison_preselection_object(entity, prop, lit) if lit else None
     return None
 
@@ -15852,9 +15862,27 @@ def _emit_param_control_slicers(controls, db_name, page_name, ref_w, ref_h, warn
         # literal provably exists there (see :func:`_param_control_selection`). ``datatype`` is
         # declared only alongside a value selection so the verified string-categorical path is the
         # one that runs; a decline on both routes stays byte-identical to before.
+        input_style = res.get("input_style")
         override = _field_param_selection(res)
-        sel = None if override else _param_control_selection(pc)
-        pre_obj = None if (override or sel) else _param_control_preselection_object(pc, res)
+        sel = None if override or input_style else _param_control_selection(pc)
+        source_mode = (pc.get("mode") or "").strip().lower()
+        slicer_mode = _tableau_param_control_mode_to_pbi(source_mode)
+        numeric_start = None
+        if input_style and source_mode in ("type_in", "typein", "slider"):
+            if input_style == "numeric":
+                raw = (pc.get("param_meta") or {}).get("current_value")
+                literal = _semantic_numeric_literal(raw)
+                if literal and math.isfinite(float(literal[:-1])):
+                    numeric_start = literal[:-1] + "D"  # Desktop uses double even on integer columns.
+            if numeric_start is not None:
+                slicer_mode = "Single"
+            else:
+                slicer_mode = "Dropdown"
+                warnings.append(_warn(
+                    "dashboard", db_name, f"parameter '{res.get('caption') or res['column']}' "
+                    "uses a list of exact values instead of Tableau typed input or slider"))
+        pre_obj = None if (override or sel) else _param_control_preselection_object(
+            pc, res, numeric_start=numeric_start)
         field = {"entity": res["table"], "property": res["column"], "binding": "column",
                  "caption": res.get("caption") or res["column"], "aggregation": None,
                  "selection": sel, "range": None,
@@ -15867,10 +15895,12 @@ def _emit_param_control_slicers(controls, db_name, page_name, ref_w, ref_h, warn
         # decides the slicer face. Without an explicit mode Power BI renders its default vertical
         # List (a stack of buttons), which does not read as the dropdown the source control is --
         # so map the captured mode (defaulting to the compact Dropdown Tableau itself defaults to).
-        slicer_mode = _tableau_param_control_mode_to_pbi(pc.get("mode"))
         visuals.append(_slicer_json(
             vname, field, _position(x, y, w, h, z=_Z_SLICER, tab=200 + i),
-            None, None, mode=slicer_mode, warnings=warnings))
+            None, None, mode=slicer_mode, warnings=warnings,
+            single_select=bool(input_style and res.get("single_select")
+                               and pre_obj and slicer_mode != "Single"),
+            numeric_start=numeric_start))
     return visuals
 
 

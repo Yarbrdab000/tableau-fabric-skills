@@ -2214,7 +2214,7 @@ def test_model_manifest_classifies_parameters_value_field_filter():
     assert kinds["Sales Multiplier"]["model_object"] == "Sales Multiplier"
     # a what-if value param also exposes its model-owned picker (a range param picks its value col)
     assert kinds["Sales Multiplier"]["picker"] == {"table": "Sales Multiplier",
-                                                   "column": "Sales Multiplier"}
+                                                   "column": "Sales Multiplier", "input_style": "numeric"}
     # the plain filter param is model-unowned -> the viz layer slices it
     assert kinds["Region Filter"]["kind"] == "filter"
     assert kinds["Region Filter"]["model_object"] is None

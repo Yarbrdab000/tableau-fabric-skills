@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.391.0` -> `2.392.0`): preserve scalar parameter defaults and choices.**
+  Seed both the Power BI what-if input and its filter from the saved Tableau value. Keep
+  authored decimal steps and off-grid defaults selectable, and use exact-value dropdowns
+  where native input would sample the choices. Rebuild supported date lists and day ranges,
+  and disclose the limits of unrestricted numeric, date, and text input.
+
 - **`tableau-migration` (skill `2.390.0` -> `2.391.0`): preserve workbook parameter selections and aggregations.**
   Match quoted text selections to their native field-parameter targets and seed visuals with
   the saved field, not the first option. Display distinct text aliases without changing the

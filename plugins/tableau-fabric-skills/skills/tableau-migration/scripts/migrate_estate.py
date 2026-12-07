@@ -1104,6 +1104,8 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
         column_prune=report.get("column_prune"),
         manual_followups=followups,
     )
+    if parameter_warnings := (report.get("value_parameters") or {}).get("warnings"):
+        detail["parameter_warnings"] = parameter_warnings
     if ds_catalog is not None:
         entry = {"name": name, "text": text, "safe_base": safe_base,
                  "flatfile_path": flatfile_path,
@@ -2877,6 +2879,8 @@ def _param_binding_from_model(res_report):
         sel = spec.get("select")
         if isinstance(sel, dict) and sel.get("column") and sel.get("value") is not None:
             out["select"] = {"column": sel["column"], "value": sel["value"]}
+        if spec.get("input_style") in ("numeric", "choice"):
+            out["input_style"] = spec["input_style"]
         return out
 
     direct = rr.get("param_binding")
@@ -4553,6 +4557,8 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                   bound_model=model_safe,
                   column_prune=res_report.get("column_prune"),
                   model_translation_handoff=res_report.get("translation_handoff"))
+    if parameter_warnings := (res_report.get("value_parameters") or {}).get("warnings"):
+        entry["parameter_warnings"] = parameter_warnings
     if path_notice:
         entry["pbip_desktop_path"] = path_notice
         warns.append(_PBIP_WARN + path_notice["message"])
@@ -6859,6 +6865,15 @@ def _render_summary_md(report):
                 + "Per-worksheet family / axis / role detail is in `report.json` under each "
                 "workbook's `visual_calculations`.",
             ]
+
+    parameter_warnings = [
+        (asset["name"], warning)
+        for asset in report["datasources"] + report["workbooks"]
+        for warning in asset.get("parameter_warnings", ())
+    ]
+    if parameter_warnings:
+        lines += ["", "## Parameter limitations", ""]
+        lines += [f"- **{name}**: {warning}" for name, warning in parameter_warnings]
 
     lines += [
         "",
