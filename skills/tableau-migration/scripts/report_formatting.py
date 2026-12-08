@@ -34,7 +34,7 @@ Confidence notes (verify against a real ``.pbix`` / the migration oracle when wi
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -164,23 +164,33 @@ def rule_based_fill(cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 #   style       {"expr":{"Literal":{"Value":"'dotted'"}}}   position {"...":"'back'"}
 # ---------------------------------------------------------------------------
 
-def reference_line_object(value: Any,
+def reference_line_object(value: Any = None,
                           *,
+                          measure_ref: Optional[Tuple[str, str]] = None,
                           display_name: Optional[str] = None,
                           line_color_hex: Optional[str] = None,
                           style: Optional[str] = None,
                           position: Optional[str] = None,
                           show: bool = True,
+                          data_label_show: bool = False,
                           line_id: str = "Ref0") -> Dict[str, Any]:
     """One ``{"properties": {...}, "selector": {"id": line_id}}`` reference-line object element.
 
-    Only a **constant** (numeric) reference line is representable here -- ``value`` is a fixed double.
-    A Tableau line computed from an aggregation (Average/Median/Total) has no constant to emit and
-    must be deferred by the caller, never approximated.
+    Accepts either a fixed numeric ``value`` (constant reference line) or a ``measure_ref``
+    ``(entity, measure_name)`` tuple for a live parameter-driven goal reference line (verified in
+    Power BI Desktop 2.161 on both vertical column/line and horizontal bar charts).
     """
+    if measure_ref is not None:
+        ent, prop = measure_ref
+        val_expr: Dict[str, Any] = {"expr": {"Measure": {
+            "Expression": {"SourceRef": {"Entity": ent}},
+            "Property": prop,
+        }}}
+    else:
+        val_expr = expr_literal(vg_double(value))
     props: Dict[str, Any] = {
         "show": expr_literal(vg_bool(show)),
-        "value": expr_literal(vg_double(value)),
+        "value": val_expr,
     }
     if display_name:
         props["displayName"] = expr_literal(vg_string(display_name))
@@ -190,6 +200,8 @@ def reference_line_object(value: Any,
         props["style"] = expr_literal(vg_string(style))
     if position:
         props["position"] = expr_literal(vg_string(position))
+    if data_label_show:
+        props["dataLabelShow"] = expr_literal(vg_bool(True))
     return {"properties": props, "selector": {"id": line_id}}
 
 

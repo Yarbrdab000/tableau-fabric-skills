@@ -96,6 +96,16 @@ def parse_parameters(xml):
     caption are accepted by the resolver so a calc can reference the param either way.
     """
     root = ET.fromstring((xml or "").lstrip("\ufeff"))
+    # Collect parameter references from visual annotations (<reference-line>, <reference-distribution>,
+    # <reference-band>) so a parameter driving ONLY a chart target line (never a calc formula) is
+    # still modeled as a disconnected value parameter and surfaced on its dashboard.
+    ann_refs = set()
+    for el in root.iter():
+        if _localname(el.tag) not in ("reference-line", "reference-distribution", "reference-band"):
+            continue
+        vc = el.get("value-column") or ""
+        for m in re.findall(r"\[Parameters?\]\.\[([^\]]+)\]", vc, re.IGNORECASE):
+            ann_refs.add(m.strip().lower())
     out, seen = [], set()
     for col in root.iter():
         if _localname(col.tag) != "column" or col.get("param-domain-type") is None:
@@ -129,7 +139,7 @@ def parse_parameters(xml):
                     if _localname(a.tag) == "alias":
                         aliases[a.get("key")] = a.get("value")
 
-        out.append({
+        entry = {
             "caption": col.get("caption") or name,
             "internal_name": name,
             "datatype": (col.get("datatype") or "string").lower(),
@@ -139,7 +149,10 @@ def parse_parameters(xml):
             "range": rng,
             "members": members,
             "aliases": aliases,
-        })
+        }
+        if ann_refs and (_param_keys(entry) & ann_refs):
+            entry["referenced_in_annotations"] = True
+        out.append(entry)
     return out
 
 
@@ -156,12 +169,15 @@ def _param_keys(param):
 
 
 def referenced_parameters(params, calcs):
-    """The subset of ``params`` that any calc formula references via ``[Parameters].[...]``."""
+    """The subset of ``params`` that any calc formula or reference-line annotation references."""
     formulas = " \n ".join((c.get("formula") or "") for c in (calcs or []))
     refs = {m.strip().lower()
             for m in re.findall(r"\[Parameters\]\.\[([^\]]+)\]", formulas)}
     out = []
     for p in params:
+        if p.get("referenced_in_annotations"):
+            out.append(p)
+            continue
         cap = (p.get("caption") or "").strip().lower()
         raw = (p.get("internal_name") or "").strip()
         if cap in refs or raw.strip("[]").strip().lower() in refs or raw.lower() in refs:
@@ -210,6 +226,15 @@ def _synth_range(param):
         return _bounded_numeric_range(param)
 
 
+def _format_is_whole_number(fmt):
+    """True when an explicit Tableau number format displays whole integers with zero decimals
+    (e.g. ``n#,##0;-#,##0`` or ``#,##0``)."""
+    s = (fmt or "").strip()
+    if not s or "%" in s or "." in s:
+        return False
+    return bool(re.search(r"[#0]", s))
+
+
 def _bounded_numeric_range(param):
     rng = param.get("range") or {}
     caption = param.get("caption")
@@ -217,7 +242,10 @@ def _bounded_numeric_range(param):
     free = param.get("domain") == "any"
     minv = _range_number(rng.get("min"), Decimal(0))
     default = _range_number(param.get("default"), minv)
-    step = _range_number(rng.get("step"), Decimal("0.01") if free and real else Decimal(1))
+    whole_real_free = (free and real and default == default.to_integral_value()
+                       and _format_is_whole_number(param.get("format")))
+    step = _range_number(rng.get("step"),
+                         Decimal("0.01") if (free and real and not whole_real_free) else Decimal(1))
     maxv = _range_number(rng.get("max"))
     if not real and any(v is not None and v != v.to_integral_value()
                         for v in (minv, maxv, step, default)):
@@ -228,14 +256,28 @@ def _bounded_numeric_range(param):
     if free:
         minv = min(default, Decimal(0)) - max(abs(default), Decimal(20))
         maxv = max(default * 4, default + 20, Decimal(20))
-        if real:
+        if real and not whole_real_free:
             while (maxv - minv) / step >= _ROW_CAP - 1:
                 step *= 10
-        elif maxv - minv >= _ROW_CAP:
-            # Keep an editable neighborhood of the saved goal even when it lies beyond the cap.
-            minv = max(minv, min(Decimal(0), default)) if abs(default) < _ROW_CAP else (
-                default - _ROW_CAP // 2)
-            maxv = max(default, min(maxv, minv + _ROW_CAP - 1))
+        else:
+            # For unrestricted whole-number goals (no authored step/bounds), pick a clean step
+            # that keeps the saved default on-grid and fits Power BI's native Single input cap
+            # (<= 1,000 values) instead of forcing a 2,500-row dropdown scrollbar.
+            span = maxv - minv
+            if span >= _WHAT_IF_CAP:
+                cand = Decimal(1)
+                for factor in (5, 2, 5, 2, 5, 2, 5, 2, 5, 2):
+                    if span // cand + 1 <= _WHAT_IF_CAP:
+                        break
+                    cand *= factor
+                if span // cand + 1 <= _WHAT_IF_CAP and default % cand == 0:
+                    step = cand
+                    minv = (minv // step) * step
+                    maxv = ((maxv + step - 1) // step) * step
+            if (maxv - minv) // step >= _ROW_CAP:
+                minv = max(minv, min(Decimal(0), default)) if abs(default) < _ROW_CAP * step else (
+                    default - (_ROW_CAP // 2) * step)
+                maxv = max(default, min(maxv, minv + (_ROW_CAP - 1) * step))
     elif open_max:
         maxv = minv + step * max(20, round((max(default * 4, default) - minv) / step))
     if maxv < minv:

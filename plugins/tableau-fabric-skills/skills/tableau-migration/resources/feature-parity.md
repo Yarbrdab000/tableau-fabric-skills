@@ -75,11 +75,17 @@ Calculated columns, what-if parameters, and field parameters are rebuilt for sup
 
 **Scalar parameter controls.** A Tableau numeric type-in or slider uses Power BI's native
 single-value input when the generated picker has at most 1,000 values, including its saved value.
-The textbox and the dependent calculation start at that same value. Larger pickers use a
-single-choice list rather than risk sampling away valid values. An unrestricted numeric parameter
-becomes a bounded, signed picker; its range and increment appear under **Parameter limitations**
-in `summary.md` and `parameter_warnings` in `report.json`. Authored increments are not silently
-coarsened. Date controls use a disconnected date column: contiguous daily parameters (unrestricted calendars
+The textbox and the dependent calculation start at that same value, and narrow single-value
+numeric inputs disable responsive collapse (`responsive: false`, slider hidden for non-slider or
+narrow zones) so compact goal boxes stay editable textboxes rather than collapsing into funnel
+icons. Larger pickers use a single-choice list rather than risk sampling away valid values. An
+unrestricted numeric parameter becomes a bounded, signed picker (whole-number formatted unrestricted
+reals step by `1`, and large unrestricted integers choose a round step dividing the saved default
+so the picker stays within the 1,000-row single-value cap); its range and increment appear under
+**Parameter limitations** in `summary.md` and `parameter_warnings` in `report.json`. Authored
+increments are not silently coarsened. Parameters referenced only by worksheet reference-line
+annotations (`<reference-line value-column='[Parameters].[...]'>`) are also modeled and surfaced
+so goal controls and their dynamic reference lines remain wired. Date controls use a disconnected date column: contiguous daily parameters (unrestricted calendars
 with data dates, step-1 daily ranges including 30+ year spans, and gap-free daily lists) emit
 independent Power BI native ``After`` / ``Before`` calendar pickers with ``IF(ISFILTERED(...),
 MIN/MAX(...), default)`` scalar readers when the authored control zone is wide enough (>=210px;

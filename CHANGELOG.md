@@ -14,6 +14,18 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.393.0` -> `2.394.0`): Set Goal parameters, live parameter reference lines, and narrow numeric inputs.**
+  Detect and model parameters referenced solely by worksheet `<reference-line>` / `<reference-distribution>` /
+  `<reference-band>` annotations so reference-line-only goals (such as Intake's `Avg. Days to Close Inbound Referral`)
+  emit both their scalar table/measure and dashboard slicer control. Rebuild parameter-driven reference lines as live
+  `y1AxisReferenceLine` measure bindings (`dataLabelShow: true`) on vertical and horizontal cartesian charts
+  (`column`, `bar`, `line`, `area`) including per-band routing on measure-trellis charts via `axis-column`. Keep
+  whole-number formatted unrestricted numeric goals and large unrestricted integer goals within Power BI's 1,000-row
+  native `Single` input cap (choosing whole-number or round exact-divisor steps), disable `responsive` collapse and
+  hide the slider track on narrow/type-in `Single` numeric slicers so compact goal boxes stay editable instead of
+  collapsing to funnel icons, and collapse `MIN`/`MAX`/`AVG`/`MEDIAN`/`SUM` over pure `[Parameters].[P]` wrapper
+  measures so ratio calculations like `Quantity Difference vs Goal %` translate deterministically.
+
 - **`tableau-migration` (skill `2.392.0` -> `2.393.0`): native calendar date pickers and stricter parameter-vs-filter detection.**
   Classify date parameters deterministically: contiguous daily domains (unrestricted data calendars,
   step-1 daily ranges up to 100+ years, and gap-free daily lists) emit independent disconnected

@@ -6059,9 +6059,9 @@ def test_percentage_band_reference_line_defers():
                for x in res["ir"]["warnings"])
 
 
-def test_constant_reference_line_on_horizontal_bar_defers():
-    # on a horizontal bar the measure axis is X (ambiguous for a y1 line) -> defer rather than risk
-    # drawing the line on the wrong axis.
+def test_constant_reference_line_on_horizontal_bar_emits_y1_axis_object():
+    # Verified live in Power BI Desktop 2.161: clusteredBarChart uses y1AxisReferenceLine for its
+    # numeric value axis (draws a vertical dashed line at the value).
     ref = _const_ref_line(50000, label="Target", label_type="custom")
     ws = _worksheet("Sales by Cat H", "Bar",
                     rows="[federated.abc].[none:Category:nk]",
@@ -6069,11 +6069,75 @@ def test_constant_reference_line_on_horizontal_bar_defers():
                     deps_extra=_INST, pane_extra=ref)
     w = parse_twb(_workbook(ws))["worksheets"][0]
     assert w["visual_type"] == "bar"
-    assert w["reference_line_constants"] == []
+    assert w["reference_line_constants"] == [{"value": 50000.0, "display_name": "Target"}]
     res = migrate_twb_to_pbir(_workbook(ws), dataset_name="M", report_name="R")
-    assert "y1AxisReferenceLine" not in _visual_objects_of(res)
-    assert any(x["name"] == "Sales by Cat H" and "deferred (Tier-2 analytics)" in x["reason"]
-               for x in res["ir"]["warnings"])
+    rl = _visual_objects_of(res)["y1AxisReferenceLine"]
+    assert len(rl) == 1
+    assert rl[0]["properties"]["value"]["expr"]["Literal"]["Value"] == "50000D"
+    assert rl[0]["properties"]["displayName"]["expr"]["Literal"]["Value"] == "'Target'"
+
+
+def test_parameter_driven_reference_line_emits_live_measure_binding_on_bar_and_trellis():
+    # A <reference-line value-column='[Parameters].[GoalP]' axis-column='...'> binds to the
+    # parameter's DAX scalar measure on both single-measure charts and the exact matching band of
+    # a measure-trellis (never leaking onto sibling trellis bands).
+    inst2 = (
+        _INST
+        + "<column-instance column='[Profit]' derivation='Sum' name='[sum:Profit:qk]' "
+          "pivot='key' type='quantitative' />"
+    )
+    ref_profit = (
+        "<reference-line axis-column='[federated.abc].[sum:Profit:qk]' formula='average' "
+        "label-type='none' scope='per-pane' value-column='[Parameters].[GoalP]' />"
+    )
+    ws = _worksheet("Trellis Goal", "Bar",
+                    rows="[federated.abc].[none:Category:nk]",
+                    cols="([federated.abc].[sum:Sales:qk] + [federated.abc].[sum:Profit:qk])",
+                    deps_extra=inst2, pane_extra=ref_profit)
+    pb = {"values": {"[GoalP]": {"table": "Goal", "measure": "Goal Value", "caption": "Profit Goal"}}}
+    res = migrate_twb_to_pbir(_workbook(ws), dataset_name="M", report_name="R", param_binding=pb)
+    charts = [json.loads(raw) for k, raw in res["parts"].items()
+              if "/visuals/" in k and k.endswith("/visual.json")]
+    by_y = {}
+    for ch in charts:
+        y = ch["visual"]["query"]["queryState"]["Y"]["projections"][0]["nativeQueryRef"]
+        by_y[y] = ch["visual"].get("objects", {})
+    assert set(by_y) == {"Sum of Sales_Amount", "Sum of Profit"}
+    assert "y1AxisReferenceLine" not in by_y["Sum of Sales_Amount"]
+    rl = by_y["Sum of Profit"]["y1AxisReferenceLine"]
+    assert len(rl) == 1
+    assert rl[0]["properties"]["value"] == {"expr": {"Measure": {
+        "Expression": {"SourceRef": {"Entity": "Goal"}}, "Property": "Goal Value"}}}
+    assert rl[0]["properties"]["dataLabelShow"] == {"expr": {"Literal": {"Value": "true"}}}
+    assert not any("deferred (Tier-2 analytics)" in w["reason"] for w in res["ir"]["warnings"])
+
+
+def test_narrow_single_numeric_parameter_slicer_sets_responsive_false_and_hides_slider():
+    ws = _worksheet("Sales by Category", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            "<zone h='80000' w='100000' x='0' y='20000' name='Sales by Category' id='2' />"
+            "<zone h='8000' w='10000' x='0' y='0' id='10' type-v2='paramctrl' "
+            "param='[Parameters].[GoalP]' mode='type_in' />"
+            "</zone></zones></dashboard>")
+    params = (
+        "<datasource hasconnection='false' inline='true' name='Parameters'>"
+        "<column caption='Goal' name='[GoalP]' datatype='integer' role='measure' "
+        "type='quantitative' param-domain-type='any' value='7'>"
+        "<calculation class='tableau' formula='7' /></column></datasource>"
+    )
+    pb = {"slicers": {"[GoalP]": {"table": "Goal", "column": "Goal",
+                                  "single_select": True, "caption": "Goal",
+                                  "input_style": "numeric"}}}
+    res = migrate_twb_to_pbir(_workbook_with_custom_params(ws, params, dash), param_binding=pb)
+    [slicer] = [json.loads(raw) for k, raw in res["parts"].items() if "/paramslicer-" in k]
+    objs = slicer["visual"]["objects"]
+    assert objs["data"][0]["properties"]["mode"]["expr"]["Literal"]["Value"] == "'Single'"
+    assert objs["data"][0]["properties"]["numericStart"]["expr"]["Literal"]["Value"] == "7D"
+    assert objs["slider"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+    assert objs["general"][0]["properties"]["responsive"]["expr"]["Literal"]["Value"] == "false"
 
 
 def test_mixed_constant_and_computed_reference_lines():

@@ -1600,13 +1600,15 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                if (c.get("name") or "").lower() not in consumed_lower
                and not _superseded_by_table_calc(c, superseded)]
     nullable_measures = set()
+    scalar_measure_refs = {}
+    _PURE_PARAM_CALC_RE = re.compile(r"^\s*\[Parameters?\]\.\[[^\]]+\]\s*$", re.IGNORECASE)
 
     def translate(calc):
         dax, reason, used, dtype = translate_tableau_calc_to_dax_typed(
             calc.get("formula", ""), _arc(calc), param_resolver=param_resolver,
             measure_refs=measure_refs, known_tables=known_tables, inline_calcs=inline_calcs,
             related_tables=related_tables, conformed_hubs=conformed_hubs,
-            nullable_measures=nullable_measures)
+            nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs)
         if dax is None and related_fixed_lod and calc.get("related_fixed_lod_usage") is not None:
             match = related_fixed_lod(calc)
             if match is not None:
@@ -1632,6 +1634,10 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 tid = calc.get("internal_name")
                 if tid:
                     measure_refs[str(tid).strip().lower()] = entry
+                if _PURE_PARAM_CALC_RE.fullmatch(calc.get("formula") or ""):
+                    scalar_measure_refs[cname.strip().lower()] = entry
+                    if tid:
+                        scalar_measure_refs[str(tid).strip().lower()] = entry
                 changed = True
             else:
                 still.append(calc)

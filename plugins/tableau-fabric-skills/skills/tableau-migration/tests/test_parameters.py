@@ -1134,3 +1134,32 @@ def test_thirty_year_daily_date_range_and_trailing_space_caption():
     assert res["param_resolver"]("History Date ") == ("[History Date Value]", "date")
     assert res["param_resolver"]("History Date") == ("[History Date Value]", "date")
 
+
+def test_reference_line_only_parameter_and_unrestricted_whole_goals_stay_native():
+    # A parameter referenced ONLY by a chart <reference-line value-column='[Parameters].[P10]'>
+    # (zero calc formulas) must still be modeled so its dashboard goal control and target line work.
+    xml = """<workbook>
+      <datasources><datasource name='Parameters'>
+        <column caption='Days Goal' name='[Parameter 10]' datatype='integer'
+                param-domain-type='any' value='10' />
+        <column caption='Service Goal' name='[Parameter 1]' datatype='integer'
+                param-domain-type='any' value='500' />
+        <column caption='Touchpoint Goal' name='[Parameter 4]' datatype='real'
+                param-domain-type='any' value='30.0' default-format='n#,##0;-#,##0' />
+      </datasource></datasources>
+      <worksheets><worksheet name='S1'><table><panes><pane>
+        <reference-line formula='average' value-column='[Parameters].[Parameter 10]' />
+      </pane></panes></table></worksheet></worksheets>
+    </workbook>"""
+    params = P.parse_parameters(xml)
+    calcs = [{"formula": "[Parameters].[Parameter 1] + [Parameters].[Parameter 4]"}]
+    res = P.emit_value_parameters(params, calcs=calcs, reserved_names=set())
+    by_cap = {c["caption"]: c for c in res["consumed_params"]}
+    assert set(by_cap) == {"Days Goal", "Service Goal", "Touchpoint Goal"}
+    # All three unrestricted whole-number goals stay inside the <=1,000 native Single input cap
+    assert all(c["input_style"] == "numeric" for c in by_cap.values())
+    tmdls = {fn: txt for fn, txt in res["parts"]}
+    assert "GENERATESERIES(-500, 2000, 5)" in tmdls["Service Goal.tmdl"]
+    assert "GENERATESERIES(-30.0, 120.0, 1.0)" in tmdls["Touchpoint Goal.tmdl"]
+
+

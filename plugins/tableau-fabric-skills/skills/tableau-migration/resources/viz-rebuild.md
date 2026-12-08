@@ -558,20 +558,22 @@ Cases that degrade to a warning instead of a visual/binding:
   richer PBIR `kpi` visual (with `Indicator`/`TrendAxis`/`TargetValue` roles) is deferred to a
   Tier-2 analytics pass. When the worksheet carries an explicit **reference / target / trend line**
   (a Tableau `<reference-line>`/`<trend-line>` annotation — e.g. a sales goal, an average band, a
-  fitted trend), a **constant line** (`formula='constant'` with a fixed numeric `value`) on a
-  **value-axis cartesian chart** (`column` / `line` / `area`, where the measure is unambiguously the
-  Y axis) is now **rebuilt** as a Power BI analytics reference line: a `y1AxisReferenceLine` object
-  (`{properties:{show, value, [displayName]}, selector:{id}}`, the `value` a `D`-suffixed double
-  literal, an author-typed custom label a single-quoted string) is merged onto `visual.objects` so the
-  goal line renders on the canvas. The emittable constants are recorded on the worksheet IR
+  fitted trend), both a **constant line** (`formula='constant'` with a fixed numeric `value`) and
+  a **parameter-driven line** (`value-column='[Parameters].[...]'` bound to a modeled scalar
+  parameter measure) on a **value-axis cartesian chart** (`column` / `bar` / `line` / `area` —
+  including per-band routing on measure-trellis charts via `axis-column`) are **rebuilt** as live
+  Power BI analytics reference lines: a `y1AxisReferenceLine` object
+  (`{properties:{show, value, [dataLabelShow], [displayName]}, selector:{id}}`, with a `D`-suffixed
+  literal for constants or a live `Measure` expression + `dataLabelShow: true` for parameter goals)
+  is merged onto `visual.objects` so the goal line renders on the canvas and moves dynamically when
+  the parameter input changes. The emittable lines are recorded on the worksheet IR
   (`reference_line_constants`) alongside the unchanged `reference_lines` descriptors. Every **other**
   annotation is still **detected and disclosed, never guessed** — a computed line
-  (average/median/min/max/total), a parameter-driven line, a percentage-band distribution, a trend
-  fit, or a constant on a non-value-axis visual (a horizontal `bar`'s ambiguous measure axis, a
-  `scatter`'s dual axes, a `card`) keeps the faithful value/visual and raises a `… deferred (Tier-2
-  analytics): <target> …` warning naming exactly the dropped overlay (phrased as a *KPI target/goal*
-  on a card, a *reference/target/trend line* on a chart). Drawing those remaining overlays stays
-  Tier-2.
+  (average/median/min/max/total over a non-parameter field), a percentage-band distribution, a trend
+  fit, or a line on a non-value-axis visual (a `scatter`'s dual axes, a `card`) keeps the faithful
+  value/visual and raises a `… deferred (Tier-2 analytics): <target> …` warning naming exactly the
+  dropped overlay (phrased as a *KPI target/goal* on a card, a *reference/target/trend line* on a
+  chart). Drawing those remaining overlays stays Tier-2.
 - **Table calculations** and other window/running derivations (e.g. `WindowSum`) → field skipped
   **here**, but note this is now the *fallback of last resort*: a view-only **quick** table calc is
   first rebuilt as a Power BI **Visual Calculation** (see the section above), and a named model-level

@@ -533,7 +533,8 @@ def _tokenize(formula):
 class _Parser:
     def __init__(self, toks, resolver, tables_used, mode="measure", param_resolver=None,
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
-                 conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=()):
+                 conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=(),
+                 scalar_measure_refs=None):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
@@ -557,6 +558,11 @@ class _Parser:
         # DAX measure reference ``[X]`` of the referenced measure's real dtype (so downstream
         # type checks stay fail-closed). Empty -> the prior "bare field not valid" fallback.
         self.measure_refs = measure_refs or {}
+        # scalar_measure_refs: subset of measure_refs whose Tableau source is a pure scalar
+        # parameter wrapper (e.g. ``Service Goal = [Parameters].[Parameter 1]``). Tableau requires
+        # authors to wrap such a calc in MIN/MAX/AVG/SUM inside an aggregate expression; over a
+        # singleton scalar those value-preserving aggregates collapse to the measure itself.
+        self.scalar_measure_refs = scalar_measure_refs or {}
         self.nullable_values = {f"[{name.replace(']', ']]')}]" for name in nullable_measures}
         # known_tables: the model's table display names, enabling object-id COUNT -> COUNTROWS('T')
         # with validation. Empty -> trust the hash-stripped relation token.
@@ -1299,6 +1305,13 @@ class _Parser:
                     if rc_table is not None:
                         self.tables_used.add(rc_table)
                         return (f"COUNTROWS({_dax_table(rc_table)})", "number")
+                # Value-preserving aggregate around a pure parameter-wrapper measure
+                # (e.g. MIN([Service Goal]) where Service Goal = [Parameters].[Parameter 1]).
+                if name in _PARAM_SCALAR_COLLAPSE_AGGS and self.scalar_measure_refs:
+                    sref = self.scalar_measure_refs.get((v or "").strip().lower())
+                    if sref is not None:
+                        ref_name, ref_dtype = sref
+                        return (f"[{ref_name.replace(']', ']]')}]", ref_dtype)
                 raise _CalcError(f"unresolved/ambiguous field [{v}]")
             table, col, tmdl_type = resolved
             # Reject aggregates invalid for the column's data type (would emit DAX that errors).
@@ -2682,7 +2695,8 @@ def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measur
 
 def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, measure_refs=None,
                                         known_tables=None, inline_calcs=None, related_tables=None,
-                                        conformed_hubs=None, nullable_measures=()):
+                                        conformed_hubs=None, nullable_measures=(),
+                                        scalar_measure_refs=None):
     """Like ``translate_tableau_calc_to_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -2702,12 +2716,13 @@ def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, 
         toks, resolver, param_resolver=param_resolver, measure_refs=measure_refs,
         known_tables=known_tables, inline_calcs=inline_calcs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
-        nullable_measures=nullable_measures)
+        nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs)
 
 
 def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=None,
                             known_tables=None, inline_calcs=None, related_tables=None,
-                            conformed_hubs=None, nullable_measures=()):
+                            conformed_hubs=None, nullable_measures=(),
+                            scalar_measure_refs=None):
     """Measure-mode parse + the shared post-parse guards, over an ALREADY-tokenized formula.
 
     Lifted verbatim out of ``translate_tableau_calc_to_dax_typed`` (which now delegates here, so
@@ -2724,7 +2739,8 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
             toks, resolver, tables_used, param_resolver=param_resolver,
             measure_refs=measure_refs, known_tables=known_tables,
             inline_calcs=inline_calcs, related_tables=related_tables,
-            conformed_hubs=conformed_hubs, nullable_measures=nullable_measures).parse()
+            conformed_hubs=conformed_hubs, nullable_measures=nullable_measures,
+            scalar_measure_refs=scalar_measure_refs).parse()
         # Single-table only: terms spanning >1 table fall back (a relationship path
         # does not guarantee the DAX filter context reproduces Tableau's result).
         if len(tables_used) > 1:

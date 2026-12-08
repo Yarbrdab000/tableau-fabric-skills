@@ -5432,14 +5432,13 @@ def _parse_reference_lines(all_panes):
     return refs
 
 
-# A CONSTANT reference line (Tableau ``formula='constant'`` with a fixed numeric ``value=``) on a
-# value-axis cartesian chart (column/line/area -- the measure is on the Y axis) is faithfully rebuilt
-# as a Power BI analytics reference line (``y1AxisReferenceLine``). Every other annotation -- a
-# computed line (average/median/min/max/total), a parameter-driven line, a percentage-band
-# distribution, a trend fit, or any non-value-axis chart -- has no constant to place and stays a
-# Tier-2 defer. (Discriminator + XML shape grounded on real workbooks: a constant line carries
-# ``formula='constant' value='100.0'`` and no ``percentage-bands``/``<reference-line-value>`` band.)
-_REFLINE_VALUE_AXIS_VTYPES = (VT_COLUMN, VT_LINE, VT_AREA)
+# A CONSTANT or PARAMETER-DRIVEN reference line on a value-axis cartesian chart (column/bar/line/
+# area -- verified in Power BI Desktop 2.161 that ``y1AxisReferenceLine`` draws on both vertical
+# column/line/area charts AND horizontal ``clusteredBarChart``!) is faithfully rebuilt as a Power BI
+# analytics reference line (``y1AxisReferenceLine``). Computed lines (average/median/min/max/total
+# over data columns), percentage-band distributions, trend fits, and unmodeled parameter lines stay
+# a Tier-2 defer.
+_REFLINE_VALUE_AXIS_VTYPES = (VT_COLUMN, VT_BAR, VT_LINE, VT_AREA)
 
 
 def _constant_reference_value(el):
@@ -5460,6 +5459,25 @@ def _constant_reference_value(el):
         return None
 
 
+def _parameter_reference_target(el, parameter_values_by_id):
+    """If ``el`` is a parameter-driven reference line whose parameter has a model scalar measure,
+    return ``(entity, measure, caption)``, else ``None``."""
+    if not parameter_values_by_id:
+        return None
+    if (el.get("percentage-bands") or "").strip().lower() == "true":
+        return None
+    if _children_local(el, "reference-line-value"):
+        return None
+    vc = el.get("value-column") or ""
+    ds, fid = _split_token_attr(vc)
+    if not fid or (ds or "").strip().lower() not in ("parameters", "parameter"):
+        return None
+    pv = parameter_values_by_id.get(_norm_param_key(fid))
+    if not isinstance(pv, dict) or not pv.get("table") or not pv.get("measure"):
+        return None
+    return pv["table"], pv["measure"], pv.get("caption") or pv["measure"]
+
+
 def _custom_reference_label(el):
     """A reference line's author-typed custom label (``<Value>`` tokens stripped), or ``None`` when
     the label is automatic/none -- so an emitted line only carries a genuine caption."""
@@ -5469,14 +5487,17 @@ def _custom_reference_label(el):
     return cleaned or None
 
 
-def _classify_reference_lines(all_panes, visual_type):
-    """Split a worksheet's reference/trend annotations into ``(constants, deferred_labels)``.
+def _classify_reference_lines(all_panes, visual_type, parameter_values_by_id=None,
+                              shelf_measures_by_instance=None):
+    """Split a worksheet's reference/trend annotations into ``(emittable, deferred_labels)``.
 
-    ``constants`` is a list of ``{"value": float, "display_name": str|None}`` for the faithfully
-    rebuildable constant lines (only on a value-axis cartesian chart); ``deferred_labels`` lists the
-    human-readable names of every annotation that must stay a Tier-2 defer.
+    ``emittable`` holds dicts for constant lines (``{"value": float, "display_name": str|None}``)
+    and parameter-driven measure lines (``{"measure_ref": (table, measure), "display_name": str,
+    "axis_instance": str|None, "axis_caption": str|None, "axis_property": str|None, ...}``);
+    ``deferred_labels`` lists the human-readable names of every annotation that stays a Tier-2 defer.
     """
     value_axis = visual_type in _REFLINE_VALUE_AXIS_VTYPES
+    by_inst = shelf_measures_by_instance or {}
     constants, deferred = [], []
     for pn in all_panes:
         for tag in _REFERENCE_LINE_TAGS:
@@ -5485,8 +5506,24 @@ def _classify_reference_lines(all_panes, visual_type):
                 if value_axis and const is not None:
                     constants.append({"value": const,
                                       "display_name": _custom_reference_label(el)})
-                else:
-                    deferred.append(_annotation_label(el))
+                    continue
+                ptarget = _parameter_reference_target(el, parameter_values_by_id)
+                if value_axis and ptarget is not None:
+                    ent, meas, cap = ptarget
+                    _, axis_inst = _split_token_attr(el.get("axis-column") or "")
+                    axis_f = by_inst.get(axis_inst) if axis_inst else None
+                    constants.append({
+                        "measure_ref": (ent, meas),
+                        "display_name": _custom_reference_label(el) or cap,
+                        "axis_instance": axis_inst or None,
+                        "axis_caption": (axis_f or {}).get("caption"),
+                        "axis_property": (axis_f or {}).get("property"),
+                        "style": "dashed",
+                        "line_color_hex": "#333333",
+                        "data_label_show": True,
+                    })
+                    continue
+                deferred.append(_annotation_label(el))
         for el in _findall_local(pn, "trend-line"):
             deferred.append("trend line")
     return constants, deferred
@@ -5653,6 +5690,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     lipstick_series_transparency = []
     fold_groups = []
     pane_style_by_index = []
+    shelf_measure_instances = []
     lollipop = False
     lollipop_color = None
     mv_color_scales = []
@@ -5784,6 +5822,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             # readers: the single-rectangle case below, and the measure trellis, which otherwise
             # fans one chart per MEASURE where the source draws one per PAIR.
             _shelf_meas = list(meas_rows) + list(meas_cols)
+            shelf_measure_instances = [f.get("instance") for f in _shelf_meas]
             _folded = _folded_axis_instances(
                 table, _measure_axis if _measure_axis in ("x", "y") else "y")
             fold_groups = _folded_measure_groups(_shelf_meas, _folded)
@@ -6259,11 +6298,13 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     if visual_type != VT_UNSUPPORTED:
         reference_lines = _parse_reference_lines(all_panes)
         if reference_lines:
-            # A constant line on a value-axis chart is now REBUILT as a Power BI analytics reference
-            # line; only the annotations we cannot faithfully place (computed / parameter / band /
-            # non-value-axis) are deferred and disclosed, so the warning names just the drops.
+            # Constant and parameter-driven lines on value-axis cartesian charts are REBUILT as
+            # Power BI analytics reference lines; only annotations we cannot faithfully place
+            # (computed data aggregates / bands / unmodeled params / non-value-axis) are deferred.
+            _shelf_by_inst = {f.get("instance"): f for f in (meas_rows + meas_cols) if f.get("instance")}
             reference_line_constants, deferred_labels = _classify_reference_lines(
-                all_panes, visual_type)
+                all_panes, visual_type, parameter_values_by_id=parameter_values_by_id,
+                shelf_measures_by_instance=_shelf_by_inst)
             if deferred_labels:
                 is_card = visual_type == VT_CARD
                 labels = ", ".join(dict.fromkeys(deferred_labels))
@@ -6366,7 +6407,9 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         # style. Empty unless some rectangle holds more than one measure, so a sheet with no
         # folded axis carries nothing new.
         "fold_groups": fold_groups,
-        "pane_style_by_index": pane_style_by_index,        "mark_transparency": _mark_transparency_pct(table),
+        "pane_style_by_index": pane_style_by_index,
+        "shelf_measure_instances": shelf_measure_instances,
+        "mark_transparency": _mark_transparency_pct(table),
         "sort": sort,
         "kpi_title_card": kpi_title_card,
         "kpi_title_cards": kpi_title_cards,
@@ -8971,11 +9014,30 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
         k_title = title if (k == 0 and show_title) else None
         cat_caption = _integer_category_caption(ws, sub_state, model_table, field_map)
         cat_title = (ws.get("axis_titles") or {}).get("categoryAxis") if cat_caption else None
+        _shelf_insts = list(ws.get("shelf_measure_instances") or ())
+        _band_insts = ({_shelf_insts[i] for i in group if _shelf_insts[i]}
+                       if len(_shelf_insts) == len(measures) else set())
+        _band_names = set()
+        for bp in band_projs:
+            for nm in (bp.get("nativeQueryRef"),):
+                if nm:
+                    _band_names.add(str(nm).strip().lower())
+            fld = bp.get("field") or {}
+            for kind_k in ("Measure", "Column"):
+                if kind_k in fld and fld[kind_k].get("Property"):
+                    _band_names.add(str(fld[kind_k]["Property"]).strip().lower())
+            if "Aggregation" in fld:
+                col_p = ((fld["Aggregation"].get("Expression") or {}).get("Column") or {}).get("Property")
+                if col_p:
+                    _band_names.add(str(col_p).strip().lower())
+        band_analytics = _reference_line_analytics_objects(
+            ws, axis_instances=_band_insts, axis_names=_band_names)
         visuals.append(_visual_json(
             vname_k, vtype, pos, sub_state, sub_sort,
             title=k_title, show_title=bool(k_title),
             axis_titles={"categoryAxis": cat_title} if cat_title and cat_shown else None,
             label_objects=label_objects, data_point_objects=data_point_objects,
+            analytics_objects=band_analytics,
             extra_objects=extra, container_fill=ws.get("canvas_fill"),
             lipstick_overlap=band_overlay,
             lipstick_series_colors=band_colors,
@@ -12438,21 +12500,47 @@ def _shape_map_datapoint_objects():
     }]
 
 
-def _reference_line_analytics_objects(ws):
-    """Constant reference lines (``ws['reference_line_constants']``) -> a Power BI
-    ``y1AxisReferenceLine`` analytics object dict, ready to merge into ``visual.objects``.
+def _reference_line_analytics_objects(ws, *, axis_instances=None, axis_names=None):
+    """Constant and parameter-driven reference lines (``ws['reference_line_constants']``) -> a
+    Power BI ``y1AxisReferenceLine`` analytics object dict, ready to merge into ``visual.objects``.
 
-    Only value-axis constants ever reach here (the parse gate populates the field solely for
-    column/line/area charts); a computed / parameter / band / non-value-axis line was already
-    deferred. Returns ``None`` when there is nothing to draw -- byte-identical output for every
-    existing visual.
+    When ``axis_instances`` / ``axis_names`` are supplied (for one band of a measure-trellis),
+    only lines targeting that band's measure axis are emitted on that band. Returns ``None`` when
+    there is nothing to draw -- byte-identical output for visuals with no emittable lines.
     """
     if report_formatting is None:
         return None
     consts = ws.get("reference_line_constants") or []
     if not consts:
         return None
-    lines = [{"value": c["value"], "display_name": c.get("display_name")} for c in consts]
+    scoped = (axis_instances is not None) or (axis_names is not None)
+    inst_set = set(axis_instances or ())
+    name_set = {str(n).strip().lower() for n in (axis_names or ()) if n}
+    lines = []
+    for c in consts:
+        if scoped and c.get("axis_instance"):
+            matched = c["axis_instance"] in inst_set
+            if not matched and name_set:
+                for cand in (c.get("axis_caption"), c.get("axis_property")):
+                    if cand and str(cand).strip().lower() in name_set:
+                        matched = True
+                        break
+            if not matched:
+                continue
+        entry = {"display_name": c.get("display_name")}
+        if c.get("measure_ref") is not None:
+            entry["measure_ref"] = c["measure_ref"]
+            if c.get("style"):
+                entry["style"] = c["style"]
+            if c.get("line_color_hex"):
+                entry["line_color_hex"] = c["line_color_hex"]
+            if c.get("data_label_show"):
+                entry["data_label_show"] = True
+        else:
+            entry["value"] = c["value"]
+        lines.append(entry)
+    if not lines:
+        return None
     return report_formatting.reference_line_objects(lines, "value")
 
 
@@ -13712,7 +13800,8 @@ def _slicer_preselection_object(field, model_table, field_map):
 
 
 def _slicer_json(name, field, position, model_table, field_map, *, mode=None, warnings=None,
-                 single_select=False, numeric_start=None, date_bounds=None, hide_slider=False):
+                 single_select=False, numeric_start=None, date_bounds=None, hide_slider=False,
+                 responsive_off=False):
     # Native date-range field filter (Between / After / Before): emit Power BI's calendar range
     # picker with startDate/endDate + matching general.filter instead of an unfiltered day dropdown.
     field_is_date_range = (
@@ -13791,6 +13880,12 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
     # Stamp the open-on selection AFTER formatting so neither clobbers the other's ``objects``.
     if pre:
         out["visual"].setdefault("objects", {}).setdefault("general", []).append(pre)
+    if responsive_off:
+        gen_list = out["visual"].setdefault("objects", {}).setdefault("general", [])
+        if gen_list and isinstance(gen_list[0], dict):
+            gen_list[0].setdefault("properties", {})["responsive"] = _bool_literal(False)
+        else:
+            gen_list.append({"properties": {"responsive": _bool_literal(False)}})
     if single_select:
         out["visual"]["objects"]["selection"] = [{"properties": {
             "singleSelect": _bool_literal(True), "strictSingleSelect": _bool_literal(True)}}]
@@ -16072,6 +16167,14 @@ def _build_param_control_slicer(pc, res, pos, page_name, idx, scope_kind, scope_
                 numeric_start = literal[:-1] + "D"  # Desktop uses double even on integer columns.
         if numeric_start is not None:
             slicer_mode = "Single"
+            try:
+                pw = float((pos or {}).get("width") or 0)
+            except (TypeError, ValueError):
+                pw = 0.0
+            # Measured live in Desktop 2.161: narrow Single slicers (< ~180px) collapse into an
+            # unlabeled funnel icon unless responsive=false and slider.show=false are set; Tableau
+            # type_in boxes carry no slider anyway.
+            hide_slider = (source_mode != "slider") or (pw < 180.0)
         else:
             slicer_mode = "Dropdown"
             warnings.append(_warn(
@@ -16093,7 +16196,8 @@ def _build_param_control_slicer(pc, res, pos, page_name, idx, scope_kind, scope_
         vname, field, pos, None, None, mode=slicer_mode, warnings=warnings,
         single_select=bool(input_style and res.get("single_select")
                            and pre_obj and slicer_mode != "Single" and not is_native_calendar),
-        numeric_start=numeric_start, date_bounds=date_bounds, hide_slider=hide_slider)
+        numeric_start=numeric_start, date_bounds=date_bounds, hide_slider=hide_slider,
+        responsive_off=(slicer_mode == "Single"))
 
 
 def _emit_param_control_slicers(controls, db_name, page_name, ref_w, ref_h, warnings):

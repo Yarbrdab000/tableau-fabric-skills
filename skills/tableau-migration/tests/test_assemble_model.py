@@ -3628,3 +3628,24 @@ def test_binary_lod_parameter_filter_translates_as_flag_measure():
     assert ") = 1, 1)" in flags[0]["dax"]
     assert "Order to ship date filter" in bindings
 
+
+def test_min_of_pure_parameter_measure_translates_ratio_calc():
+    # Quantity Difference vs Goal % = [Quantity vs Goal] / MIN([Service Goal]) where Service Goal
+    # is a pure [Parameters].[Parameter 1] measure. MIN() over a singleton parameter measure
+    # collapses to the measure reference instead of stubbing as unresolved.
+    calcs = [
+        {"name": "Service Goal", "internal_name": "Calc_Goal", "formula": "[Parameters].[Parameter 1]"},
+        {"name": "Quantity vs Goal", "internal_name": "Calc_Diff", "formula": "SUM([Quantity]) - MIN([Parameters].[Parameter 1])"},
+        {"name": "Quantity Difference vs Goal %", "internal_name": "Calc_Pct", "formula": "[Calc_Diff] / MIN([Calc_Goal])"},
+    ]
+    def resolve(name):
+        return ("Orders", "Quantity", "double") if (name or "").strip().lower() == "quantity" else None
+    def presolve(name):
+        return ("[Service Goal Value]", "number") if "parameter 1" in (name or "").lower() else None
+    _tmdl, report, _sug = am._measures_part(
+        calcs, resolve, param_resolver=presolve, known_tables={"Orders"})
+    by_name = {r["measure"]: r for r in report}
+    assert by_name["Quantity Difference vs Goal %"]["status"] == "translated"
+    assert by_name["Quantity Difference vs Goal %"]["dax"] == "DIVIDE([Quantity vs Goal], [Service Goal])"
+
+
