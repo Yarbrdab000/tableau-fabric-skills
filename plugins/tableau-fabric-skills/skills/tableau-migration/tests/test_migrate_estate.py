@@ -4394,6 +4394,51 @@ def test_filter_param_target_field_rejects_zero_or_multiple_columns():
     assert me._filter_param_target_field('[Region] = [Parameters].[P]', "") is None
     # the parameter's own [Parameters].[P] tail bracket is never read back as a target field
     assert me._filter_param_target_field('[Parameters].[P] = "All"', "P") is None
+    # compound OR across two fields/parameters, conditional value measures, LODs, and function
+    # wrappers must NOT be treated as pure single-column equality filters
+    assert me._filter_param_target_field(
+        'If [Parameters].[CatP] = [Category] OR [Parameters].[SegP] = [Segment] then true else false end',
+        "CatP",
+    ) is None
+    assert me._filter_param_target_field(
+        'if [Region] = [Parameters].[P] then [Sales] END', "P",
+    ) is None
+    assert me._filter_param_target_field(
+        '{fixed [Sub-Category]: SUM(if [Parameters].[P] = [Region] then [Sales] END)}', "P",
+    ) is None
+    assert me._filter_param_target_field('YEAR([Order Date]) = [Parameters].[Y]', "Y") is None
+
+
+def test_param_slicers_from_workbook_keeps_mixed_use_and_date_params_disconnected():
+    # Regression (Parameter Filters / 0134): when a parameter drives BOTH a plain equality calc
+    # ([Segment] = [P]) AND a compound OR calc ([Category] = [Cat] OR [Segment] = [P]), promoting
+    # either parameter to a connected fact column turns OR into page-wide AND and starves the DAX
+    # parameter reader. Date parameters also stay disconnected scalars.
+    twb = """<?xml version='1.0'?>
+    <workbook><datasources><datasource name='ds'>
+      <column caption='SegP' name='[P_Seg]' datatype='string' role='measure' type='nominal'
+              param-domain-type='list' value='&quot;Corporate&quot;'>
+        <calculation class='tableau' formula='&quot;Corporate&quot;' /></column>
+      <column caption='CatP' name='[P_Cat]' datatype='string' role='measure' type='nominal'
+              param-domain-type='list' value='&quot;Furniture&quot;'>
+        <calculation class='tableau' formula='&quot;Furniture&quot;' /></column>
+      <column caption='DateP' name='[P_Date]' datatype='date' role='measure' type='quantitative'
+              param-domain-type='any' value='#2023-01-01#'>
+        <calculation class='tableau' formula='#2023-01-01#' /></column>
+      <column caption='Seg Filter' name='[C1]' datatype='boolean' role='dimension' type='nominal'>
+        <calculation class='tableau' formula='[Parameters].[P_Seg] = [Segment]' /></column>
+      <column caption='Multi Filter' name='[C2]' datatype='boolean' role='dimension' type='nominal'>
+        <calculation class='tableau'
+          formula='IF [Parameters].[P_Cat] = [Category] OR [Parameters].[P_Seg] = [Segment] THEN TRUE ELSE FALSE END' /></column>
+      <column caption='Day Eq' name='[C3]' datatype='boolean' role='dimension' type='nominal'>
+        <calculation class='tableau' formula='[Order Date] = [Parameters].[P_Date]' /></column>
+    </datasource></datasources></workbook>"""
+    rr = {"model_manifest": {"naming": {
+        "Segment": {"model_table": "Orders", "model_name": "Segment", "kind": "column"},
+        "Category": {"model_table": "Orders", "model_name": "Category", "kind": "column"},
+        "Order Date": {"model_table": "Orders", "model_name": "Order_Date", "kind": "column"},
+    }}}
+    assert me._param_slicers_from_workbook(twb, rr) == {}
 
 
 _PARAM_SLICER_TWB = """<?xml version='1.0'?>

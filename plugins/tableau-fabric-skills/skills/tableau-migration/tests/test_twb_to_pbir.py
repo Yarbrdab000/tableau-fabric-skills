@@ -1382,7 +1382,7 @@ def test_null_only_selection_defers_to_default_with_warning():
     assert any("sentinel" in r for r in _filter_scope_warnings(ir))
 
 
-def test_fixed_date_range_selection_defers_to_default_with_warning():
+def test_fixed_date_range_selection_emits_native_between_slicer():
     filt = ("<filter class='quantitative' column='[federated.abc].[none:Order Date:ok]'>"
             "<min>#2020-01-01#</min><max>#2020-12-31#</max></filter>")
     inst = ("<column-instance column='[Order Date]' derivation='None' "
@@ -1392,8 +1392,164 @@ def test_fixed_date_range_selection_defers_to_default_with_warning():
                     cols="[federated.abc].[none:Category:nk]",
                     deps_extra=_INST + inst, filters=filt)
     ir = parse_twb(_workbook(ws))
-    assert _slicer_filter_configs(emit_pbir(ir)) == []
-    assert any("date range" in r for r in _filter_scope_warnings(ir))
+    parts = emit_pbir(ir)
+    assert _slicer_filter_configs(parts) == []
+    slicers = [v for v in _visual_parts(parts).values()
+               if v["visual"]["visualType"] == "slicer"]
+    assert len(slicers) == 1
+    objs = slicers[0]["visual"]["objects"]
+    dprops = objs["data"][0]["properties"]
+    assert dprops["mode"]["expr"]["Literal"]["Value"] == "'Between'"
+    assert dprops["startDate"]["expr"]["Literal"]["Value"] == "datetime'2020-01-01T00:00:00'"
+    assert dprops["endDate"]["expr"]["Literal"]["Value"] == "datetime'2020-12-31T00:00:00'"
+    cond = objs["general"][0]["properties"]["filter"]["filter"]["Where"][0]["Condition"]["And"]
+    assert cond["Left"]["Comparison"]["ComparisonKind"] == 2
+    assert cond["Left"]["Comparison"]["Right"]["Literal"]["Value"] == "datetime'2020-01-01T00:00:00'"
+    assert cond["Right"]["Comparison"]["ComparisonKind"] == 3
+    assert cond["Right"]["Comparison"]["Right"]["Literal"]["Value"] == "datetime'2021-01-01T00:00:00'"
+
+
+def test_open_ended_date_range_filter_emits_after_and_before_slicers():
+    inst = ("<column-instance column='[Order Date]' derivation='None' "
+            "name='[none:Order Date:qk]' pivot='key' type='quantitative' />")
+    ws_start = _worksheet(
+        "StartOnly", "Bar",
+        rows="[federated.abc].[sum:Sales:qk]", cols="[federated.abc].[none:Category:nk]",
+        deps_extra=_INST + inst,
+        filters=("<filter class='quantitative' column='[federated.abc].[none:Order Date:qk]'>"
+                 "<min>#2024-01-19#</min></filter>"))
+    ws_between = _worksheet(
+        "BetweenSheet", "Bar",
+        rows="[federated.abc].[sum:Sales:qk]", cols="[federated.abc].[none:Category:nk]",
+        deps_extra=_INST + inst,
+        filters=("<filter class='quantitative' column='[federated.abc].[none:Order Date:qk]'>"
+                 "<min>#2024-01-19#</min><max>#2026-04-08#</max></filter>"))
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            "<zone h='80000' w='50000' x='0' y='20000' name='StartOnly' id='2' />"
+            "<zone h='80000' w='50000' x='50000' y='20000' name='BetweenSheet' id='3' />"
+            "<zone h='15000' w='25000' x='0' y='0' id='4' type-v2='filter' "
+            "name='StartOnly' param='[federated.abc].[none:Order Date:qk]' />"
+            "<zone h='15000' w='25000' x='25000' y='0' id='5' type-v2='filter' "
+            "name='BetweenSheet' param='[federated.abc].[none:Order Date:qk]' />"
+            "</zone></zones></dashboard>")
+    parts = emit_pbir(parse_twb(_workbook(ws_start + ws_between, dash)))
+    slicers = [v for v in _visual_parts(parts).values()
+               if v["visual"]["visualType"] == "slicer"]
+    modes = sorted(v["visual"]["objects"]["data"][0]["properties"]["mode"]["expr"]["Literal"]["Value"]
+                   for v in slicers)
+    assert modes == ["'After'", "'Between'"]
+
+
+def test_native_date_parameter_calendar_respects_width_and_falls_back_when_narrow():
+    ws = _worksheet("Sales by Category", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    # Wide zone (~300px) gets native After calendar with >=64px height; narrow zone (~150px)
+    # falls back cleanly to Dropdown so Desktop never collapses it to a funnel icon.
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            "<zone h='80000' w='100000' x='0' y='20000' name='Sales by Category' id='2' />"
+            "<zone h='8000' w='25000' x='0' y='0' id='10' type-v2='paramctrl' "
+            "param='[Parameters].[Start Param]' mode='datetime' />"
+            "<zone h='8000' w='12000' x='30000' y='0' id='11' type-v2='paramctrl' "
+            "param='[Parameters].[End Param]' mode='datetime' />"
+            "</zone></zones></dashboard>")
+    params = (
+        "<datasource hasconnection='false' inline='true' name='Parameters'>"
+        "<column caption='Start Date' name='[Start Param]' datatype='date' role='measure' "
+        "type='quantitative' param-domain-type='any' value='#2020-01-01#'>"
+        "<calculation class='tableau' formula='#2020-01-01#' /></column>"
+        "<column caption='End Date' name='[End Param]' datatype='date' role='measure' "
+        "type='quantitative' param-domain-type='any' value='#2021-03-31#'>"
+        "<calculation class='tableau' formula='#2021-03-31#' /></column>"
+        "</datasource>"
+    )
+    pb = {"slicers": {
+        "[Start Param]": {"table": "Start Date", "column": "Start Date",
+                          "single_select": True, "caption": "Start Date",
+                          "input_style": "date_after"},
+        "[End Param]": {"table": "End Date", "column": "End Date",
+                        "single_select": True, "caption": "End Date",
+                        "input_style": "date_before"},
+    }}
+    res = migrate_twb_to_pbir(_workbook_with_custom_params(ws, params, dash), param_binding=pb)
+    by_col = {}
+    for k, raw in res["parts"].items():
+        if "/paramslicer-" in k:
+            v = json.loads(raw)
+            col = v["visual"]["query"]["queryState"]["Values"]["projections"][0]["nativeQueryRef"]
+            by_col[col] = v
+    assert set(by_col) == {"Start Date", "End Date"}
+    sd = by_col["Start Date"]
+    assert _slicer_show_mode(sd) == "'After'"
+    assert sd["position"]["height"] >= 64.0
+    assert sd["visual"]["objects"]["data"][0]["properties"]["startDate"]["expr"]["Literal"]["Value"] == "datetime'2020-01-01T00:00:00'"
+    assert sd["visual"]["objects"]["slider"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+    assert sd["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]["Where"][0]["Condition"]["Comparison"]["ComparisonKind"] == 2
+    ed = by_col["End Date"]
+    assert _slicer_show_mode(ed) == "'Dropdown'"
+    assert ed["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]["Where"][0]["Condition"]["Comparison"]["ComparisonKind"] == 0
+    assert any("too narrow" in w["reason"] for w in res["warnings"])
+
+
+def test_worksheet_only_parameter_cards_emit_on_standalone_pages():
+    ws = _worksheet("Date Calc", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    params = (
+        "<datasource hasconnection='false' inline='true' name='Parameters'>"
+        "<column caption='Date Param' name='[DateP]' datatype='date' role='measure' "
+        "type='quantitative' param-domain-type='any' value='#2026-04-06#'>"
+        "<calculation class='tableau' formula='#2026-04-06#' /></column>"
+        "</datasource>"
+    )
+    windows = (
+        "<windows><window name='Date Calc'><cards><edge name='right'>"
+        "<strip size='160'><card mode='datetime' param='[Parameters].[DateP]' type='parameter' />"
+        "</strip></edge></cards></window></windows>"
+    )
+    wb = _workbook_with_custom_params(ws, params, "").replace("</workbook>", windows + "</workbook>")
+    pb = {"slicers": {
+        "[DateP]": {"table": "Date Param", "column": "Date Param",
+                    "single_select": True, "caption": "Date Param",
+                    "input_style": "date_before"},
+    }}
+    res = migrate_twb_to_pbir(wb, param_binding=pb)
+    slicers = [json.loads(raw) for k, raw in res["parts"].items() if "/paramslicer-" in k]
+    assert len(slicers) == 1
+    assert _slicer_show_mode(slicers[0]) == "'Before'"
+    objs = slicers[0]["visual"]["objects"]
+    assert objs["data"][0]["properties"]["endDate"]["expr"]["Literal"]["Value"] == "datetime'2026-04-06T00:00:00'"
+    cmp_ = objs["general"][0]["properties"]["filter"]["filter"]["Where"][0]["Condition"]["Comparison"]
+    assert cmp_["ComparisonKind"] == 3
+    assert cmp_["Right"]["Literal"]["Value"] == "datetime'2026-04-07T00:00:00'"
+
+
+def test_integer_list_parameter_emits_typed_numeric_literal_not_string():
+    ws = _worksheet("Year Sheet", "Bar",
+                    rows="[federated.abc].[sum:Sales:qk]",
+                    cols="[federated.abc].[none:Category:nk]", deps_extra=_INST)
+    dash = ("<dashboard name='Dash'><zones>"
+            "<zone h='100000' w='100000' x='0' y='0'>"
+            "<zone h='90000' w='60000' x='0' y='0' name='Year Sheet' id='2' />"
+            + _paramctrl_zone("YearP", mode="compact") +
+            "</zone></zones></dashboard>")
+    params = (
+        "<datasource hasconnection='false' inline='true' name='Parameters'>"
+        "<column caption='year' name='[YearP]' datatype='integer' role='measure' "
+        "type='quantitative' param-domain-type='list' value='2023'>"
+        "<calculation class='tableau' formula='2023' />"
+        "<members><member value='2023' /><member value='2024' /></members>"
+        "</column></datasource>"
+    )
+    pb = {"slicers": {"[YearP]": {"table": "year", "column": "year",
+                                  "single_select": True, "caption": "year"}}}
+    res = migrate_twb_to_pbir(_workbook_with_custom_params(ws, params, dash), param_binding=pb)
+    [slicer] = [json.loads(raw) for k, raw in res["parts"].items() if "/paramslicer-" in k]
+    cmp_ = slicer["visual"]["objects"]["general"][0]["properties"]["filter"]["filter"]["Where"][0]["Condition"]["Comparison"]
+    assert cmp_["ComparisonKind"] == 0
+    assert cmp_["Right"]["Literal"]["Value"] == "2023L"
 
 
 def test_unselected_filter_emits_slicer_without_filter_config():

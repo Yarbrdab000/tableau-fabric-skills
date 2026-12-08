@@ -79,10 +79,17 @@ The textbox and the dependent calculation start at that same value. Larger picke
 single-choice list rather than risk sampling away valid values. An unrestricted numeric parameter
 becomes a bounded, signed picker; its range and increment appear under **Parameter limitations**
 in `summary.md` and `parameter_warnings` in `report.json`. Authored increments are not silently
-coarsened. Date controls use a disconnected single-choice date column: supported authored lists and
-day ranges keep their choices, while unrestricted dates are limited to the data dates and saved
-value. Timestamp pickers with no authored list offer days plus the saved timestamp, not arbitrary
-times. Arbitrary text entered by a reader
+coarsened. Date controls use a disconnected date column: contiguous daily parameters (unrestricted calendars
+with data dates, step-1 daily ranges including 30+ year spans, and gap-free daily lists) emit
+independent Power BI native ``After`` / ``Before`` calendar pickers with ``IF(ISFILTERED(...),
+MIN/MAX(...), default)`` scalar readers when the authored control zone is wide enough (>=210px;
+narrow slots fall back cleanly to a single-choice dropdown so Power BI never collapses them to a
+funnel icon). Sparse discrete date lists (with gaps), stepped ranges, aliased date lists, and
+``datetime`` parameters remain exact single-choice dropdowns with ``SELECTEDVALUE`` so the UI
+cannot display a date that silently snaps to a different row in DAX. Genuine Tableau date-field
+filters remain connected to the real date column and emit native ``Between`` / ``After`` / ``Before``
+slicers with their authored bounds. Timestamp pickers with no authored list offer days plus the
+saved timestamp, not arbitrary times. Arbitrary text entered by a reader
 cannot feed a DAX measure in a standard PBIP, so the migration reports that gap instead of emitting a
 control disconnected from the calculation.
 (Hierarchies, display folders, and RLS roles **are** rebuilt — see **Model objects** above and

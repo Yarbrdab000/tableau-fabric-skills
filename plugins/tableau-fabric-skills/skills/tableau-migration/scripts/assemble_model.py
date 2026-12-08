@@ -1288,7 +1288,15 @@ def _aggregate_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
             continue
         cond, _reason, _tables, dtype = translate_tableau_calc_to_dax_typed(
             formula, rc, param_resolver=param_resolver, known_tables=known_tables)
-        if not cond or dtype != "bool":
+        if not cond:
+            continue
+        is_binary_indicator = (
+            dtype == "number"
+            and (calc.get("role") or "").lower() == "dimension"
+            and "{" in formula and "}" in formula
+            and bool(re.search(r"\bthen\s+1\s+else\s+0\s+end\b", formula, re.IGNORECASE))
+        )
+        if dtype != "bool" and not is_binary_indicator:
             continue
         raw_cid = str(calc.get("internal_name") or "").strip().strip("[]").strip()
         src_id = raw_cid or name
@@ -1301,7 +1309,7 @@ def _aggregate_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
         # The translated boolean is INLINED rather than referenced as ``IF([<calc>], 1)``: the sibling
         # measure's name/home table is decided by a later pass, so a reference would be a proxy for a
         # fact this function cannot yet observe. Inlining keeps the flag self-contained and correct.
-        dax = f"IF({cond}, 1)"
+        dax = f"IF(({cond}) = 1, 1)" if is_binary_indicator else f"IF({cond}, 1)"
         translated_by = "deterministic (parameter-driven aggregate filter)"
         param_internal = None
         m = _PARAM_REF_RE.search(formula)
@@ -2031,7 +2039,8 @@ def _classify_parameters(parameters, fp, vp):
     for cp in (vp.get("consumed_params") or []):
         for k in _norm_param_keys(cp):
             value_tbl[k] = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
-                            cp.get("measure"), cp.get("select"), cp.get("input_style"))
+                            cp.get("measure"), cp.get("select"), cp.get("input_style"),
+                            cp.get("date_classification"))
     field_tbl = {}     # controller key -> (field-parameter table name, display column a slicer binds to)
     field_sel = {}     # controller key -> {column, value} the slicer must OPEN ON (see below)
     for spec in (fp.get("specs") or []):
@@ -2060,7 +2069,7 @@ def _classify_parameters(parameters, fp, vp):
         vhit = next((value_tbl[k] for k in keys if k in value_tbl), None)
         fhit = next((field_tbl[k] for k in keys if k in field_tbl), None)
         if vhit is not None:
-            table, picker_col, value_measure, selection, input_style = vhit
+            table, picker_col, value_measure, selection, input_style, date_cls = vhit
             kind, model_object = "value", table
             # A what-if value param needs a control: expose the disconnected picker table column a
             # slicer binds to (the friendly Label column for an aliased list, else the value column).
@@ -2069,6 +2078,8 @@ def _classify_parameters(parameters, fp, vp):
                 picker["select"] = dict(selection)
             if input_style:
                 picker["input_style"] = input_style
+            if date_cls:
+                picker["date_classification"] = dict(date_cls)
             # ...and, separately, the SCALAR the model created to read the current selection
             # (``SELECTEDVALUE(...)``). The picker column is a column of candidate rows, so it
             # cannot stand in a scalar comparison; only this measure can. Carried additively for
@@ -2814,7 +2825,8 @@ def _row_scalar_table_resolver(relations, table_names):
     return resolve
 
 
-def _orphan_table_report(table_names, relationships, relations, date_table=None):
+def _orphan_table_report(table_names, relationships, relations, date_table=None,
+                         ignored_tables=None):
     """Tables that landed with NO relationship to anything -> ``[{table, ...}]``.
 
     A dimension that lands unrelated to its fact does not error. It returns that table's GRAND TOTAL
@@ -2835,8 +2847,12 @@ def _orphan_table_report(table_names, relationships, relations, date_table=None)
     ``duplicate_date_dimension`` flags the sharper signal: a source-provided date dimension landed
     orphaned while a synthetic ``Date`` table was also generated and took the fact's relationship, so
     the model carries two date tables and the real one is unusable.
+
+    ``ignored_tables`` excludes intentionally disconnected scaffolding tables (what-if value
+    parameters and field parameters) that must NEVER be related to data tables.
     """
-    data_tables = [t for t in (table_names or []) if t != "_Measures"]
+    ignored = set(ignored_tables or ())
+    data_tables = [t for t in (table_names or []) if t != "_Measures" and t not in ignored]
     if len(data_tables) < 2:
         return []
     related = set()
@@ -5449,7 +5465,9 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
             calc_column_report=calc_column_report, dim_calcs=dim_calcs,
             date_report=date_report, parameters=parameters or [], fp=fp, vp=vp),
         "calc_coverage": calc_coverage_artifact(measure_report),
-        "orphan_tables": _orphan_table_report(table_names, all_rels, tables, date_name),
+        "orphan_tables": _orphan_table_report(
+            table_names, all_rels, tables, date_name,
+            ignored_tables=set(fp["table_names"]) | set(vp["table_names"])),
         "calc_columns": calc_column_report,
         "calc_column_coverage": calc_column_coverage_artifact(calc_column_report),
         "assisted_suggestions": assisted_suggestions,

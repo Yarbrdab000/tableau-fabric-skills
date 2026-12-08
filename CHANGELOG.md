@@ -14,6 +14,19 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.392.0` -> `2.393.0`): native calendar date pickers and stricter parameter-vs-filter detection.**
+  Classify date parameters deterministically: contiguous daily domains (unrestricted data calendars,
+  step-1 daily ranges up to 100+ years, and gap-free daily lists) emit independent disconnected
+  `After` (`MIN`) or `Before` (`MAX`) calendar pickers with `IF(ISFILTERED(...), ...)` readers,
+  falling back to a dropdown on narrow zones (<210px) so Power BI never clips or collapses them to a
+  funnel icon. Keep sparse discrete date lists, stepped ranges, and `datetime` parameters on exact
+  `SELECTEDVALUE` dropdowns. Emit native `Between`/`After`/`Before` controls for genuine date-field
+  filters without collapsing distinct same-field range cards, surface worksheet-only parameter cards
+  on standalone pages, tighten the direct column-equality slicer shortcut so compound `OR` and
+  conditional-measure parameters stay disconnected, strip trailing whitespace from parameter table
+  names, preserve typed integer list preselections, translate binary `FIXED` LOD parameter filters,
+  and exclude disconnected parameter tables from orphan-table warnings.
+
 - **`tableau-migration` (skill `2.391.0` -> `2.392.0`): preserve scalar parameter defaults and choices.**
   Seed both the Power BI what-if input and its filter from the saved Tableau value. Keep
   authored decimal steps and off-grid defaults selectable, and use exact-value dropdowns

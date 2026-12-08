@@ -48,6 +48,7 @@ _TYPE_MAP = {
 }
 
 _ROW_CAP = 10000  # guardrail: never emit a GENERATESERIES table wider than this many rows
+_CALENDAR_ROW_CAP = 40000  # >109 years of daily CALENDAR() rows for native Before/After date pickers
 _WHAT_IF_CAP = 1000  # Power BI samples larger native Single value slicers
 
 
@@ -269,14 +270,21 @@ def _uniquify(name, used_lower):
 
 def _value_table_tmdl(table_name, *, display_col, source_col, tmdl_type, fmt, source_expr,
                       measure_name, default_literal, measure_fmt, label_col=None,
-                      label_source=None, numeric_input=False):
-    """One disconnected what-if table: a value column, a SELECTEDVALUE measure, a calculated
-    partition (GENERATESERIES / DATATABLE), modelled on the existing _Measures/Date tables.
+                      label_source=None, numeric_input=False, value_reader="selectedvalue"):
+    """One disconnected what-if table: a value column, a scalar reader measure, a calculated
+    partition (GENERATESERIES / DATATABLE / CALENDAR), modelled on the existing _Measures/Date tables.
 
     The column's *display* name (``display_col``) may differ from the *physical* partition column
     it binds to (``source_col``): GENERATESERIES always names its column ``Value`` while the model
     column is named after the parameter, so ``sourceColumn`` must point at the physical name or the
-    table will not load. The SELECTEDVALUE measure reads the column by its display (model) name.
+    table will not load. The reader measure reads the column by its display (model) name:
+
+    * ``"selectedvalue"`` (default): ``SELECTEDVALUE(col, default)`` — exact single-row pickers
+      (dropdowns, lists, numeric Single slicers).
+    * ``"min"``: ``IF(ISFILTERED(col), MIN(col), default)`` — native ``After`` calendar pickers on a
+      contiguous daily date table (works for both ``>= D`` range slicers and exact ``= D`` probes).
+    * ``"max"``: ``IF(ISFILTERED(col), MAX(col), default)`` — native ``Before`` calendar pickers on a
+      contiguous daily date table (works for both ``< D+1`` range slicers and exact ``= D`` probes).
 
     When ``label_col`` is given (a discrete LIST param whose members carry display aliases) a second
     string column bound to ``label_source`` is emitted so a slicer can show the friendly labels while
@@ -303,7 +311,13 @@ def _value_table_tmdl(table_name, *, display_col, source_col, tmdl_type, fmt, so
     col_block = "\n" + "\n\n".join(blocks) + "\n"
 
     col_ref = dax_ref(table_name, display_col)
-    measure = [f"\n\tmeasure {q(measure_name)} = SELECTEDVALUE({col_ref}, {default_literal})"]
+    if value_reader == "min":
+        reader_expr = f"IF(ISFILTERED({col_ref}), MIN({col_ref}), {default_literal})"
+    elif value_reader == "max":
+        reader_expr = f"IF(ISFILTERED({col_ref}), MAX({col_ref}), {default_literal})"
+    else:
+        reader_expr = f"SELECTEDVALUE({col_ref}, {default_literal})"
+    measure = [f"\n\tmeasure {q(measure_name)} = {reader_expr}"]
     if measure_fmt:
         measure.append(f"\t\tformatString: {measure_fmt}")
     measure.append(f"\t\tlineageTag: {uuid.uuid4()}")
@@ -444,8 +458,9 @@ def _date_picker_source(param, default, date_domain):
         step = int(step)
         if not lo <= default <= hi or default.time() != lo.time() or (default - lo).days % step:
             raise ValueError("saved date is outside the authored date grid")
-        if (hi - lo).days // step >= _ROW_CAP:
-            raise ValueError(f"authored date range exceeds {_ROW_CAP} choices")
+        cap = _CALENDAR_ROW_CAP if step == 1 else _ROW_CAP
+        if (hi - lo).days // step >= cap:
+            raise ValueError(f"authored date range exceeds {cap} choices")
         if step == 1:
             return f"CALENDAR({_date_literal(lo)}, {_date_literal(hi)})", []
         series = f"GENERATESERIES(0, {(hi - lo).days}, {step})"
@@ -466,6 +481,122 @@ def _date_picker_source(param, default, date_domain):
 
 
 _FIELD_TOKEN_RE = re.compile(r"\[([^\]]+)\]")
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_PARAM_REF_TOKEN_RE = re.compile(r"\[Parameters?\]\.\[([^\]]+)\]", re.IGNORECASE)
+_BEFORE_OP_RE = re.compile(r"(<=|>=|<|>)\s*$")
+_AFTER_OP_RE = re.compile(r"^\s*(<=|>=|<|>)")
+_TRAILING_PARAM_RE = re.compile(r"\[Parameters?\]\.\[[^\]]+\]\s*$", re.IGNORECASE)
+_LEADING_PARAM_RE = re.compile(r"^\s*\[Parameters?\]\.\[[^\]]+\]", re.IGNORECASE)
+
+
+def _date_param_bound_role(param, calcs):
+    """Classify how ``calcs`` compare a date parameter against non-parameter expressions.
+
+    Returns one of ``"lower"`` (only used as a minimum bound such as ``[Date] >= [P]`` or
+    ``[P] <= [Date]``), ``"upper"`` (only used as a maximum bound such as ``[Date] <= [P]`` or
+    ``[P] >= [Date]``), ``"both"`` (used on both sides across one or more calcs), ``"scalar"``
+    (referenced in calcs such as ``DATEDIFF`` without directional bounds), or ``"unused"``.
+    """
+    keys = _param_keys(param)
+    referenced = False
+    has_lower = False
+    has_upper = False
+    for c in calcs or ():
+        formula = _LINE_COMMENT_RE.sub("", (c.get("formula") or ""))
+        if not formula:
+            continue
+        for m in _PARAM_REF_TOKEN_RE.finditer(formula):
+            if m.group(1).strip().lower() not in keys:
+                continue
+            referenced = True
+            prefix = formula[:m.start()]
+            suffix = formula[m.end():]
+            mb = _BEFORE_OP_RE.search(prefix)
+            if mb:
+                lhs = prefix[:mb.start()].rstrip()
+                if lhs and not _TRAILING_PARAM_RE.search(lhs):
+                    op = mb.group(1)
+                    if op in (">=", ">"):
+                        has_lower = True
+                    elif op in ("<=", "<"):
+                        has_upper = True
+            ma = _AFTER_OP_RE.search(suffix)
+            if ma:
+                rhs = suffix[ma.end():].lstrip()
+                if rhs and not _LEADING_PARAM_RE.match(rhs):
+                    op = ma.group(1)
+                    if op in ("<=", "<"):
+                        has_lower = True
+                    elif op in (">=", ">"):
+                        has_upper = True
+    if not referenced:
+        return "unused"
+    if has_lower and has_upper:
+        return "both"
+    if has_lower:
+        return "lower"
+    if has_upper:
+        return "upper"
+    return "scalar"
+
+
+def classify_date_parameter(param, calcs, *, date_domain=None):
+    """Deterministically classify a date/datetime parameter's safe Power BI calendar eligibility.
+
+    A native ``Before``/``After`` calendar picker with ``MAX``/``MIN`` reader is semantically
+    faithful ONLY when every calendar day between the table's min and max exists in the picker
+    table. On a sparse discrete list (e.g. order dates with weekend/holiday gaps), typing a missing
+    day displays that day in the slicer while DAX silently snaps to an adjacent date. On a
+    ``datetime`` parameter, a day-level calendar picker cannot represent non-midnight timestamps.
+    Those shapes stay on exact discrete ``SELECTEDVALUE`` + ``Dropdown`` controls.
+    """
+    datatype = (param.get("datatype") or "").lower()
+    domain = (param.get("domain") or "").lower()
+    bound_role = _date_param_bound_role(param, calcs)
+    contiguous_daily = False
+    reason = "non-contiguous or non-date"
+
+    if datatype != "date":
+        reason = "datetime parameter requires time precision"
+    elif param.get("aliases"):
+        reason = "aliased date list stays discrete"
+    elif domain == "list":
+        dates = [_picker_datetime(raw) for raw in (param.get("members") or [])]
+        if dates and None not in dates and all(d.time() == datetime.min.time() for d in dates):
+            uniq = sorted(set(dates))
+            if len(uniq) >= 2 and (uniq[-1] - uniq[0]).days + 1 == len(uniq):
+                contiguous_daily = True
+                reason = "contiguous daily list"
+            else:
+                reason = "sparse or single-day discrete date list"
+        else:
+            reason = "invalid or timestamped date list"
+    elif domain == "range" and (param.get("range") or {}):
+        rng = param["range"]
+        lo, hi = (_picker_datetime(rng.get(k)) for k in ("min", "max"))
+        step = str(rng.get("step") or "1")
+        if (lo and hi and lo < hi and lo.time() == datetime.min.time()
+                and hi.time() == datetime.min.time() and step == "1"
+                and not rng.get("extra_attributes")):
+            contiguous_daily = True
+            reason = "daily continuous date range"
+        else:
+            reason = "stepped or single-day date range"
+    else:
+        if date_domain:
+            contiguous_daily = True
+            reason = "unrestricted daily calendar"
+        else:
+            reason = "unrestricted date without model date span"
+
+    if contiguous_daily:
+        if bound_role == "lower":
+            return {"contiguous_daily": True, "bound_role": bound_role,
+                    "input_style": "date_after", "reader": "min", "reason": reason}
+        return {"contiguous_daily": True, "bound_role": bound_role,
+                "input_style": "date_before", "reader": "max", "reason": reason}
+    return {"contiguous_daily": False, "bound_role": bound_role,
+            "input_style": "choice", "reader": "selectedvalue", "reason": reason}
 
 
 def _norm_field(name):
@@ -542,7 +673,7 @@ def _string_picker_labels(param):
 
 
 def _emit_one_value_param(param, table_name, column_name, measure_name, date_domain=None,
-                          string_labels=None):
+                          string_labels=None, date_classification=None):
     """Build one scalar picker; the optional last item names its report control contract.
     ``picker_column`` is the table column a slicer should bind to (the friendly Label column for an
     aliased list, else the value column)."""
@@ -604,11 +735,13 @@ def _emit_one_value_param(param, table_name, column_name, measure_name, date_dom
             raise ValueError("invalid saved date or timestamp")
         source_expr, warnings = _date_picker_source(param, default, date_domain)
         fmt = "yyyy-MM-dd HH:mm:ss" if datatype == "datetime" else "yyyy-MM-dd"
+        cls = date_classification or classify_date_parameter(param, None, date_domain=date_domain)
         tmdl = _value_table_tmdl(
             table_name, display_col=column_name, source_col="Date", tmdl_type="dateTime",
             fmt=fmt, source_expr=source_expr, measure_name=measure_name,
-            default_literal=_date_literal(default), measure_fmt=fmt)
-        return tmdl, dtype, warnings, column_name, "choice"
+            default_literal=_date_literal(default), measure_fmt=fmt,
+            value_reader=cls["reader"])
+        return tmdl, dtype, warnings, column_name, cls["input_style"]
 
     raise ValueError(f"unsupported datatype {datatype}")
 # FIELD PARAMETERS  (Tableau dimension/measure *swap* calcs -> Power BI field parameter)
@@ -1250,7 +1383,8 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
     parts, table_names, measure_names, warnings = [], [], [], []
     resolver_map, used_files, consumed_params = {}, set(), []
     for p in wanted:
-        caption = p.get("caption") or p.get("internal_name") or "Parameter"
+        raw_caption = p.get("caption") or p.get("internal_name") or "Parameter"
+        caption = raw_caption.strip() or raw_caption
         datatype = p.get("datatype", "string")
         # Reserve a globally-unique measure and a table whose display column shares its name.
         measure_name = _uniquify_reserved(caption + " Value", reserved)
@@ -1260,10 +1394,12 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
             _string_picker_labels(p) if datatype == "string" and p.get("aliases") else ({}, []))
         date_domain = (date_picker_domain(date_cols, compared_date_fields(p, calcs))
                        if datatype in ("date", "datetime") else None)
+        date_cls = (classify_date_parameter(p, calcs, date_domain=date_domain)
+                    if datatype in ("date", "datetime") else None)
         try:
             tmdl, _dtype, warn, picker_column, input_style = _emit_one_value_param(
                 p, table_name, column_name, measure_name, date_domain=date_domain,
-                string_labels=string_labels)
+                string_labels=string_labels, date_classification=date_cls)
         except (ValueError, InvalidOperation) as exc:
             reserved.discard(measure_name.lower())
             reserved.discard(table_name.lower())
@@ -1289,6 +1425,8 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
                                 "picker_column": picker_column})
         if input_style:
             consumed_params[-1]["input_style"] = input_style
+        if date_cls:
+            consumed_params[-1]["date_classification"] = dict(date_cls)
         if datatype == "string" and p.get("aliases") and p.get("default") is not None:
             raw = _unescape_member(p["default"])
             if raw in (p.get("members") or []):

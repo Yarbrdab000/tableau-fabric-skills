@@ -1073,3 +1073,64 @@ def test_migrate_datasource_auto_parses_and_wires_parameters():
     assert "definition/tables/Measure Swap.tmdl" in parts
     assert "Measure Swap" in report["field_parameters"]["consumed"]
     assert "Total Sales" in parts["definition/tables/Measure Swap.tmdl"]
+
+
+def test_classify_date_parameter_distinguishes_contiguous_calendar_from_sparse_and_datetime():
+    # Continuous daily unrestricted/range/gap-free list -> native After/Before calendar with MIN/MAX;
+    # sparse discrete list, stepped range, and datetime -> exact Dropdown + SELECTEDVALUE.
+    domain = ("MIN('Orders'[Order_Date])", "MAX('Orders'[Order_Date])")
+    lower_p = _date_param(caption="Start Date", internal="[P1]", default="#2020-01-01#")
+    upper_p = _date_param(caption="End Date", internal="[P2]", default="#2021-03-31#")
+    scalar_p = _date_param(caption="As Of", internal="[P3]", default="#2026-04-06#")
+    calcs = [
+        {"formula": "[Order Date] >= [Parameters].[P1] AND [Order Date] <= [Parameters].[P2]"},
+        {"formula": "DATEDIFF('day', [Parameters].[P3], TODAY())"},
+    ]
+    c_lo = P.classify_date_parameter(lower_p, calcs, date_domain=domain)
+    c_hi = P.classify_date_parameter(upper_p, calcs, date_domain=domain)
+    c_sc = P.classify_date_parameter(scalar_p, calcs, date_domain=domain)
+    assert (c_lo["input_style"], c_lo["reader"], c_lo["bound_role"]) == ("date_after", "min", "lower")
+    assert (c_hi["input_style"], c_hi["reader"], c_hi["bound_role"]) == ("date_before", "max", "upper")
+    assert (c_sc["input_style"], c_sc["reader"], c_sc["bound_role"]) == ("date_before", "max", "scalar")
+
+    # Sparse list (missing 2023-01-05) stays discrete choice so typing a gap day cannot lie
+    sparse = dict(upper_p, domain="list", members=["#2023-01-04#", "#2023-01-06#"], default="#2023-01-04#")
+    c_sp = P.classify_date_parameter(sparse, calcs, date_domain=domain)
+    assert (c_sp["contiguous_daily"], c_sp["input_style"], c_sp["reader"]) == (False, "choice", "selectedvalue")
+
+    # Contiguous daily list (zero gaps) is eligible for native calendar
+    contig = dict(upper_p, domain="list", members=["#2023-01-04#", "#2023-01-05#", "#2023-01-06#"],
+                  default="#2023-01-05#")
+    c_cg = P.classify_date_parameter(contig, calcs, date_domain=domain)
+    assert (c_cg["contiguous_daily"], c_cg["input_style"], c_cg["reader"]) == (True, "date_before", "max")
+
+    # Datetime stays discrete choice
+    dt_p = dict(scalar_p, datatype="datetime", default="#2026-04-06 12:30:00#")
+    c_dt = P.classify_date_parameter(dt_p, calcs, date_domain=domain)
+    assert (c_dt["contiguous_daily"], c_dt["input_style"], c_dt["reader"]) == (False, "choice", "selectedvalue")
+
+
+def test_thirty_year_daily_date_range_and_trailing_space_caption():
+    # A 31-year authored daily range (11,323 days > 10,000) succeeds as CALENDAR + native Before/After,
+    # and trailing whitespace in a parameter caption is stripped from emitted TMDL identifiers.
+    p30 = {
+        "caption": "History Date ",
+        "internal_name": "[P_30yr]",
+        "datatype": "date",
+        "domain": "range",
+        "default": "#2024-02-29#",
+        "range": {"min": "#1996-01-01#", "max": "#2026-12-31#", "step": "1"},
+        "members": [],
+        "aliases": {},
+    }
+    calcs = [{"name": "Cutoff", "role": "dimension", "formula": "[Order Date] <= [Parameters].[P_30yr]"}]
+    res = P.emit_value_parameters([p30], calcs=calcs, reserved_names=set())
+    assert res["table_names"] == ["History Date"]
+    assert res["measure_names"] == ["History Date Value"]
+    _fn, tmdl = res["parts"][0]
+    assert "CALENDAR(DATE(1996, 1, 1), DATE(2026, 12, 31))" in tmdl
+    assert "IF(ISFILTERED('History Date'[History Date]), MAX('History Date'[History Date]), DATE(2024, 2, 29))" in tmdl
+    assert res["consumed_params"][0]["input_style"] == "date_before"
+    assert res["param_resolver"]("History Date ") == ("[History Date Value]", "date")
+    assert res["param_resolver"]("History Date") == ("[History Date Value]", "date")
+

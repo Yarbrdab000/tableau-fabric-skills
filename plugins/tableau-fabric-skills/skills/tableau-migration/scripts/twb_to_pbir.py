@@ -39,7 +39,7 @@ import os
 import re
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta
 
 try:  # package or scripts-on-path (mirrors the other cores)
     from .tmdl_generate import clean_col, tableau_default_format_to_pbi
@@ -6917,6 +6917,71 @@ def _norm_param_key(key):
     return (key or "").strip().strip("[]").strip().lower()
 
 
+def _resolve_worksheet_parameter_controls(root, worksheets, params, param_binding=None):
+    """Capture authored ``<card type='parameter'>`` controls from worksheet windows.
+
+    Workbooks without dashboards (or worksheets kept off any dashboard) place their parameter
+    controls under ``workbook/windows/window[@name=<ws>]/cards/...``. Resolve them against the
+    exact same ``param_binding["slicers"]`` contract as dashboard controls so standalone worksheet
+    pages emit their authored parameter pickers instead of dropping them silently.
+    """
+    if root is None or not worksheets:
+        return []
+    slicers = {}
+    for k, v in ((param_binding or {}).get("slicers") or {}).items():
+        if isinstance(v, dict) and v.get("table") and v.get("column"):
+            slicers[_norm_param_key(k)] = v
+    ws_names = {w["name"] for w in worksheets if w.get("name")}
+    records = []
+    seen = set()
+    for window in _findall_local(root, "window"):
+        wname = window.get("name") or ""
+        if wname not in ws_names:
+            continue
+        for card in window.iter():
+            if _local(card.tag) != "card" or (card.get("type") or "").lower() != "parameter":
+                continue
+            ds, fid = _split_token_attr(card.get("param"))
+            if not fid or (ds or "").strip().lower() not in ("parameters", "parameter"):
+                continue
+            dedup = (wname, _norm_param_key(fid))
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            meta = params.get(fid) or {}
+            caption = meta.get("caption") or fid
+            rec = {
+                "param_id": fid,
+                "caption": caption,
+                "datatype": meta.get("datatype") or None,
+                "worksheet": wname,
+                "mode": card.get("mode"),
+                "param_meta": {
+                    "current_value": meta.get("current_value"),
+                    "current_display": meta.get("current_display"),
+                    "members": list(meta.get("members") or []),
+                },
+            }
+            bound = slicers.get(_norm_param_key(fid))
+            if bound:
+                rec["resolved"] = {
+                    "table": bound["table"], "column": bound["column"],
+                    "single_select": bool(bound.get("single_select", True)),
+                    "caption": bound.get("caption") or caption,
+                }
+                if "selection_domain" in bound:
+                    domain = bound["selection_domain"]
+                    if domain not in ("raw", "display"):
+                        raise ValueError("Parameter slicer selection_domain must be 'raw' or 'display'")
+                    rec["resolved"]["selection_domain"] = domain
+                if isinstance(bound.get("select"), dict):
+                    rec["resolved"]["select"] = dict(bound["select"])
+                if bound.get("input_style") in ("numeric", "choice", "date_before", "date_after"):
+                    rec["resolved"]["input_style"] = bound["input_style"]
+            records.append(rec)
+    return records
+
+
 def _resolve_parameter_controls(dashboards, params, warnings, param_binding=None):
     """Resolve each dashboard's captured parameter-control zones to a fidelity record (+ slicer/warn).
 
@@ -6980,7 +7045,7 @@ def _resolve_parameter_controls(dashboards, params, warnings, param_binding=None
                     rec["resolved"]["selection_domain"] = domain
                 if isinstance(bound.get("select"), dict):
                     rec["resolved"]["select"] = dict(bound["select"])
-                if bound.get("input_style") in ("numeric", "choice"):
+                if bound.get("input_style") in ("numeric", "choice", "date_before", "date_after"):
                     rec["resolved"]["input_style"] = bound["input_style"]
                 records.append(rec)
                 continue
@@ -7652,6 +7717,8 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                 "dynamic title (embeds a field/parameter reference) not reproduced as static text; "
                 "the rebuilt visual keeps its default title"))
     parameter_controls = _resolve_parameter_controls(dashboards, params, warnings, param_binding)
+    worksheet_parameter_controls = _resolve_worksheet_parameter_controls(
+        root, worksheets, params, param_binding)
     sheet_swaps = _detect_sheet_swaps(worksheets, dashboards, params, warnings)
     visual_flags = _resolve_visual_flags(param_binding, ws_by_name, warnings)
     # Scalar readers for what-if parameters, so a conditional-colour rule can COMPARE against a
@@ -7661,6 +7728,7 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
 
     return {"worksheets": worksheets, "dashboards": dashboards,
             "sheet_swaps": sheet_swaps, "parameter_controls": parameter_controls,
+            "worksheet_parameter_controls": worksheet_parameter_controls,
             "visual_flags": visual_flags, "parameter_values": parameter_values,
             "warnings": warnings}
 
@@ -13005,6 +13073,24 @@ def _semantic_numeric_literal(value):
         return None
 
 
+def _parse_date_literal_dt(value, *, require_hashes=True):
+    s = (value or "").strip()
+    pat = (r"^#(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}):(\d{1,2}))?#$"
+           if require_hashes else
+           r"^#?(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}):(\d{1,2}))?#?$")
+    m = re.match(pat, s)
+    if not m:
+        return None
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hh = int(m.group(4) or 0)
+    mm = int(m.group(5) or 0)
+    ss = int(m.group(6) or 0)
+    try:
+        return datetime(year, month, day, hh, mm, ss)
+    except ValueError:
+        return None
+
+
 def _semantic_datetime_literal(value):
     """A semantic-query datetime literal from a Tableau ``#...#`` date/datetime literal, else ``None``.
 
@@ -13013,21 +13099,64 @@ def _semantic_datetime_literal(value):
     Tableau date parameter's current value in this exact ``#YYYY-MM-DD#`` / ``#YYYY-MM-DD HH:MM:SS#``
     form, so parse only those documented shapes and fail closed on anything else.
     """
-    s = (value or "").strip()
-    m = re.match(
-        r"^#(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2}):(\d{1,2}))?#$",
-        s)
-    if not m:
+    dt = _parse_date_literal_dt(value, require_hashes=True)
+    return "datetime'%s'" % dt.strftime("%Y-%m-%dT%H:%M:%S") if dt else None
+
+
+def _semantic_next_day_datetime_literal(value, *, require_hashes=True):
+    """Next-day midnight literal matching Power BI Desktop's canonical ``Before``/``Between`` filter.
+
+    Desktop saves a ``Before``/``Between`` upper bound on day ``D`` as ``data.endDate = D`` paired
+    with ``ComparisonKind: 3`` (strictly ``<``) against ``D + 1 day`` at midnight so all timestamps
+    on day ``D`` are included.
+    """
+    dt = _parse_date_literal_dt(value, require_hashes=require_hashes)
+    if dt is None or dt.time() != datetime.min.time():
         return None
-    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    hh = int(m.group(4) or 0)
-    mm = int(m.group(5) or 0)
-    ss = int(m.group(6) or 0)
-    try:
-        dt = datetime(year, month, day, hh, mm, ss)
-    except ValueError:
-        return None
-    return "datetime'%s'" % dt.strftime("%Y-%m-%dT%H:%M:%S")
+    nxt = dt + timedelta(days=1)
+    return "datetime'%s'" % nxt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _date_range_slicer_spec(entity, prop, rng):
+    """Native PBIR ``Between``/``After``/``Before`` slicer config for a genuine date-range filter.
+
+    Returns ``(mode, date_bounds, preselect_object, unparsed_bounds)``. ``unparsed_bounds`` is True
+    only when ``rng`` supplied non-empty bounds that could not be parsed as clean date literals.
+    """
+    rng = rng or {}
+    raw_lo, raw_hi = rng.get("min"), rng.get("max")
+    has_raw = (raw_lo not in (None, "")) or (raw_hi not in (None, ""))
+    lo_dt = _parse_date_literal_dt(raw_lo, require_hashes=False) if raw_lo not in (None, "") else None
+    hi_dt = _parse_date_literal_dt(raw_hi, require_hashes=False) if raw_hi not in (None, "") else None
+    if (raw_lo not in (None, "") and lo_dt is None) or (raw_hi not in (None, "") and hi_dt is None):
+        return "Between", None, None, True
+    lo_lit = "datetime'%s'" % lo_dt.strftime("%Y-%m-%dT%H:%M:%S") if lo_dt else None
+    hi_lit = "datetime'%s'" % hi_dt.strftime("%Y-%m-%dT%H:%M:%S") if hi_dt else None
+    hi_next = (_semantic_next_day_datetime_literal(raw_hi, require_hashes=False)
+               if hi_dt and hi_dt.time() == datetime.min.time() else hi_lit)
+    hi_kind = 3 if (hi_dt and hi_dt.time() == datetime.min.time()) else 4
+
+    col = _filter_column_ref(entity, prop, source=_FILTER_SOURCE_ALIAS)
+
+    def _cmp(kind, lit):
+        return {"Comparison": {"ComparisonKind": kind, "Left": col,
+                               "Right": {"Literal": {"Value": lit}}}}
+
+    def _wrap(cond):
+        return {"properties": {"filter": {"filter": {
+            "Version": 2,
+            "From": [{"Name": _FILTER_SOURCE_ALIAS, "Entity": entity, "Type": 0}],
+            "Where": [{"Condition": cond}],
+        }}}}
+
+    if lo_lit and hi_lit:
+        cond = {"And": {"Left": _cmp(2, lo_lit), "Right": _cmp(hi_kind, hi_next)}}
+        return "Between", {"startDate": lo_lit, "endDate": hi_lit}, _wrap(cond), False
+    if lo_lit:
+        return "After", {"startDate": lo_lit}, _wrap(_cmp(2, lo_lit)), False
+    if hi_lit:
+        return "Before", {"endDate": hi_lit}, _wrap(_cmp(hi_kind, hi_next)), False
+    return "Between", None, None, has_raw
 
 
 def _filter_column_ref(entity, prop, *, source=None):
@@ -13583,7 +13712,28 @@ def _slicer_preselection_object(field, model_table, field_map):
 
 
 def _slicer_json(name, field, position, model_table, field_map, *, mode=None, warnings=None,
-                 single_select=False, numeric_start=None):
+                 single_select=False, numeric_start=None, date_bounds=None, hide_slider=False):
+    # Native date-range field filter (Between / After / Before): emit Power BI's calendar range
+    # picker with startDate/endDate + matching general.filter instead of an unfiltered day dropdown.
+    field_is_date_range = (
+        isinstance(field, dict)
+        and field.get("filter_kind") == "date_range"
+        and not field.get("preselect_object")
+        and date_bounds is None
+    )
+    rng_pre = None
+    if field_is_date_range:
+        entity, prop, binding = _apply_override(field, model_table, field_map)
+        if binding == "column":
+            rng_mode, rng_bounds, rng_pre, rng_bad = _date_range_slicer_spec(
+                entity, prop, field.get("range"))
+            mode = rng_mode
+            date_bounds = rng_bounds
+            if rng_bad and warnings is not None:
+                warnings.append(_warn(
+                    "filter", field.get("caption") or prop,
+                    "applied date range left at default (unrecognized date range bounds)"))
+
     # THE floor, applied here so it cannot be missed by a caller. A Power BI DROPDOWN slicer's own
     # chrome costs 76px -- header 28 + selector 32 + padding 8/8 -- and below that the header or the
     # selector is CLIPPED and the control is unusable. It is a validation-invisible rendering bug in
@@ -13595,11 +13745,19 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
     # the PARAMETER-CONTROL path did not, so raising the shared constant fixed the filter slicers
     # and left nine parameter slicers between 44px and 75px still clipped (issue #100). A caller
     # that grows a slicer beyond the floor keeps its own height untouched.
-    if position and str(mode or "").lower() in ("dropdown", "single"):
+    _mode_low = str(mode or "").lower()
+    if position and _mode_low in ("dropdown", "single", "before", "after", "between"):
+        if _mode_low == "between" and not hide_slider:
+            min_h = 95.0
+        elif _mode_low in ("before", "after"):
+            # Measured in Desktop 2.161: Before/After hides its header below ~58px; 64px keeps it visible.
+            min_h = 64.0
+        else:
+            min_h = SLICER_DROPDOWN_MIN_H
         try:
-            if float(position.get("height") or 0) < SLICER_DROPDOWN_MIN_H:
+            if float(position.get("height") or 0) < min_h:
                 position = dict(position)
-                position["height"] = SLICER_DROPDOWN_MIN_H
+                position["height"] = min_h
         except (TypeError, ValueError):
             pass
     expr, qref, nref = _field_expression(field, model_table, field_map)
@@ -13609,13 +13767,15 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
     # The two are alternatives, never partners. ``filterConfig`` restricts which members the slicer
     # OFFERS without filtering the page, so pairing it with a selection would hand the reader a
     # one-item list they cannot change -- less faithful than Tableau, which shows every member with
-    # the authored ones checked. When the selection declines (exclude mode, date ranges, unbindable
-    # datatypes) ``filterConfig`` still runs, so those paths -- and their warnings -- are unchanged.
-    # A parameter control is a single-value PICKER and never takes a ``filterConfig`` either.
-    pre = _slicer_preselection_object(field, model_table, field_map)
-    fc = None if (pre or (field or {}).get("preselect_only")) else _slicer_filter_config(
-        field, model_table, field_map, name + "-sel",
-        warnings if warnings is not None else [])
+    # the authored ones checked. When the selection declines (exclude mode, unbindable datatypes)
+    # ``filterConfig`` still runs, so those paths -- and their warnings -- are unchanged.
+    # A parameter control or native date-range filter never takes a ``filterConfig`` either.
+    pre = rng_pre if rng_pre is not None else _slicer_preselection_object(
+        field, model_table, field_map)
+    fc = None if (pre or field_is_date_range or (field or {}).get("preselect_only")) else (
+        _slicer_filter_config(
+            field, model_table, field_map, name + "-sel",
+            warnings if warnings is not None else []))
     out = _visual_json(name, "slicer", position, state, filter_config=fc, slicer_mode=mode)
     # Slicer face font defaults to Tableau's 9pt quick-filter text; the plate has no default (absent
     # -> Power BI's own slicer background). The ws->field style stash (``_slicer_hdr``/``_slicer_itm``/
@@ -13638,6 +13798,16 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
         # The native Single slicer loads its textbox from numericStart, not the selection filter.
         out["visual"]["objects"]["data"][0]["properties"]["numericStart"] = {
             "expr": {"Literal": {"Value": numeric_start}}}
+    if date_bounds:
+        data_props = out["visual"].setdefault("objects", {}).setdefault(
+            "data", [{"properties": {}}])[0]["properties"]
+        for bound_key in ("startDate", "endDate"):
+            lit = date_bounds.get(bound_key)
+            if lit:
+                data_props[bound_key] = {"expr": {"Literal": {"Value": lit}}}
+    if hide_slider:
+        out["visual"].setdefault("objects", {})["slider"] = [{"properties": {
+            "show": _bool_literal(False)}}]
     return out
 
 
@@ -15499,7 +15669,11 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             rec["flag_filters"] = [c["field"]["Measure"]["Property"]
                                    for c in flag_fc["filters"]]
         records.append(rec)
-        visuals = [main] + _emit_slicers([ws], page_name, model_table, field_map, warnings)
+        visuals = ([main]
+                   + _emit_slicers([ws], page_name, model_table, field_map, warnings)
+                   + _emit_worksheet_param_control_slicers(
+                       ir.get("worksheet_parameter_controls", []), ws["name"],
+                       page_name, warnings, start_y=40 + 120 * len(_filter_slicer_fields([ws]))))
         _emit_page(parts, page_name, ws["name"], visuals)
         page_order.append(page_name)
 
@@ -15646,6 +15820,15 @@ def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_z
     band) yields a single slicer."""
     visuals = []
     by_token = _filter_fields_by_token(ws_list)
+    by_owner_token = {}
+    for _ws in ws_list:
+        _nm = _ws.get("name")
+        if not _nm:
+            continue
+        for _f in _ws.get("filters", []):
+            _ft = _f.get("filter_token")
+            if _ft is not None:
+                by_owner_token.setdefault((_nm, tuple(_ft)), _f)
     # Tableau's ``quick-filter-title`` / ``quick-filter`` style rules live on a WORKSHEET, and a
     # dashboard filter card wears the face of the sheet it BELONGS to -- which the zone names. The
     # token map cannot know that: one field is filtered on many sheets, so keying style by token
@@ -15662,17 +15845,20 @@ def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_z
     seen = set()
     entries = []
     for i, fz in enumerate(filter_zones):
-        f = by_token.get(tuple(fz.get("token") or ()))
+        tok = tuple(fz.get("token") or ())
+        f = by_owner_token.get((fz.get("owner"), tok)) or by_token.get(tok)
         if f is None:
             # Never drop a control in silence: an authored filter card that resolves to no field is
             # a missing interaction on the rebuilt dashboard, and the reader must be told which one.
             if warnings is not None:
-                _tok = ".".join(str(p) for p in (fz.get("token") or ())) or "(no token)"
+                _tok = ".".join(str(p) for p in tok) or "(no token)"
                 warnings.append(_warn(
                     "dashboard", page_name,
                     f"filter card {_tok} resolved to no model field (slicer not rebuilt)"))
             continue
-        key = (f["entity"], f["property"])
+        rng = f.get("range") if f.get("filter_kind") == "date_range" else None
+        rng_sig = (rng.get("min"), rng.get("max")) if isinstance(rng, dict) else None
+        key = (f["entity"], f["property"], f.get("filter_kind"), rng_sig)
         if key in seen:
             continue
         seen.add(key)
@@ -15769,18 +15955,19 @@ def _param_control_selection(pc):
         return None
     if disp and disp != val and disp in aliases:
         return {"mode": "include", "values": [disp]}
-    if val in members:
+    if (pc.get("datatype") or "").lower() == "string" and val in members:
         return {"mode": "include", "values": [val]}
     return None
 
 
-def _comparison_preselection_object(entity, prop, literal):
-    """One exact-value slicer preselection object (``column == literal``)."""
+def _comparison_preselection_object(entity, prop, literal, *, kind=0):
+    """One comparison slicer preselection object (default ``ComparisonKind=0`` equal;
+    ``2`` >= for After; ``3`` < for Before against next-day midnight)."""
     return {"properties": {"filter": {"filter": {
         "Version": 2,
         "From": [{"Name": _FILTER_SOURCE_ALIAS, "Entity": entity, "Type": 0}],
         "Where": [{"Condition": {"Comparison": {
-            "ComparisonKind": 0,
+            "ComparisonKind": kind,
             "Left": _filter_column_ref(entity, prop, source=_FILTER_SOURCE_ALIAS),
             "Right": {"Literal": {"Value": literal}},
         }}}],
@@ -15835,16 +16022,83 @@ def _field_param_selection(res):
     return {"property": col, "values": [val]}
 
 
-def _emit_param_control_slicers(controls, db_name, page_name, ref_w, ref_h, warnings):
-    """Emit a single-select slicer for each model-resolved dashboard parameter control.
+def _build_param_control_slicer(pc, res, pos, page_name, idx, scope_kind, scope_name, warnings):
+    """Emit one PBIR slicer for a resolved dashboard or standalone-worksheet parameter control."""
+    input_style = res.get("input_style")
+    override = _field_param_selection(res)
+    sel = None if override or input_style else _param_control_selection(pc)
+    source_mode = (pc.get("mode") or "").strip().lower()
+    slicer_mode = _tableau_param_control_mode_to_pbi(source_mode)
+    numeric_start = None
+    date_bounds = None
+    hide_slider = False
+    pre_obj = None
 
-    A parameter control whose target column the model build resolved (``rec["resolved"]`` attached by
-    :func:`_resolve_parameter_controls`) is rebuilt as an ordinary single-select slicer placed at the
-    control's own dashboard zone (scaled with the same frame as the worksheet zones). The binding is
-    already the authoritative model ``table[column]`` -- emitted directly (``model_table`` / ``field_map``
-    are not re-applied) so it never double-resolves. Unresolved controls keep their warning (emitted in
-    :func:`_resolve_parameter_controls`) and are skipped here, so this only ever ADDS a faithful slicer.
-    """
+    if input_style in ("date_before", "date_after") and not override:
+        raw = (pc.get("param_meta") or {}).get("current_value")
+        lit = _semantic_datetime_literal(raw)
+        next_lit = _semantic_next_day_datetime_literal(raw)
+        # Power BI's Before/After slicer renders two date boxes side-by-side: measured live in
+        # Desktop 2.161, widths < ~210px wrap/clip the active date or collapse into a funnel icon.
+        # Narrow slots fall back cleanly to Dropdown (which still drives the MIN/MAX reader).
+        try:
+            pw = float((pos or {}).get("width") or 0)
+            ph = float((pos or {}).get("height") or 0)
+        except (TypeError, ValueError):
+            pw, ph = 0.0, 0.0
+        fits_calendar = (pw >= 210.0) or (pw >= 165.0 and ph >= 96.0)
+        if fits_calendar and input_style == "date_after" and lit:
+            slicer_mode = "After"
+            date_bounds = {"startDate": lit}
+            hide_slider = True
+            pre_obj = _comparison_preselection_object(res["table"], res["column"], lit, kind=2)
+        elif fits_calendar and input_style == "date_before" and lit and next_lit:
+            slicer_mode = "Before"
+            date_bounds = {"endDate": lit}
+            hide_slider = True
+            pre_obj = _comparison_preselection_object(res["table"], res["column"], next_lit, kind=3)
+        else:
+            slicer_mode = "Dropdown"
+            if not fits_calendar and lit:
+                warnings.append(_warn(
+                    scope_kind, scope_name, f"parameter '{res.get('caption') or res['column']}' "
+                    "uses a dropdown instead of a native calendar picker because the authored "
+                    "control zone is too narrow (<210px) for Power BI's two-box date input"))
+    elif input_style and source_mode in ("type_in", "typein", "slider"):
+        if input_style == "numeric":
+            raw = (pc.get("param_meta") or {}).get("current_value")
+            literal = _semantic_numeric_literal(raw)
+            if literal and math.isfinite(float(literal[:-1])):
+                numeric_start = literal[:-1] + "D"  # Desktop uses double even on integer columns.
+        if numeric_start is not None:
+            slicer_mode = "Single"
+        else:
+            slicer_mode = "Dropdown"
+            warnings.append(_warn(
+                scope_kind, scope_name, f"parameter '{res.get('caption') or res['column']}' "
+                "uses a list of exact values instead of Tableau typed input or slider"))
+
+    if pre_obj is None and not (override or sel):
+        pre_obj = _param_control_preselection_object(pc, res, numeric_start=numeric_start)
+    field = {"entity": res["table"], "property": res["column"], "binding": "column",
+             "caption": res.get("caption") or res["column"], "aggregation": None,
+             "selection": sel, "range": None,
+             "preselect_override": override,
+             "preselect_object": pre_obj,
+             "datatype": "string" if sel else None,
+             "preselect_only": True}
+    vname = _sanitize(f"paramslicer-{page_name}-{idx}-{res['column']}")
+    is_native_calendar = slicer_mode in ("Before", "After")
+    return _slicer_json(
+        vname, field, pos, None, None, mode=slicer_mode, warnings=warnings,
+        single_select=bool(input_style and res.get("single_select")
+                           and pre_obj and slicer_mode != "Single" and not is_native_calendar),
+        numeric_start=numeric_start, date_bounds=date_bounds, hide_slider=hide_slider)
+
+
+def _emit_param_control_slicers(controls, db_name, page_name, ref_w, ref_h, warnings):
+    """Emit a single-select (or native calendar/numeric) slicer for each resolved dashboard
+    parameter control."""
     visuals = []
     for i, pc in enumerate(controls):
         if pc.get("dashboard") != db_name:
@@ -15856,51 +16110,28 @@ def _emit_param_control_slicers(controls, db_name, page_name, ref_w, ref_h, warn
         if None in (pos.get("x"), pos.get("y"), pos.get("w"), pos.get("h")):
             continue
         x, y, w, h = _scale_zone(pos, ref_w, ref_h)
-        # Open the slicer on the parameter value the author saved. Two disjoint routes:
-        # a FIELD parameter is selected through its group-by column (``preselect_override``), while
-        # a VALUE parameter is selected on the picker column it already projects, but only when that
-        # literal provably exists there (see :func:`_param_control_selection`). ``datatype`` is
-        # declared only alongside a value selection so the verified string-categorical path is the
-        # one that runs; a decline on both routes stays byte-identical to before.
-        input_style = res.get("input_style")
-        override = _field_param_selection(res)
-        sel = None if override or input_style else _param_control_selection(pc)
-        source_mode = (pc.get("mode") or "").strip().lower()
-        slicer_mode = _tableau_param_control_mode_to_pbi(source_mode)
-        numeric_start = None
-        if input_style and source_mode in ("type_in", "typein", "slider"):
-            if input_style == "numeric":
-                raw = (pc.get("param_meta") or {}).get("current_value")
-                literal = _semantic_numeric_literal(raw)
-                if literal and math.isfinite(float(literal[:-1])):
-                    numeric_start = literal[:-1] + "D"  # Desktop uses double even on integer columns.
-            if numeric_start is not None:
-                slicer_mode = "Single"
-            else:
-                slicer_mode = "Dropdown"
-                warnings.append(_warn(
-                    "dashboard", db_name, f"parameter '{res.get('caption') or res['column']}' "
-                    "uses a list of exact values instead of Tableau typed input or slider"))
-        pre_obj = None if (override or sel) else _param_control_preselection_object(
-            pc, res, numeric_start=numeric_start)
-        field = {"entity": res["table"], "property": res["column"], "binding": "column",
-                 "caption": res.get("caption") or res["column"], "aggregation": None,
-                 "selection": sel, "range": None,
-                 "preselect_override": override,
-                 "preselect_object": pre_obj,
-                 "datatype": "string" if sel else None,
-                 "preselect_only": True}
-        vname = _sanitize(f"paramslicer-{page_name}-{i}-{res['column']}")
-        # A Tableau parameter control is a single-value picker; its ``mode`` (``compact`` -> dropdown)
-        # decides the slicer face. Without an explicit mode Power BI renders its default vertical
-        # List (a stack of buttons), which does not read as the dropdown the source control is --
-        # so map the captured mode (defaulting to the compact Dropdown Tableau itself defaults to).
-        visuals.append(_slicer_json(
-            vname, field, _position(x, y, w, h, z=_Z_SLICER, tab=200 + i),
-            None, None, mode=slicer_mode, warnings=warnings,
-            single_select=bool(input_style and res.get("single_select")
-                               and pre_obj and slicer_mode != "Single"),
-            numeric_start=numeric_start))
+        visuals.append(_build_param_control_slicer(
+            pc, res, _position(x, y, w, h, z=_Z_SLICER, tab=200 + i),
+            page_name, i, "dashboard", db_name, warnings))
+    return visuals
+
+
+def _emit_worksheet_param_control_slicers(controls, ws_name, page_name, warnings, *, start_y=40):
+    """Emit authored worksheet-window parameter cards on a standalone worksheet page."""
+    visuals = []
+    y = start_y
+    for i, pc in enumerate(controls):
+        if pc.get("worksheet") != ws_name:
+            continue
+        res = pc.get("resolved")
+        if not res:
+            continue
+        if y > PAGE_HEIGHT - 100:
+            break
+        visuals.append(_build_param_control_slicer(
+            pc, res, _position(PAGE_WIDTH - 240, y, 220, 95, z=_Z_SLICER, tab=200 + i),
+            page_name, i, "worksheet", ws_name, warnings))
+        y += 110
     return visuals
 
 

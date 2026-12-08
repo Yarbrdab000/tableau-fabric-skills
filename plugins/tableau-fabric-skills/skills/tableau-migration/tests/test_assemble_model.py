@@ -3588,3 +3588,43 @@ def test_an_orphan_never_reports_its_own_columns_as_the_join_keys():
     assert rows["Sales"]["fact_table"] == "Inventory"
     assert rows["Inventory"]["fact_table"] == "Sales"
     assert rows["Sales"]["shared_with_fact"] == ["Category"]
+
+
+def test_orphan_table_report_excludes_disconnected_parameter_tables():
+    # Disconnected what-if / field parameter tables are intentionally unrelated to data tables;
+    # they must not produce orphan warnings or turn a single-table model into a false orphan.
+    assert am._orphan_table_report(
+        ["Orders", "Start Date", "End Date", "_Measures"], [],
+        [{"name": "Orders", "kind": "table", "columns": [{"model_name": "Order_Date", "tmdl_type": "dateTime"}]}],
+        ignored_tables={"Start Date", "End Date"},
+    ) == []
+
+
+def test_binary_lod_parameter_filter_translates_as_flag_measure():
+    # A dimension-role {FIXED [Order ID]: MAX(IF ... THEN 1 ELSE 0 END)} referencing date params
+    # translates as a parameter-driven aggregate flag measure instead of a BLANK() calc column.
+    def resolve(name):
+        m = {"order id": ("Orders", "Order_ID", "text"),
+             "order date": ("Orders", "Order_Date", "date"),
+             "ship date": ("Orders", "Ship_Date", "date")}
+        return m.get((name or "").strip().lower())
+
+    def presolve(name):
+        m = {"order date parameter": ("[Order Date Parameter Value]", "date"),
+             "ship date parameter": ("[Ship Date Parameter Value]", "date")}
+        return m.get((name or "").strip().lower())
+
+    calcs = [{
+        "name": "Order to ship date filter",
+        "internal_name": "[Calculation_1]",
+        "role": "dimension",
+        "formula": "{fixed [Order ID]: MAX(If [Order Date] >= [Parameters].[Order Date Parameter] "
+                   "and [Ship Date] <= [Parameters].[Ship Date Parameter] then 1 else 0 END)}",
+    }]
+    flags, bindings = am._aggregate_predicate_flags(
+        calcs, resolve, presolve, known_tables={"Orders"}, reserved_names=set())
+    assert len(flags) == 1
+    assert "CALCULATE(MAXX('Orders'" in flags[0]["dax"]
+    assert ") = 1, 1)" in flags[0]["dax"]
+    assert "Order to ship date filter" in bindings
+

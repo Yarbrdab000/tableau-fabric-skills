@@ -2675,56 +2675,142 @@ def _row_count_binding_from_model(res_report):
     return shaped or None
 
 
+def _strip_outer_parens(expr):
+    s = (expr or "").strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched = True
+        in_str = None
+        for idx, ch in enumerate(s):
+            if in_str:
+                if ch == in_str:
+                    in_str = None
+                continue
+            if ch in ("'", '"'):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    matched = False
+                    break
+        if matched and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_or(expr):
+    """Split ``expr`` on top-level ``OR`` keywords (outside parens and string literals)."""
+    parts = []
+    start = 0
+    depth = 0
+    in_str = None
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_str:
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if (depth == 0 and expr[i:i + 2].upper() == "OR"
+                and (i == 0 or not (expr[i - 1].isalnum() or expr[i - 1] == "_"))
+                and (i + 2 == n or not (expr[i + 2].isalnum() or expr[i + 2] == "_"))):
+            parts.append(expr[start:i].strip())
+            i += 2
+            start = i
+            continue
+        i += 1
+    parts.append(expr[start:].strip())
+    return parts
+
+
 def _filter_param_target_field(formula, param_inner):
     """Return the SINGLE Tableau field caption a parameter is equated against in the standard
     "parameter-as-filter" idiom, or ``None`` for any other shape.
 
-    Tableau's canonical "use a parameter as a filter" calc compares ONE dimension column to the
-    parameter, optionally with an ``OR [Parameters].[P] = "All"`` escape that shows everything::
+    Tableau's canonical "use a parameter as a filter" calc is a PURE boolean predicate comparing ONE
+    dimension column to the parameter, optionally with an ``OR [Parameters].[P] = "All"`` escape
+    that shows everything::
 
         IF [Region] = [Parameters].[P] OR [Parameters].[P] = "All" THEN TRUE END
         IF [Parameters].[P] = [Sub-Category] OR [Parameters].[P] = "All" THEN TRUE END
 
-    ``param_inner`` is the (bracket-less) parameter name the formula references. Only a clean,
-    single-column equality binds: 0 or >1 distinct compared columns returns ``None`` (the caller then
-    leaves the parameter as an unresolved slicer -- warn-never-wrong). The ``"All"`` escape compares
-    the parameter to a STRING literal, never a field, so it never contributes a target. The negative
-    lookbehind keeps the parameter's own ``[Parameters].[P]`` tail bracket from being read as a field.
+    ``param_inner`` is the (bracket-less) parameter name the formula references. Fails closed on
+    any compound/non-equality formula: ``IF [Region] = [P] THEN [Sales] END`` (conditional value),
+    ``[Category] = [P1] OR [Segment] = [P2]`` (multi-field OR), ``{FIXED ...}`` LODs, inequalities
+    (``>=``/``<=``), or function wrappers (``YEAR([Order Date]) = [P]``) all return ``None`` so
+    the parameter stays a disconnected scalar instead of hijacking a connected column slicer.
     """
-    f = formula or ""
-    pi = re.escape(param_inner or "")
-    if not pi:
+    f = re.sub(r"//[^\n]*", "", formula or "").strip()
+    pi = re.escape((param_inner or "").strip())
+    if not f or not pi:
         return None
+    f = _strip_outer_parens(f)
+    m_if = re.fullmatch(
+        r"IF\s+(.+?)\s+THEN\s+TRUE(?:\s+ELSE\s+FALSE)?\s+END",
+        f, re.IGNORECASE | re.DOTALL)
+    if m_if:
+        f = _strip_outer_parens(m_if.group(1))
+    param_ref = r"\[Parameters?\]\.\[" + pi + r"\]"
     pat_field_eq_param = re.compile(
-        r"(?<!\]\.)\[(?!Parameters?\])([^\]]+)\]\s*=\s*\[Parameters?\]\.\[" + pi + r"\]",
-        re.IGNORECASE)
+        r"^\[(?!Parameters?\])([^\]]+)\]\s*=\s*" + param_ref + r"$", re.IGNORECASE)
     pat_param_eq_field = re.compile(
-        r"\[Parameters?\]\.\[" + pi + r"\]\s*=\s*\[(?!Parameters?\])([^\]]+)\]",
-        re.IGNORECASE)
+        r"^" + param_ref + r"\s*=\s*\[(?!Parameters?\])([^\]]+)\]$", re.IGNORECASE)
+    pat_param_eq_lit = re.compile(
+        r"^" + param_ref + r"\s*=\s*(?:\"[^\"]*\"|'[^']*')$", re.IGNORECASE)
+    pat_lit_eq_param = re.compile(
+        r"^(?:\"[^\"]*\"|'[^']*')\s*=\s*" + param_ref + r"$", re.IGNORECASE)
     fields = set()
-    for m in pat_field_eq_param.finditer(f):
-        fields.add(m.group(1).strip())
-    for m in pat_param_eq_field.finditer(f):
-        fields.add(m.group(1).strip())
+    for branch in _split_top_level_or(f):
+        b = _strip_outer_parens(branch)
+        if not b:
+            return None
+        m1 = pat_field_eq_param.fullmatch(b)
+        m2 = pat_param_eq_field.fullmatch(b)
+        if m1:
+            fields.add(m1.group(1).strip())
+        elif m2:
+            fields.add(m2.group(1).strip())
+        elif pat_param_eq_lit.fullmatch(b) or pat_lit_eq_param.fullmatch(b):
+            continue
+        else:
+            return None
     fields = {x for x in fields if x and x.lower() != "parameters"}
     return next(iter(fields)) if len(fields) == 1 else None
 
 
 def _param_slicers_from_workbook(twb_text, res_report):
-    """Direct single-select slicers for workbook parameters used as a plain column-equality filter.
+    """Direct single-select slicers for workbook parameters used PURELY as a single-column equality
+    filter across the entire workbook.
 
-    The model build classifies every parameter and (for a genuine what-if / field-swap param) emits a
-    model object, but a parameter used purely as ``[Col] = [Parameters].[P]`` (optionally with an
-    ``OR [Parameters].[P] = "All"`` escape) is most faithfully rebuilt as an ORDINARY single-select
-    slicer on that real column -- no disconnected what-if table, no flag measure. This resolves those
-    targets from the workbook's OWN filter calcs against the model's authoritative naming map, so a
-    slicer only ever lands on a column the model actually emitted.
+    A parameter is promoted to a connected column slicer ONLY when:
+      * it is not a ``date`` / ``datetime`` scalar parameter,
+      * at least one calculation references it, AND
+      * EVERY calculation referencing it across the workbook is a pure boolean single-column
+        equality filter targeting the EXACT SAME resolved model column (optionally with an
+        ``OR [Parameters].[P] = "All"`` escape).
 
-    Returns bindings with ``table``, ``column``, ``single_select``, ``caption`` and
-    ``selection_domain="raw"``: an equality filter compares the source column to the stored
-    parameter value, not its display alias. Keys match :func:`_param_binding_from_model` so the
-    two merge cleanly. Never raises -- any parse problem yields no slicers and the precise
-    "not rebuilt as a slicer yet" warning then stands.
+    If ANY referencing calculation uses the parameter in a compound ``OR`` with another field,
+    a conditional measure (``IF [Region] = [P] THEN [Sales] END``), an LOD, an inequality, or a
+    second column, the parameter is NOT promoted and remains a disconnected scalar picker so its
+    downstream DAX consumers stay intact.
     """
     try:
         params = parse_parameters(twb_text)
@@ -2754,24 +2840,36 @@ def _param_slicers_from_workbook(twb_text, res_report):
         pid = p.get("internal_name")
         if not pid:
             continue
+        if (p.get("datatype") or "").lower() in ("date", "datetime"):
+            continue
         keys = {(p.get("caption") or "").strip().strip("[]").strip().lower(),
                 (pid or "").strip().strip("[]").strip().lower()}
         keys.discard("")
+        matched_fields = set()
+        saw_ref = False
+        disqualified = False
         for formula in formulas:
             refs = {m.strip().lower()
-                    for m in re.findall(r"\[Parameters?\]\.\[([^\]]+)\]", formula)}
+                    for m in re.findall(r"\[Parameters?\]\.\[([^\]]+)\]", formula, re.IGNORECASE)}
             hit = next((k for k in keys if k in refs), None)
             if not hit:
                 continue
+            saw_ref = True
             field = _filter_param_target_field(formula, hit)
             if not field:
-                continue
-            info = col_idx.get(field.strip().lower())
-            if info and info.get("model_table") and info.get("model_name"):
-                out[pid] = {"table": info["model_table"], "column": info["model_name"],
-                            "single_select": True, "caption": p.get("caption") or pid,
-                            "selection_domain": "raw"}
+                disqualified = True
                 break
+            matched_fields.add(field.strip().lower())
+            if len(matched_fields) > 1:
+                disqualified = True
+                break
+        if not saw_ref or disqualified or len(matched_fields) != 1:
+            continue
+        info = col_idx.get(next(iter(matched_fields)))
+        if info and info.get("model_table") and info.get("model_name"):
+            out[pid] = {"table": info["model_table"], "column": info["model_name"],
+                        "single_select": True, "caption": p.get("caption") or pid,
+                        "selection_domain": "raw"}
     return out
 
 
@@ -2879,7 +2977,7 @@ def _param_binding_from_model(res_report):
         sel = spec.get("select")
         if isinstance(sel, dict) and sel.get("column") and sel.get("value") is not None:
             out["select"] = {"column": sel["column"], "value": sel["value"]}
-        if spec.get("input_style") in ("numeric", "choice"):
+        if spec.get("input_style") in ("numeric", "choice", "date_before", "date_after"):
             out["input_style"] = spec["input_style"]
         return out
 
