@@ -381,6 +381,46 @@ def _value_table_tmdl(table_name, *, display_col, source_col, tmdl_type, fmt, so
     )
 
 
+def param_bucket_table_tmdl(table_name, column_name, labels):
+    """Render a disconnected DATATABLE holding a dynamic parameter bucket's ordered labels.
+
+    Uses ``sourceColumn: [Value]`` on the visible display column (matching Power BI's calculated
+    table convention and ``migrate_estate._parse_tmdl_columns`` so ``column_binding`` picks it up
+    automatically) plus a hidden ``Bucket Order`` column (``sourceColumn: [Order]``) as
+    ``sortByColumn`` so visuals preserve the Tableau author's branch order rather than
+    alphabetical order.
+    """
+    tq = q(table_name)
+    cq = q(column_name)
+    order_col = "Bucket Order" if column_name.lower() != "bucket order" else "Bucket Sort Order"
+    oq = q(order_col)
+    rows = ", ".join(f"{{{_dax_string(lbl)}, {i}}}" for i, lbl in enumerate(labels))
+    source_expr = f'DATATABLE("Value", STRING, "Order", INTEGER, {{{rows}}})'
+    return (
+        f"table {tq}\n"
+        f"\tlineageTag: {uuid.uuid4()}\n\n"
+        f"\tcolumn {cq}\n"
+        f"\t\tdataType: string\n"
+        f"\t\tlineageTag: {uuid.uuid4()}\n"
+        f"\t\tsummarizeBy: none\n"
+        f"\t\tsourceColumn: [Value]\n"
+        f"\t\tsortByColumn: {oq}\n\n"
+        f"\t\tannotation SummarizationSetBy = Automatic\n\n"
+        f"\tcolumn {oq}\n"
+        f"\t\tdataType: int64\n"
+        f"\t\tisHidden\n"
+        f"\t\tformatString: 0\n"
+        f"\t\tlineageTag: {uuid.uuid4()}\n"
+        f"\t\tsummarizeBy: none\n"
+        f"\t\tsourceColumn: [Order]\n\n"
+        f"\t\tannotation SummarizationSetBy = Automatic\n\n"
+        f"\tpartition {tq} = calculated\n"
+        f"\t\tmode: import\n"
+        f"\t\tsource = {source_expr}\n\n"
+        f"\tannotation PBI_Id = {uuid.uuid4().hex}\n"
+    )
+
+
 def _on_grid(value, minv, maxv, step):
     """An off-grid saved value needs its own row, even if it is close to a grid member."""
     if value is None:

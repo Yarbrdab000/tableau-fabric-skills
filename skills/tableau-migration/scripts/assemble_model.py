@@ -60,6 +60,7 @@ try:  # package or scripts-on-path
         translate_aggregated_param_row_calc,
         translate_param_dispatcher_calc,
         is_param_dispatcher_calc,
+        extract_literal_string_buckets,
         suggest_assisted_dax,
         field_references,
         date_attribute_binding,
@@ -72,6 +73,7 @@ try:  # package or scripts-on-path
         parse_parameters,
         emit_field_parameters,
         emit_value_parameters,
+        param_bucket_table_tmdl,
         field_locator_from_resolver,
     )
     from .table_calc_to_dax import (
@@ -114,6 +116,7 @@ except ImportError:
         translate_aggregated_param_row_calc,
         translate_param_dispatcher_calc,
         is_param_dispatcher_calc,
+        extract_literal_string_buckets,
         suggest_assisted_dax,
         field_references,
         date_attribute_binding,
@@ -126,6 +129,7 @@ except ImportError:
         parse_parameters,
         emit_field_parameters,
         emit_value_parameters,
+        param_bucket_table_tmdl,
         field_locator_from_resolver,
     )
     from table_calc_to_dax import (
@@ -4104,6 +4108,131 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
     return column_refs
 
 
+def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
+                                  known_tables, used_table_names, consumed_lower=None,
+                                  relationships=None, resolve_for=None,
+                                  const_param_resolver=None, synthetic_refs=None):
+    """Promote parameter-dependent categorical bucket calcs into disconnected bucket tables.
+
+    A Tableau dimension calc such as::
+
+        IF [Total Score Last Assessment] >= [Parameters].[Parameter 11]
+        THEN "Assessment Above or at Goal"
+        ELSE "Assesment Below Goal" END
+
+    cannot be materialized as a static Power BI calculated column because calculated columns
+    evaluate at refresh time and ignore What-If parameter slicers. When every branch returns a
+    non-empty string literal (>= 2 distinct labels) and the expression translates in column mode
+    (with ``param_resolver`` inlined and SQL-faithful ``null_safe_comparisons=True``) over one
+    single known table, this pass emits:
+      * a disconnected ``DATATABLE("Value", STRING, "Order", INTEGER, ...)`` table whose visible
+        column carries ``sourceColumn: [Value]`` and ``sortByColumn: 'Bucket Order'`` (so
+        ``_column_binding_from_model`` automatically rebinds chart axes/series/dataPoint colors
+        to it in exact author branch order);
+      * a ``param_buckets`` manifest entry telling ``migrate_estate`` to wrap every measure
+        projected on visuals using that bucket column with ``FILTER('<source_table>', NOT
+        ISFILTERED(<bucket>) || (<bucket_dax>) IN VALUES(<bucket>))``;
+      * a translated ``calc_column_report`` row and ``consumed`` name so no dead ``= BLANK()``
+        stub column is emitted on the source table.
+
+    Strictly fail-closed: any calc without ``[Parameters]``, with non-literal branch outputs,
+    < 2 labels, or spanning != 1 table is skipped cleanly. Inert (empty) when ``param_resolver``
+    is None or no dim calc qualifies, keeping every other build byte-identical.
+    """
+    empty = {"parts": [], "table_names": [], "specs": [], "report_rows": [], "consumed": set()}
+    if not param_resolver or not dim_calcs:
+        return empty
+    consumed_l = {(c or "").lower() for c in (consumed_lower or set())}
+    candidates = []
+    for calc in dim_calcs:
+        name = (calc or {}).get("name") or ""
+        formula = (calc or {}).get("formula") or ""
+        if not name or not formula or name.lower() in consumed_l:
+            continue
+        if "[parameters]" not in formula.lower():
+            continue
+        labels = extract_literal_string_buckets(formula)
+        if labels:
+            candidates.append((calc, labels))
+    if not candidates:
+        return empty
+
+    def _rc(calc):
+        if resolve_for is not None:
+            rr = resolve_for((calc or {}).get("datasource"))
+            if rr is not None:
+                return rr
+        return resolve
+
+    _arc = _anchoring_rc(_rc)
+    column_refs = _build_column_refs(
+        dim_calcs, _arc, known_tables, consumed_lower=consumed_l,
+        relationships=relationships, param_resolver=const_param_resolver,
+        seed=synthetic_refs)
+
+    used_lower = {(n or "").lower() for n in (used_table_names or set())} | {"_measures", "measures"}
+    parts_out = []
+    table_names_out = []
+    specs_out = []
+    report_rows = []
+    consumed_out = set()
+
+    for calc, labels in candidates:
+        name = calc["name"]
+        formula = calc.get("formula", "")
+        dax, _reason, tables_used, dtype = translate_tableau_calc_to_column_dax_typed(
+            formula, _arc(calc), known_tables=known_tables,
+            column_refs=column_refs, relationships=relationships,
+            param_resolver=param_resolver, null_safe_comparisons=True)
+        if not dax or dtype != "text" or len(tables_used) != 1:
+            continue
+        source_table = next(iter(tables_used))
+        col_name = dax_safe_measure_name(name).strip() or "Bucket"
+        base_tbl = col_name
+        tbl_name = base_tbl
+        idx = 2
+        while tbl_name.lower() in used_lower:
+            tbl_name = f"{base_tbl} {idx}"
+            idx += 1
+        used_lower.add(tbl_name.lower())
+
+        tmdl = param_bucket_table_tmdl(tbl_name, col_name, labels)
+        parts_out.append((f"{tbl_name}.tmdl", tmdl))
+        table_names_out.append(tbl_name)
+        raw_cid = str(calc.get("internal_name") or "").strip().strip("[]").strip()
+        specs_out.append({
+            "calc_name": name,
+            "calc_id": raw_cid or name,
+            "table": tbl_name,
+            "column": col_name,
+            "source_table": source_table,
+            "bucket_dax": dax,
+            "labels": list(labels),
+            "tableau_formula": formula,
+        })
+        report_rows.append({
+            "column": col_name,
+            "table": tbl_name,
+            "status": "translated",
+            "reason": "ok",
+            "dax": dax,
+            "tableau_formula": formula,
+            "translated_by": "deterministic (parameter-driven dynamic bucket table)",
+            "date_bound": False,
+            "date_table": None,
+            "date_attribute": None,
+        })
+        consumed_out.add(name.lower())
+
+    return {
+        "parts": parts_out,
+        "table_names": table_names_out,
+        "specs": specs_out,
+        "report_rows": report_rows,
+        "consumed": consumed_out,
+    }
+
+
 def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
                        date_table=None, active_date_cols=None, consumed=None,
                        approved_calc_dax=None, known_tables=None, resolve_for=None,
@@ -5250,14 +5379,29 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # calc over the ACTIVE date binds to the Date dimension instead (RELATED). A dimension-swap calc
     # already consumed as a field parameter is skipped here. Measures are handled separately below;
     # each calc is emitted through exactly one mode (the pre-router above has already decided which).
+    _const_param_resolver = build_parameter_constant_resolver(parameters)
+    _dim_consumed = (set(consumed) | flag_source_names) if flag_source_names else set(consumed)
+    pbuckets = _emit_param_bucket_dimensions(
+        dim_calcs, resolve, param_resolver,
+        known_tables=set(table_names),
+        used_table_names=set(table_names) | set(fp["table_names"]) | set(vp["table_names"]),
+        consumed_lower=_dim_consumed,
+        relationships=all_rels, resolve_for=_raw_scoped_resolver,
+        const_param_resolver=_const_param_resolver,
+        synthetic_refs=synthetic_refs)
+    if pbuckets["consumed"]:
+        _dim_consumed = _dim_consumed | pbuckets["consumed"]
+
     calc_columns_by_table, calc_column_report, calc_col_refs = _calc_columns_part(
         dim_calcs, resolve, anchor_table=table_names[0],
         date_table=date_name, active_date_cols=active_date_cols,
         approved_calc_dax=approved_calc_dax, known_tables=set(table_names),
         resolve_for=_raw_scoped_resolver, relationships=all_rels,
-        param_resolver=build_parameter_constant_resolver(parameters),
+        param_resolver=_const_param_resolver,
         synthetic_refs=synthetic_refs,
-        consumed=(set(consumed) | flag_source_names) if flag_source_names else consumed)
+        consumed=_dim_consumed if _dim_consumed else consumed)
+    if pbuckets["report_rows"]:
+        calc_column_report.extend(pbuckets["report_rows"])
     # FIX C -- keep the INLINE-sentinel foundation entries OUT of the measure-side resolver. A
     # row-invariant foundation calc (``_INLINE_REF_SENTINEL`` first slot) is meaningful only to the
     # column translator's ``_row_field`` (which splices its body at row level). The measure resolvers
@@ -5435,10 +5579,12 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     parts["definition/tables/_Measures.tmdl"] = measures_table
     table_names.append("_Measures")
 
-    # Inject the field-parameter + what-if tables as additive, disconnected scaffolding -- placed
-    # just before _Measures in the model table list, never wired into relationships.tmdl.
+    # Inject the field-parameter + what-if + dynamic bucket tables as additive, disconnected
+    # scaffolding -- placed just before _Measures in the model table list, never wired into
+    # relationships.tmdl.
     _inject_field_param_tables(parts, table_names, fp["parts"], fp["table_names"])
     _inject_field_param_tables(parts, table_names, vp["parts"], vp["table_names"])
+    _inject_field_param_tables(parts, table_names, pbuckets["parts"], pbuckets["table_names"])
 
     expr = emit_connection_parameters(descriptor)
     if expr.strip():
@@ -5473,7 +5619,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         "calc_coverage": calc_coverage_artifact(measure_report),
         "orphan_tables": _orphan_table_report(
             table_names, all_rels, tables, date_name,
-            ignored_tables=set(fp["table_names"]) | set(vp["table_names"])),
+            ignored_tables=(set(fp["table_names"]) | set(vp["table_names"])
+                            | set(pbuckets["table_names"]))),
         "calc_columns": calc_column_report,
         "calc_column_coverage": calc_column_coverage_artifact(calc_column_report),
         "assisted_suggestions": assisted_suggestions,
@@ -5502,6 +5649,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     }
     if filter_bindings:
         report["filter_bindings"] = filter_bindings
+    if pbuckets["specs"]:
+        report["param_buckets"] = pbuckets["specs"]
     # Additive hidden-column prune summary (present ONLY when the source hid columns; a Superstore-
     # style datasource that hides nothing yields hidden_prune=None -> the key is omitted and the
     # report is byte-identical). columns_emitted = distinct physical columns kept (visible + the

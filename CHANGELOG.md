@@ -14,6 +14,17 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.394.0` -> `2.395.0`): parameter-dependent dynamic bucket dimensions.**
+  Promote single-table categorical bucket dimensions referencing interactive what-if parameters
+  (`IF`/`ELSEIF`/`IIF`/`CASE` returning `>= 2` literal string labels, such as `Clients above or Below Assessment  Goal`)
+  into disconnected author-ordered `DATATABLE("Value", STRING, "Order", INTEGER, ...)` bucket tables
+  with `sortByColumn: 'Bucket Order'` instead of dead `= BLANK()` calculated column stubs. Rebind chart
+  series, axes, and categorical `dataPoint` color selectors to the bucket table automatically, wrap
+  projected measures on visuals referencing the bucket table with unified per-table
+  `FILTER('<source_table>', ... && (NOT ISFILTERED(<bucket>) || (<bucket_dax>) IN VALUES(<bucket>)))`
+  expressions using SQL-null-safe comparisons (`NOT ISBLANK(...)`) so blanks follow Tableau's `ELSE`
+  semantics even at zero/negative goals, and exclude disconnected bucket tables from `orphan_tables`.
+
 - **`tableau-migration` (skill `2.393.0` -> `2.394.0`): Set Goal parameters, live parameter reference lines, and narrow numeric inputs.**
   Detect and model parameters referenced solely by worksheet `<reference-line>` / `<reference-distribution>` /
   `<reference-band>` annotations so reference-line-only goals (such as Intake's `Avg. Days to Close Inbound Referral`)

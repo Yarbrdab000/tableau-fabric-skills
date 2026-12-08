@@ -534,12 +534,13 @@ class _Parser:
     def __init__(self, toks, resolver, tables_used, mode="measure", param_resolver=None,
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
                  conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=(),
-                 scalar_measure_refs=None):
+                 scalar_measure_refs=None, null_safe_comparisons=False):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
         self.tables_used = tables_used
         self.mode = mode          # "measure" (default) or "column" (row-level)
+        self.null_safe_comparisons = bool(null_safe_comparisons)
         # tablecalc: when set (ONLY by translate_tableau_table_calc_to_dax), a table-calculation
         # head is a legal PRIMARY anywhere an expression is legal, so a composite such as
         # ``WINDOW_AVG(SUM([Sales])) + WINDOW_STDEV(SUM([Sales])) * [Param]`` or ``INDEX()/SIZE()``
@@ -784,6 +785,10 @@ class _Parser:
         if self._is_kw("NOT"):
             self._next()
             operand = self._expect_bool(self._not())
+            if self.null_safe_comparisons:
+                expr_s = operand[0].strip()
+                if not (expr_s.startswith("ISBLANK(") or expr_s.startswith("EXACT(")):
+                    raise _CalcError("NOT over nullable comparison in bucket condition")
             return (f"NOT({operand[0]})", "bool")
         return self._cmp()
 
@@ -812,6 +817,14 @@ class _Parser:
                 if v == "<>":
                     return (f"NOT(EXACT({left[0]}, {right[0]}))", "bool")
                 raise _CalcError("ordered text comparison is case-sensitive in Tableau; no faithful DAX form")
+            if self.null_safe_comparisons:
+                # Tableau SQL three-valued logic treats NULL <op> x as UNKNOWN (falsy in IF),
+                # whereas DAX coerces BLANK() to 0 (making BLANK() >= 0 and BLANK() <= 10 TRUE).
+                # Guard non-literal operands with NOT ISBLANK(...) so blanks fall cleanly to ELSE.
+                guards = [f"NOT ISBLANK({x})" for x in dict.fromkeys((left[0], right[0]))
+                          if not _is_dax_scalar_literal(x)]
+                if guards:
+                    return (f"({' && '.join(guards)} && {left[0]} {v} {right[0]})", "bool")
             return (self._null_propagating_binary(left[0], v, right[0]), "bool")
         return left
 
@@ -2800,9 +2813,180 @@ def translate_tableau_calc_to_column_dax(formula, resolver, known_tables=None, c
     return dax, reason, tables_used
 
 
+_DAX_SCALAR_LITERAL_RE = re.compile(
+    r"^(?:-?(?:\d+\.?\d*|\.\d+)|TRUE\(\)|FALSE\(\)|DATE\(\d+,\s*\d+,\s*\d+\)|\"(?:[^\"]|\"\")*\")$"
+)
+
+
+def _is_dax_scalar_literal(expr):
+    return bool(_DAX_SCALAR_LITERAL_RE.match((expr or "").strip()))
+
+
+def extract_literal_string_buckets(formula):
+    """Return the ordered distinct string labels of a branching literal-bucket calc, or ``None``.
+
+    Recognizes top-level ``IF ... THEN "A" [ELSEIF ... THEN "B"] [ELSE "C"] END``, 3-arg
+    ``IIF(cond, "A", "B")``, and ``CASE ... WHEN ... THEN "A" ... [ELSE "C"] END`` (including
+    nested branching where every leaf returns a non-empty string literal). Returns ``None``
+    (fail-closed) if any branch returns a non-literal expression (e.g. a field or string
+    concatenation), if fewer than 2 distinct labels exist, or if parsing encounters trailing
+    tokens. Used by the parameter-driven dynamic bucket table emitter.
+    """
+    try:
+        toks = _tokenize((formula or "").strip())
+    except _CalcError:
+        return None
+    if not toks:
+        return None
+
+    def _kw(i, word):
+        return i < len(toks) and toks[i][0] == "id" and toks[i][1].upper() == word
+
+    def _skip_expr_until(i, stop_kws=(), stop_ops=()):
+        """Advance past an arbitrary condition/value expression at nesting depth 0."""
+        paren = brace = block = 0
+        start = i
+        while i < len(toks):
+            k, v = toks[i]
+            u = v.upper() if k == "id" else ""
+            if paren == 0 and brace == 0 and block == 0:
+                if k == "id" and u in stop_kws:
+                    return i if i > start else -1
+                if k == "op" and v in stop_ops:
+                    return i if i > start else -1
+            if k == "op" and v == "(":
+                paren += 1
+            elif k == "op" and v == ")":
+                if paren == 0:
+                    return -1
+                paren -= 1
+            elif k == "op" and v == "{":
+                brace += 1
+            elif k == "op" and v == "}":
+                if brace == 0:
+                    return -1
+                brace -= 1
+            elif k == "id" and u in ("IF", "CASE"):
+                block += 1
+            elif k == "id" and u == "END":
+                if block == 0:
+                    return -1
+                block -= 1
+            i += 1
+        return -1
+
+    def _parse_leaf(i, labels):
+        if i >= len(toks):
+            return -1
+        if toks[i] == ("op", "("):
+            j = _parse_leaf(i + 1, labels)
+            if j < 0 or j >= len(toks) or toks[j] != ("op", ")"):
+                return -1
+            return j + 1
+        if toks[i][0] == "str":
+            val = toks[i][1]
+            if not val or not val.strip():
+                return -1
+            labels.append(val)
+            return i + 1
+        if _kw(i, "IF") or _kw(i, "IIF") or _kw(i, "CASE"):
+            return _parse_branch(i, labels)
+        return -1
+
+    def _parse_branch(i, labels):
+        if _kw(i, "IF"):
+            i = _skip_expr_until(i + 1, stop_kws=("THEN",))
+            if i < 0 or not _kw(i, "THEN"):
+                return -1
+            i = _parse_leaf(i + 1, labels)
+            if i < 0:
+                return -1
+            while _kw(i, "ELSEIF"):
+                i = _skip_expr_until(i + 1, stop_kws=("THEN",))
+                if i < 0 or not _kw(i, "THEN"):
+                    return -1
+                i = _parse_leaf(i + 1, labels)
+                if i < 0:
+                    return -1
+            if _kw(i, "ELSE"):
+                i = _parse_leaf(i + 1, labels)
+                if i < 0:
+                    return -1
+            if not _kw(i, "END"):
+                return -1
+            return i + 1
+        if _kw(i, "IIF"):
+            if i + 1 >= len(toks) or toks[i + 1] != ("op", "("):
+                return -1
+            i = _skip_expr_until(i + 2, stop_ops=(",",))
+            if i < 0 or toks[i] != ("op", ","):
+                return -1
+            i = _parse_leaf(i + 1, labels)
+            if i < 0 or i >= len(toks) or toks[i] != ("op", ","):
+                return -1
+            i = _parse_leaf(i + 1, labels)
+            if i < 0 or i >= len(toks) or toks[i] != ("op", ")"):
+                return -1
+            return i + 1
+        if _kw(i, "CASE"):
+            i += 1
+            if not _kw(i, "WHEN"):
+                i = _skip_expr_until(i, stop_kws=("WHEN",))
+                if i < 0:
+                    return -1
+            whens = 0
+            while _kw(i, "WHEN"):
+                whens += 1
+                i = _skip_expr_until(i + 1, stop_kws=("THEN",))
+                if i < 0 or not _kw(i, "THEN"):
+                    return -1
+                i = _parse_leaf(i + 1, labels)
+                if i < 0:
+                    return -1
+            if whens == 0:
+                return -1
+            if _kw(i, "ELSE"):
+                i = _parse_leaf(i + 1, labels)
+                if i < 0:
+                    return -1
+            if not _kw(i, "END"):
+                return -1
+            return i + 1
+        return -1
+
+    # Strip optional outer parens around the top-level branching expression.
+    start, end = 0, len(toks)
+    while start < end and toks[start] == ("op", "(") and toks[end - 1] == ("op", ")"):
+        # Verify the opening paren matches the closing paren at end - 1.
+        depth = 0
+        matched = True
+        for k in range(start, end - 1):
+            if toks[k] == ("op", "("):
+                depth += 1
+            elif toks[k] == ("op", ")"):
+                depth -= 1
+                if depth == 0:
+                    matched = False
+                    break
+        if not matched:
+            break
+        start += 1
+        end -= 1
+    toks = toks[start:end]
+    if not toks or not (_kw(0, "IF") or _kw(0, "IIF") or _kw(0, "CASE")):
+        return None
+    raw_labels = []
+    pos = _parse_branch(0, raw_labels)
+    if pos != len(toks):
+        return None
+    deduped = list(dict.fromkeys(raw_labels))
+    return deduped if len(deduped) >= 2 else None
+
+
 def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=None,
                                                column_refs=None, relationships=None,
-                                               param_resolver=None, inline_calcs=None):
+                                               param_resolver=None, inline_calcs=None,
+                                               null_safe_comparisons=False):
     """Like ``translate_tableau_calc_to_column_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -2848,7 +3032,8 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
         adj = build_table_adjacency(relationships) if relationships else None
         dax, dtype = _Parser(toks, resolver, tables_used, mode="column",
                              known_tables=known_tables, related_tables=adj,
-                             param_resolver=param_resolver, inline_calcs=inline_calcs).parse()
+                             param_resolver=param_resolver, inline_calcs=inline_calcs,
+                             null_safe_comparisons=null_safe_comparisons).parse()
         if len(tables_used) > 1:
             # Cross-table row-level calc. Try to materialize it as ONE calculated column on a single
             # home table by rewriting each foreign field as a LOOKUPVALUE (a faithful single-valued
@@ -2865,7 +3050,8 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
                                            related_tables=adj,
                                            related_wrap=related_wrap,
                                            param_resolver=param_resolver,
-                                           inline_calcs=inline_calcs).parse()
+                                           inline_calcs=inline_calcs,
+                                           null_safe_comparisons=null_safe_comparisons).parse()
                 except _CalcError:
                     dax2 = None
                 if dax2 is not None and tables2 == {home} and not validate_dax(dax2):

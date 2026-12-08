@@ -2953,3 +2953,60 @@ def test_dispatcher_shape_gate_tolerates_nested_end_bearing_branches():
     assert dax.startswith("SWITCH([Metric Value], 1, IF(")
     assert "[Unmigrated]" in dax
     assert [b["branch"] for b in detail["blank"]] == ["2"]
+
+
+# -- Parameter-dependent literal bucket dimensions (extract_literal_string_buckets + null-safe) -----
+from calc_to_dax import extract_literal_string_buckets  # noqa: E402
+
+
+def test_extract_literal_string_buckets_accepts_if_iif_case_and_rejects_dynamic_outputs():
+    assert extract_literal_string_buckets(
+        'IF [Score] >= [Parameters].[Goal] THEN "Above or at Goal" ELSE "Below Goal" END'
+    ) == ["Above or at Goal", "Below Goal"]
+    assert extract_literal_string_buckets(
+        'IF [Score] >= [Parameters].[High] THEN "High" '
+        'ELSEIF [Score] >= [Parameters].[Mid] THEN "Mid" ELSE "Low" END'
+    ) == ["High", "Mid", "Low"]
+    assert extract_literal_string_buckets(
+        'IIF([Days] <= [Parameters].[Goal], "On Time", "Late")'
+    ) == ["On Time", "Late"]
+    assert extract_literal_string_buckets(
+        'CASE WHEN [Score] > [Parameters].[Goal] THEN "Above" '
+        'WHEN [Score] = [Parameters].[Goal] THEN "At" ELSE "Below" END'
+    ) == ["Above", "At", "Below"]
+    # Dynamic branch outputs, string concatenation, single-label, and booleans fail closed.
+    assert extract_literal_string_buckets(
+        'IF [Set 1] THEN [Customer Name] ELSE "Other" END'
+    ) is None
+    assert extract_literal_string_buckets(
+        'IF [Score] >= [Parameters].[Goal] THEN "Top " + STR([Parameters].[Goal]) ELSE "Low" END'
+    ) is None
+    assert extract_literal_string_buckets(
+        'IF [Score] >= [Parameters].[Goal] THEN "Same" ELSE "Same" END'
+    ) is None
+    assert extract_literal_string_buckets('[Parameters].[P] = "Map"') is None
+
+
+def test_null_safe_comparisons_guards_non_literal_operands_in_column_mode():
+    fields = {"Score": ("Assessments", "Score", "double")}
+    pres = lambda n: ("[Goal Value]", "number") if "goal" in (n or "").lower() else None
+    dax, reason, tables, dtype = translate_tableau_calc_to_column_dax_typed(
+        'IF [Score] >= [Parameters].[Goal] THEN "Above" ELSE "Below" END',
+        fields.get, param_resolver=pres, null_safe_comparisons=True,
+    )
+    assert reason == "ok" and tables == {"Assessments"} and dtype == "text"
+    assert "NOT ISBLANK('Assessments'[Score])" in dax
+    assert "NOT ISBLANK([Goal Value])" in dax
+    assert "'Assessments'[Score] >= [Goal Value]" in dax
+    # Explicit NOT ISNULL(...) remains allowed; NOT over a bare numeric comparison fails closed.
+    dax_ok, reason_ok, _, _ = translate_tableau_calc_to_column_dax_typed(
+        'IF NOT ISNULL([Score]) AND [Score] <= [Parameters].[Goal] THEN "Met" ELSE "Miss" END',
+        fields.get, param_resolver=pres, null_safe_comparisons=True,
+    )
+    assert dax_ok is not None and reason_ok == "ok"
+    dax_bad, _, _, _ = translate_tableau_calc_to_column_dax_typed(
+        'IF NOT ([Score] >= [Parameters].[Goal]) THEN "Below" ELSE "Above" END',
+        fields.get, param_resolver=pres, null_safe_comparisons=True,
+    )
+    assert dax_bad is None
+

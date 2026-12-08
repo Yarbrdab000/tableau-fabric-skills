@@ -2109,48 +2109,94 @@ def _recheck_openability_after_wrap(res_report, wrapped_model_parts):
     res_report["openability_selfcheck"] = merged
 
 
+def _visual_param_buckets(visual_json, bucket_by_col):
+    """Return ordered unique ``param_buckets`` specs referenced by this visual's query or filters."""
+    if not (isinstance(visual_json, dict) and bucket_by_col):
+        return []
+    found = []
+    seen = set()
+
+    def _check_col(field):
+        if not isinstance(field, dict):
+            return
+        col = field.get("Column")
+        if not isinstance(col, dict):
+            return
+        ent = ((col.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
+        prop = col.get("Property")
+        if not (ent and prop):
+            return
+        spec = bucket_by_col.get((ent.lower(), prop.lower()))
+        if spec is not None:
+            key = (spec["table"].lower(), spec["column"].lower())
+            if key not in seen:
+                seen.add(key)
+                found.append(spec)
+
+    vis = visual_json.get("visual") or {}
+    qs = ((vis.get("query") or {}).get("queryState")) or {}
+    for role_spec in qs.values():
+        if not isinstance(role_spec, dict):
+            continue
+        for proj in (role_spec.get("projections") or []):
+            _check_col((proj or {}).get("field"))
+    for fc in ((visual_json.get("filterConfig") or {}).get("filters") or []):
+        if isinstance(fc, dict):
+            _check_col(fc.get("field"))
+    return found
+
+
 def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res_report):
     """Rewrite affected visuals onto wrapped measures and append those measures to ``_Measures``.
 
-    A Tableau boolean calc filter pinned ``member='true'`` is a ROW-level keep. The earlier
-    ``filter_bindings`` seam carried it into PBIR as a visual-level keep-flag measure filter
-    (``[Flag] == 1``), but that is evaluated at the VISUAL GROUP grain and is vacuously true on
-    ungrouped cards. The faithful shape is a model-side wrapper:
+    Handles two model-confirmed row-level visual wrappers:
+      1. Tableau boolean calc filters pinned ``member='true'`` (``res_report["filter_bindings"]``
+         with ``row_filter``), rewritten to ``CALCULATE(<base>, FILTER('<table>', <predicate>))``.
+      2. Parameter-dependent dynamic bucket dimensions (``res_report["param_buckets"]``), where a
+         disconnected bucket table sits on a visual axis/series/filter and every measure projected
+         on that visual is wrapped with ``FILTER('<source_table>', NOT ISFILTERED(<bucket>) ||
+         (<bucket_dax>) IN VALUES(<bucket>))`` (combined into one ``FILTER`` per table when a
+         row-predicate filter also targets the same table).
 
-        ``CALCULATE(<existing projection>, FILTER('<table>', <row predicate>))``
-
-    This pass consumes only model-confirmed ``row_filter`` metadata in ``report["filter_bindings"]``
-    plus the viz stage's own ``candidate_records`` (worksheet -> visual mapping). It rewrites a
-    visual ONLY when every measure/aggregation projection on that visual can be wrapped; otherwise it
-    leaves the current build untouched (fail-closed). The superseded flag filter containers are
+    Fail-closed: a visual is rewritten ONLY when every measure/aggregation projection on that
+    visual can be wrapped; otherwise it is left untouched. Superseded flag filter containers are
     removed from that visual's ``filterConfig`` only on success.
     """
     fb = (res_report or {}).get("filter_bindings")
     records = (result or {}).get("candidate_records")
-    if not (isinstance(fb, dict) and isinstance(records, list)
-            and isinstance(report_parts, dict) and isinstance(model_parts, dict)):
+    raw_buckets = (res_report or {}).get("param_buckets")
+    if not (isinstance(report_parts, dict) and isinstance(model_parts, dict)):
         return report_parts, model_parts, []
     ws_bindings = {}
-    for token, spec in fb.items():
-        if not isinstance(spec, dict):
-            continue
-        row_filter = spec.get("row_filter") if isinstance(spec.get("row_filter"), dict) else None
-        status = (spec.get("status") or "").lower()
-        visuals = list(spec.get("visuals") or [])
-        if status not in ("translated", "assisted-approved") or not row_filter or not visuals:
-            continue
-        table = row_filter.get("table")
-        pred = row_filter.get("predicate_dax")
-        if not table or not pred:
-            continue
-        for ws in visuals:
-            ws_bindings.setdefault(ws, []).append({
-                "token": token,
-                "flag_measure": spec.get("measure_name") or spec.get("measure"),
-                "table": table,
-                "predicate_dax": pred,
-            })
-    if not ws_bindings:
+    if isinstance(fb, dict):
+        for token, spec in fb.items():
+            if not isinstance(spec, dict):
+                continue
+            row_filter = spec.get("row_filter") if isinstance(spec.get("row_filter"), dict) else None
+            status = (spec.get("status") or "").lower()
+            visuals = list(spec.get("visuals") or [])
+            if status not in ("translated", "assisted-approved") or not row_filter or not visuals:
+                continue
+            table = row_filter.get("table")
+            pred = row_filter.get("predicate_dax")
+            if not table or not pred:
+                continue
+            for ws in visuals:
+                ws_bindings.setdefault(ws, []).append({
+                    "token": token,
+                    "flag_measure": spec.get("measure_name") or spec.get("measure"),
+                    "table": table,
+                    "predicate_dax": pred,
+                })
+    bucket_by_col = {}
+    if isinstance(raw_buckets, list):
+        for b in raw_buckets:
+            if not isinstance(b, dict):
+                continue
+            bt, bc, st, bd = b.get("table"), b.get("column"), b.get("source_table"), b.get("bucket_dax")
+            if bt and bc and st and bd:
+                bucket_by_col[(bt.lower(), bc.lower())] = b
+    if not ws_bindings and not bucket_by_col:
         return report_parts, model_parts, []
     measures_tmdl = model_parts.get("definition/tables/_Measures.tmdl")
     if not isinstance(measures_tmdl, str):
@@ -2183,18 +2229,33 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
     wrap_cache = {}
     wrapped = []
 
-    for rec in records:
+    # Preserve exact candidate_records iteration order first, then inspect any remaining visuals
+    # (e.g. standalone worksheet pages or trellis bands) when param_buckets are present.
+    work_items = []
+    seen_vis = set()
+    for rec in (records if isinstance(records, list) else []):
         if not isinstance(rec, dict):
             continue
-        ws_name = rec.get("worksheet")
-        specs = ws_bindings.get(ws_name)
         vis_name = rec.get("visual")
-        path = visual_paths.get(vis_name)
-        if not specs or not vis_name or not path:
+        if vis_name and vis_name in visual_paths and vis_name not in seen_vis:
+            seen_vis.add(vis_name)
+            work_items.append((rec.get("worksheet"), vis_name, visual_paths[vis_name]))
+    if bucket_by_col:
+        for vis_name in sorted(visual_paths):
+            if vis_name not in seen_vis:
+                seen_vis.add(vis_name)
+                work_items.append((None, vis_name, visual_paths[vis_name]))
+
+    for ws_name, vis_name, path in work_items:
+        specs = ws_bindings.get(ws_name) if ws_name else None
+        if not specs and not bucket_by_col:
             continue
         try:
             j = json.loads(out_report[path])
         except (TypeError, ValueError):
+            continue
+        active_buckets = _visual_param_buckets(j, bucket_by_col) if bucket_by_col else []
+        if not specs and not active_buckets:
             continue
         vis = j.get("visual") or {}
         qs = ((vis.get("query") or {}).get("queryState")) or {}
@@ -2202,10 +2263,24 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                          for role in qs.values()):
             continue
 
-        row_filters = sorted(
-            [{"table": s["table"], "predicate_dax": s["predicate_dax"]} for s in specs],
-            key=lambda s: (s["table"], s["predicate_dax"]),
-        )
+        if active_buckets:
+            by_table = {}
+            for s in (specs or []):
+                by_table.setdefault(s["table"], []).append(s["predicate_dax"])
+            for b in active_buckets:
+                bref = f"{_dax_table_ref(b['table'])}[{b['column'].replace(']', ']]')}]"
+                bpred = f"NOT ISFILTERED({bref}) || ({b['bucket_dax']}) IN VALUES({bref})"
+                by_table.setdefault(b["source_table"], []).append(bpred)
+            row_filters = []
+            for tbl in sorted(by_table):
+                preds = list(dict.fromkeys(by_table[tbl]))
+                combined = preds[0] if len(preds) == 1 else " && ".join(f"({p})" for p in preds)
+                row_filters.append({"table": tbl, "predicate_dax": combined})
+        else:
+            row_filters = sorted(
+                [{"table": s["table"], "predicate_dax": s["predicate_dax"]} for s in specs],
+                key=lambda s: (s["table"], s["predicate_dax"]),
+            )
         pending = []
         failed = False
         for role_spec in qs.values():
@@ -2232,7 +2307,10 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
         for proj, key, base_dax in pending:
             wrap = wrap_cache.get(key)
             if wrap is None:
-                srcs = sorted({s.get("token") for s in specs if s.get("token")})
+                srcs = sorted(
+                    {s.get("token") for s in (specs or []) if s.get("token")}
+                    | {b.get("calc_name") for b in active_buckets if b.get("calc_name")}
+                )
                 name = _wrapper_measure_name(proj, row_filters, reserved_lower)
                 filters = ", ".join(
                     f"FILTER({_dax_table_ref(rf['table'])}, {rf['predicate_dax']})"
@@ -2242,11 +2320,15 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                 # The Tableau filter(s) this wrapper stands for travel in the measure's OWN
                 # provenance annotation rather than in its name: an author inspecting the model can
                 # see exactly what narrowed the number, while the page keeps a short, legible label.
+                tby = (
+                    "deterministic (dynamic parameter-bucket visual wrapper)"
+                    if active_buckets else "deterministic (row-predicate visual wrapper)"
+                )
                 block = _tg.generate_measure_tmdl(
                     name,
                     "filtered by %s" % ", ".join(srcs) if srcs else "",
                     dax,
-                    translated_by="deterministic (row-predicate visual wrapper)",
+                    translated_by=tby,
                     format_string=_inherited_format_string(proj.get("field"), format_index))
                 wrap = {"name": name, "block": block, "dax": dax}
                 wrap_cache[key] = wrap
@@ -2260,7 +2342,7 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
 
         new_fc, removed = _strip_flag_measure_filters(
             j.get("filterConfig"),
-            {s.get("flag_measure") for s in specs if s.get("flag_measure")},
+            {s.get("flag_measure") for s in (specs or []) if s.get("flag_measure")},
         )
         if removed:
             if new_fc is None:

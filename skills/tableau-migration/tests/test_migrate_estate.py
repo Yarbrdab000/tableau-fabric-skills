@@ -5222,3 +5222,86 @@ def test_a_workbook_with_no_declared_blend_reports_nothing():
     assert me._workbook_blend_links("<workbook version='18.1'/>") == []
     assert me._blend_link_warnings("<workbook version='18.1'/>", _BLEND_REPORT) == []
     assert me._workbook_blend_links("<not xml") == []
+
+
+def test_apply_row_predicate_wraps_param_bucket_visual_and_merges_same_table_filter():
+    # Both bucket-only visuals (no filter_bindings) and visuals combining a row_filter +
+    # param_bucket on the same source table must wrap their projected measures with
+    # NOT ISFILTERED(...) || (<bucket_dax>) IN VALUES(...) and preserve base formatString.
+    vis_json = {
+        "name": "vis-eff",
+        "visual": {
+            "visualType": "barChart",
+            "query": {
+                "queryState": {
+                    "Category": {"projections": [{"field": {"Column": {
+                        "Expression": {"SourceRef": {"Entity": "Services"}}, "Property": "Name"}}}]},
+                    "Series": {"projections": [{"field": {"Column": {
+                        "Expression": {"SourceRef": {"Entity": "Goal Bucket"}},
+                        "Property": "Goal Bucket"}}}]},
+                    "Y": {"projections": [{
+                        "field": {"Aggregation": {
+                            "Expression": {"Column": {
+                                "Expression": {"SourceRef": {"Entity": "Deliveries"}},
+                                "Property": "Quantity"}},
+                            "Function": 1}},
+                        "nativeQueryRef": "Avg of Quantity",
+                    }]},
+                }
+            },
+        },
+    }
+    vis_path = "definition/pages/p1/visuals/vis-eff/visual.json"
+    report_parts = {vis_path: json.dumps(vis_json)}
+    model_parts = {
+        "definition/tables/_Measures.tmdl": (
+            "table _Measures\n\tpartition _Measures = calculated\n\t\tmode: import\n"
+            "\t\tsource = { BLANK() }\n"
+        ),
+        "definition/tables/Deliveries.tmdl": (
+            "table Deliveries\n\tcolumn Quantity\n\t\tdataType: double\n\t\tformatString: #,0.00\n"
+        ),
+    }
+    bucket_dax = (
+        "IF((NOT ISBLANK('Assessments'[Score]) && 'Assessments'[Score] >= [Goal Value]), "
+        '"Above", "Below")'
+    )
+    res_report = {
+        "filter_bindings": {
+            "Date Range": {
+                "status": "translated",
+                "measure_name": "Date Range",
+                "visuals": ["Service Efficacy"],
+                "row_filter": {
+                    "table": "Assessments",
+                    "predicate_dax": "'Assessments'[Dt] >= [Start Value]",
+                },
+            }
+        },
+        "param_buckets": [{
+            "calc_name": "Goal Bucket",
+            "table": "Goal Bucket",
+            "column": "Goal Bucket",
+            "source_table": "Assessments",
+            "bucket_dax": bucket_dax,
+        }],
+    }
+    result = {"candidate_records": [{"worksheet": "Service Efficacy", "visual": "vis-eff"}]}
+    out_r, out_m, wraps = me._apply_row_predicate_wrapped_measures(
+        report_parts, model_parts, result, res_report)
+    assert len(wraps) == 1
+    rewritten = json.loads(out_r[vis_path])
+    y_field = rewritten["visual"]["query"]["queryState"]["Y"]["projections"][0]["field"]
+    assert y_field["Measure"]["Expression"]["SourceRef"]["Entity"] == "_Measures"
+    meas_tmdl = out_m["definition/tables/_Measures.tmdl"]
+    assert "FILTER('Assessments', ('Assessments'[Dt] >= [Start Value]) && (NOT ISFILTERED('Goal Bucket'[Goal Bucket]) || (" in meas_tmdl
+    assert ") IN VALUES('Goal Bucket'[Goal Bucket])))" in meas_tmdl
+    assert "formatString: #,0.00" in meas_tmdl
+
+    # Bucket-only case (no filter_bindings at all) still wraps cleanly.
+    out_r2, out_m2, wraps2 = me._apply_row_predicate_wrapped_measures(
+        report_parts, model_parts, {"candidate_records": []},
+        {"param_buckets": res_report["param_buckets"]})
+    assert len(wraps2) == 1
+    assert "NOT ISFILTERED('Goal Bucket'[Goal Bucket])" in out_m2["definition/tables/_Measures.tmdl"]
+

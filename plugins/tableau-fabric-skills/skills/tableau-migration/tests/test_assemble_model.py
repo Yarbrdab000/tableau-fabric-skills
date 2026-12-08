@@ -3649,3 +3649,62 @@ def test_min_of_pure_parameter_measure_translates_ratio_calc():
     assert by_name["Quantity Difference vs Goal %"]["dax"] == "DIVIDE([Quantity vs Goal], [Service Goal])"
 
 
+def test_param_bucket_dimension_emits_disconnected_table_and_skips_blank_stub():
+    # A dimension calc comparing a field (or sibling calc column) against a numeric what-if
+    # parameter and returning literal bucket labels becomes a disconnected DATATABLE with
+    # author-ordered sortByColumn instead of a dead BLANK() calculated column stub.
+    tds = """<?xml version='1.0' encoding='utf-8'?>
+    <datasource name='Assessments' inline='true' version='18.1'>
+      <connection class='federated'>
+        <named-connections>
+          <named-connection caption='local' name='textscan.1'>
+            <connection class='textscan' directory='C:/data' filename='assess.csv' />
+          </named-connection>
+        </named-connections>
+        <relation connection='textscan.1' name='Assessments' table='[assess#csv]' type='table'>
+          <columns>
+            <column datatype='integer' name='Score' ordinal='0' />
+            <column datatype='real' name='Quantity' ordinal='1' />
+          </columns>
+        </relation>
+        <metadata-records>
+          <metadata-record class='column'>
+            <remote-name>Score</remote-name><local-name>[Score]</local-name>
+            <parent-name>[Assessments]</parent-name><local-type>integer</local-type>
+          </metadata-record>
+          <metadata-record class='column'>
+            <remote-name>Quantity</remote-name><local-name>[Quantity]</local-name>
+            <parent-name>[Assessments]</parent-name><local-type>real</local-type>
+          </metadata-record>
+        </metadata-records>
+      </connection>
+      <column caption='Goal Bucket' datatype='string' name='[Calc_Bucket]' role='dimension' type='nominal'>
+        <calculation class='tableau' formula='IF [Score] &gt;= [Parameters].[GoalP] THEN &quot;Above or at Goal&quot; ELSE &quot;Below Goal&quot; END' />
+      </column>
+    </datasource>"""
+    params = [{
+        "internal_name": "[GoalP]", "caption": "Total Score Goal",
+        "datatype": "integer", "domain": "any", "default": "100",
+        "format": None, "members": [], "aliases": {}, "range": None,
+    }]
+    out = am.migrate_tds_to_semantic_model(
+        tds, model_name="M", dim_calcs=am.extract_calcs(tds), parameters=params)
+    parts, rep = out["parts"], out["report"]
+    bkt_path = "definition/tables/Goal Bucket.tmdl"
+    assert bkt_path in parts
+    bkt_tmdl = parts[bkt_path]
+    assert 'DATATABLE("Value", STRING, "Order", INTEGER, {{"Above or at Goal", 0}, {"Below Goal", 1}})' in bkt_tmdl
+    assert "sortByColumn: 'Bucket Order'" in bkt_tmdl
+    assert "sourceColumn: [Value]" in bkt_tmdl
+    # No dead BLANK() stub column on the source table.
+    assert "Goal Bucket" not in parts["definition/tables/Assessments.tmdl"]
+    assert rep["openability_selfcheck"]["ok"] is True
+    assert not any(o.get("table") == "Goal Bucket" for o in (rep.get("orphan_tables") or []))
+    assert len(rep["param_buckets"]) == 1
+    assert rep["param_buckets"][0]["source_table"] == "Assessments"
+    assert "NOT ISBLANK('Assessments'[Score])" in rep["param_buckets"][0]["bucket_dax"]
+    assert rep["calc_column_coverage"]["summary"]["stub"] == 0
+    assert rep["calc_column_coverage"]["summary"]["translated"] == 1
+
+
+

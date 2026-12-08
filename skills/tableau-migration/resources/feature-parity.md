@@ -85,7 +85,12 @@ so the picker stays within the 1,000-row single-value cap); its range and increm
 **Parameter limitations** in `summary.md` and `parameter_warnings` in `report.json`. Authored
 increments are not silently coarsened. Parameters referenced only by worksheet reference-line
 annotations (`<reference-line value-column='[Parameters].[...]'>`) are also modeled and surfaced
-so goal controls and their dynamic reference lines remain wired. Date controls use a disconnected date column: contiguous daily parameters (unrestricted calendars
+so goal controls and their dynamic reference lines remain wired. Parameter-dependent categorical
+bucket dimensions (`IF`/`ELSEIF`/`IIF`/`CASE` over one table returning literal string labels, e.g.
+above/below a numeric goal parameter) emit a disconnected author-ordered `DATATABLE` bucket table
+and automatically wrap projected visual measures with SQL-null-safe `FILTER(..., NOT ISFILTERED(...)
+|| (<bucket_dax>) IN VALUES(...))` so chart series, colors, and values recompute live as the goal
+changes. Date controls use a disconnected date column: contiguous daily parameters (unrestricted calendars
 with data dates, step-1 daily ranges including 30+ year spans, and gap-free daily lists) emit
 independent Power BI native ``After`` / ``Before`` calendar pickers with ``IF(ISFILTERED(...),
 MIN/MAX(...), default)`` scalar readers when the authored control zone is wide enough (>=210px;
