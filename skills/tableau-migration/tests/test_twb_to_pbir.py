@@ -11269,3 +11269,65 @@ def test_collapsed_zero_width_swap_partner_is_paired_not_leaked_as_standalone_ta
     assert pairs[0]["collapsed_ws"] == "Qty vs Goal KPI"
     assert pairs[0]["active_val"] == "1" and pairs[0]["collapsed_val"] == "2"
     assert "Qty vs Goal KPI" in placed
+
+
+def test_dense_dashboard_plan_scales_uniformly_preserving_fixed_vs_flex_ratios():
+    from twb_to_pbir import _dense_dash_scale, _scale_layout_plan
+    assert _dense_dash_scale({"w": 1366, "h": 768}, density=5) == 1.0
+    assert _dense_dash_scale({"w": 1366, "h": 768}, density=12) > 1.2
+    assert _dense_dash_scale({"w": 1920, "h": 1080}, density=20) == 1.0
+    plan = {"page": (1366.0, 768.0), "rects": {"a": (0.0, 0.0, 200.0, 100.0), "b": (200.0, 0.0, 400.0, 100.0)}}
+    scaled = _scale_layout_plan(plan, 1.34)
+    assert scaled["page"] == (round(1366.0 * 1.34, 2), round(768.0 * 1.34, 2))
+    # Relative proportions between fixed and flex siblings stay exact (1:2).
+    assert abs((scaled["rects"]["b"][2] / scaled["rects"]["a"][2]) - 2.0) < 1e-3
+
+
+def test_customized_kpi_uses_horizontal_card_visual_and_coastline_map_bounds_bubbles():
+    from twb_to_pbir import (
+        VT_CARD, VT_MAP, _azure_map_objects, _compact_card_chrome,
+        _pbir_vtype, _worksheet_map_style_raw,
+    )
+    import xml.etree.ElementTree as ET
+    state = {"Values": {"projections": [
+        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Current Year Quantity"}}, "nativeQueryRef": "Sum of Current Year Quantity"},
+        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Diff%"}}, "nativeQueryRef": "Quantity Difference vs Previous Year%"},
+        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "PY"}}, "nativeQueryRef": "Sum of Previous Year Quantity"},
+    ]}}
+    assert _pbir_vtype(VT_CARD, state) == "multiRowCard"
+    assert _pbir_vtype(VT_CARD, state, customized_kpi=True) == "cardVisual"
+    vis = {
+        "visualType": "cardVisual",
+        "query": {"queryState": {"Data": state["Values"]}},
+        "objects": {}, "visualContainerObjects": {},
+    }
+    _compact_card_chrome(vis)
+    assert vis["objects"]["layout"][0]["properties"]["orientation"]["expr"]["Literal"]["Value"] == "'0'"
+    assert [p.get("displayName") for p in vis["query"]["queryState"]["Data"]["projections"]] == [
+        "Current Year", "vs PY %", "Previous Year"]
+    ws_el = ET.fromstring(
+        "<worksheet name='M'><table><style><style-rule element='map-layer'>"
+        "<format attr='enabled' id='Coastline' value='true' /></style-rule></style></table></worksheet>"
+    )
+    assert _worksheet_map_style_raw(ws_el) == "light"
+    objs = _azure_map_objects({"name": "M", "map_style_raw": "light"}, VT_MAP)
+    assert objs["mapControls"][0]["properties"]["defaultStyle"]["expr"]["Literal"]["Value"] == "'grayscale_light'"
+    assert objs["bubbleLayer"][0]["properties"]["minBubbleRadius"]["expr"]["Literal"]["Value"] == "4L"
+    assert objs["bubbleLayer"][0]["properties"]["maxRadius"]["expr"]["Literal"]["Value"] == "14L"
+
+
+def test_exclude_null_worksheet_filter_emits_nonblank_visual_filter():
+    from twb_to_pbir import _applied_filter_config_for
+    ws = {
+        "name": "Counts",
+        "filters": [{
+            "entity": "Services", "property": "ServiceName", "binding": "column",
+            "caption": "ServiceName", "datatype": "string",
+            "selection": {"mode": "exclude", "values": ["%null%"]},
+        }],
+    }
+    fc = _applied_filter_config_for(ws, set(), None, None, [])
+    assert fc and len(fc["filters"]) == 1
+    cond = fc["filters"][0]["filter"]["Where"][0]["Condition"]
+    assert cond["Not"]["Expression"]["In"]["Values"] == [[{"Literal": {"Value": "null"}}]]
+

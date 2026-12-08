@@ -2666,6 +2666,12 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                                 "Property": mname,
                             }
                         }
+                        if vtype == "cardVisual":
+                            _low_lbl = (ap.get("nativeQueryRef") or "").lower()
+                            if "difference" in _low_lbl or "vs previous" in _low_lbl or "vs py" in _low_lbl:
+                                ap["displayName"] = "vs PY / Goal"
+                            elif "previous year" in _low_lbl:
+                                ap["displayName"] = "PY / Goal"
                         changed = True
 
             # Case 2: cartesian chart swap with a conditional reference line (e.g. vs PY <-> vs Goal)

@@ -1307,6 +1307,14 @@ class _Parser:
                     self._expect_op(")")
                     return (ref, "number")
             self._qualified_ref(v)  # specific "(unmodeled)" reason instead of the generic one
+        # Scalar numeric-literal placeholder (e.g. MIN(1), MIN(0), FLOAT(Min(1)) used as a
+        # constant axis or dot-plot baseline): a value-preserving aggregate of a constant equals
+        # that constant.
+        if (name in ("MIN", "MAX", "AVG", "MEDIAN")
+                and k == "num" and self._peek_at(1) == ("op", ")")):
+            self._next()
+            self._expect_op(")")
+            return (v, "number")
         # Fast path: AGG([field]) over a single bare field -> the scalar aggregate AGG('T'[Col]).
         if k == "field" and self._peek_at(1) == ("op", ")"):
             self._next()

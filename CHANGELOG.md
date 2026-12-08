@@ -14,6 +14,28 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.398.0` -> `2.399.0`): uniform dense-dashboard breathing room, modern horizontal `cardVisual` KPI tiles, proportional bubble maps, trellis row alignment & labels, 1D strip dot plots, and exclude-null filters.**
+  Solve dense Tableau dashboards (`>= 9` zones/controls on `< 1600px` canvases) at Tableau's exact
+  authored pixel dimensions first so `fixed-size` and flex ratios stay 1:1, then uniformly scale
+  the solved plan (`page` and every rect) by `1.34x` under `FitToPage` (`_scale_layout_plan`),
+  giving slicers, labels, KPIs, and maps breathing room without distorting fixed-vs-flex
+  proportions. Upgrade customized Tableau multi-metric KPI BAN tiles (`custom_label_meta`, 2–4
+  measures) from deprecated scrolling `multiRowCard` to single-row horizontal `cardVisual`
+  (`orientation: '0'`, `16D`/`18D` callouts, `8D` labels, `labelDisplayUnits: 1D`, concise
+  `displayName`s) and make dynamic single-value header cards transparent and borderless. Suppress
+  unauthored default dashboard `categoryAxis` titles (`Name`, `Month`, `User`), set
+  `concatenateLabels: false` on multi-level `Category` axes, align horizontal measure-trellis bands
+  with matching title reservation + data labels (`labels.show: true` when any pane enables labels),
+  and widen horizontal caption-vs-slicer side-trimming so `Program Engagement Stage` aligns cleanly
+  with its sibling headers. Detect Tableau `Coastline = true` map-layer styles (`grayscale_light`)
+  and bound `azureMap.bubbleLayer` radius (`minBubbleRadius: 4L`, `maxRadius: 14L`) for crisp
+  proportional symbol maps; carry categorical `exclude ["%null%"]` worksheet filters into PBIR
+  non-blank filters; and translate scalar literal aggregates (`FLOAT(Min(1))`) + 1D horizontal
+  strip dot plots (`Distribution by Staff` on `Staff Capacity`). Verified live in Power BI Desktop
+  (`2.161.351.0`) with all 48 tables refreshed and persisted (`1028.1 KB` `cache.abf`) and across
+  the 34-workbook pinned corpus (`needs_review_total` `50 -> 49`, `visuals_warned` `119 -> 114`,
+  zero PBIR lint regressions).
+
 - **`tableau-migration` (skill `2.397.0` -> `2.398.0`): inactive `Month-Trunc` date-grain columns, grouped series clustered bars, non-null measure visual filters, and live parameter sheet-swap merging.**
   Materialize first-of-month `DATE(YEAR(...), MONTH(...), 1)` (`formatString: mmm yyyy`) calculated
   companion columns (`<col> (Month)`) for inactive/role-playing `dateTime` columns used with

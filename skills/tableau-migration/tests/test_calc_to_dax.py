@@ -3052,3 +3052,12 @@ def test_nullable_columns_guard_subtraction_against_blank_coercion():
     assert "NOT ISBLANK(AVERAGE('Assessments'[First]))" in dax
 
 
+def test_scalar_numeric_literal_agg_translates_constant_placeholder():
+    # Tableau 1D dot/strip plots wrap a constant baseline in MIN(1) / FLOAT(Min(1)).
+    dax, reason, tables, dtype = translate_tableau_calc_to_dax_typed(
+        "FLOAT(Min(1))", {}.get)
+    assert reason == "ok" and tables == set() and dtype == "number"
+    assert dax == "CONVERT(1, DOUBLE)"
+
+
+

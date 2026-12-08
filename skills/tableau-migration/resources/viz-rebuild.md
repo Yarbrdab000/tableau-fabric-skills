@@ -599,6 +599,14 @@ Cases that degrade to a warning instead of a visual/binding:
   leaking as orphaned standalone tabs; equal-slot KPI swaps and Goal-line chart swaps are merged
   in-place via synthesized `SWITCH([<Param> Value], ...)` measures and conditional
   `y1AxisReferenceLine` measures.
+- **Dense-dashboard breathing room & modern KPI tiles**: dense dashboards (`>= 9` zones/controls on
+  `< 1600px` canvases) solve at Tableau's authored pixel dimensions first so `fixed-size` and flex
+  ratios remain 1:1, then uniformly scale the solved plan (`1.34x`) under `FitToPage`. Customized
+  multi-metric Tableau KPI tiles emit as single-row horizontal `cardVisual`s (`orientation: '0'`,
+  compact callouts, concise `displayName`s) with zero scrollbars; `Coastline = true` symbol maps
+  default to `grayscale_light` with bounded `bubbleLayer` radii (`minBubbleRadius: 4L`,
+  `maxRadius: 14L`); and categorical `exclude ["%null%"]` filters carry through as PBIR non-blank
+  filters.
 - **Calculated field on an axis** (a measure where a category is required) → skipped.
 - **Empty worksheet**: a structurally bare sheet (no resolved fields and no raw pills on any
   shelf or encoding — a blank/text/image placeholder a dashboard uses for spacing or a title) is
