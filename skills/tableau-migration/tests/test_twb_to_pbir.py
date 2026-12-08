@@ -17,6 +17,7 @@ import geometry_audit
 from twb_to_pbir import (
     _row_count_column_target,
     _resolve_measure_values,
+    _resolve_slicer_visual_overlaps,
     _visual_json,
     MEASURES_TABLE,    PAGE_HEIGHT,
     PAGE_WIDTH,
@@ -6177,6 +6178,100 @@ def test_dashboard_scoped_filter_emits_nofilter_visual_interactions():
         "target": summary_id,
         "type": "NoFilter",
     }]
+
+
+def test_automatic_size_only_map_routes_to_bubble_map_not_choropleth():
+    # Tableau's Automatic mark over a geo Detail dimension with a Size measure and no Color shading
+    # measure renders a proportional symbol (bubble) map, not a filled choropleth.
+    enc = ("<encodings>"
+           "<size column='[federated.abc].[sum:Sales:qk]' />"
+           "<lod column='[federated.abc].[none:State:nk]' />"
+           "</encodings>")
+    ir = parse_twb(_workbook(_geo_ws("Sales Bubble Map", "Automatic", enc)))
+    assert ir["worksheets"][0]["visual_type"] == "map"
+    vis = list(_visual_parts(emit_pbir(ir)).values())[0]
+    assert vis["visual"]["visualType"] == "azureMap"
+    state = _query_state(vis)
+    assert "Size" in state
+    assert "referenceLayer" not in (vis["visual"].get("objects") or {})
+
+
+def test_multi_measure_dashboard_chart_hides_legend_when_no_legend_zone():
+    # A dual-axis multi-measure chart on a dashboard with no <zone type='color'> for it emits
+    # legend.show=false so Power BI's default multi-series legend does not consume compact charts.
+    inst2 = (
+        _INST
+        + "<column-instance column='[Profit]' derivation='Sum' name='[sum:Profit:qk]' "
+          "pivot='key' type='quantitative' />"
+    )
+    # Dual-axis overlaid pair (two measures on rows with fold='1' on the second pane).
+    ws = (
+        "<worksheet name='DualBar'><table><view>"
+        "<datasources><datasource caption='Orders' name='federated.abc' /></datasources>"
+        "<datasource-dependencies datasource='federated.abc'>"
+        + inst2
+        + "</datasource-dependencies><aggregation value='true' /></view>"
+        "<panes>"
+        "<pane><mark class='Bar' /></pane>"
+        "<pane y-axis-name='[federated.abc].[sum:Sales:qk]'><mark class='Bar' /></pane>"
+        "<pane y-axis-name='[federated.abc].[sum:Profit:qk]'><mark class='Bar' /></pane>"
+        "</panes>"
+        "<rows>([federated.abc].[sum:Sales:qk] + [federated.abc].[sum:Profit:qk])</rows>"
+        "<cols>[federated.abc].[none:Category:nk]</cols>"
+        "<style><style-rule element='axis'>"
+        "<format attr='dual-axis' value='true' />"
+        "</style-rule></style></table></worksheet>"
+    )
+    # Also exercise _legend_objects directly with a 2-measure Y state and no legend_zones.
+    from twb_to_pbir import _legend_objects
+    leg, fact = _legend_objects(
+        {"name": "DualBar", "encodings": {}, "visual_type": "column"},
+        {"x": 0, "y": 0, "w": 50000, "h": 50000},
+        [],
+        "column",
+        state={"Y": {"projections": [{"queryRef": "A"}, {"queryRef": "B"}]}},
+    )
+    assert leg == [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}]
+    assert fact == {"kind": "legend", "status": "hidden"}
+
+
+def test_dummy_spacer_kpi_card_and_slicer_overlap_nudge():
+    # A KPI worksheet whose only row/detail pills are constant spacers (" " or TRUE/FALSE)
+    # classifies as VT_CARD with numeric measures ordered headline-first from customized-label,
+    # and _resolve_slicer_visual_overlaps eliminates small slicer bottom intrusions cleanly.
+    deps = (
+        _INST
+        + "<column caption='Spacer' datatype='string' name='[Calc_Sp]' role='dimension' type='nominal'>"
+          "<calculation class='tableau' formula='&quot; &quot;' /></column>"
+        + "<column-instance column='[Calc_Sp]' derivation='None' name='[none:Calc_Sp:nk]' pivot='key' type='nominal' />"
+        + "<column-instance column='[Profit]' derivation='Sum' name='[sum:Profit:qk]' pivot='key' type='quantitative' />"
+    )
+    enc = ("<encodings>"
+           "<text column='[federated.abc].[sum:Profit:qk]' />"
+           "<text column='[federated.abc].[sum:Sales:qk]' />"
+           "</encodings>"
+           "<customized-label><formatted-text>"
+           "<run bold='true' fontsize='12'>Total Sales</run>"
+           "<run fontsize='24'>&lt;[federated.abc].[sum:Sales:qk]&gt;</run>"
+           "<run>&lt;[federated.abc].[sum:Profit:qk]&gt;</run>"
+           "</formatted-text></customized-label>")
+    ws = _worksheet("KPI", "Automatic", rows="[federated.abc].[none:Calc_Sp:nk]", cols="",
+                    deps_extra=deps, pane_extra=enc)
+    ir = parse_twb(_workbook(ws))
+    assert ir["worksheets"][0]["visual_type"] == "card"
+    assert ir["worksheets"][0]["card_label_title"] == "Total Sales"
+    vis = list(_visual_parts(emit_pbir(ir)).values())[0]
+    assert vis["visual"]["visualType"] == "multiRowCard"
+    refs = [p["queryRef"] for p in _query_state(vis)["Values"]["projections"]]
+    assert refs == ["Sum(Orders.Sales_Amount)", "Sum(Orders.Profit)"]
+
+    # Slicer overlap nudge clears a 4px intrusion cleanly while keeping the chart's bottom edge fixed.
+    slicer = {"visual": {"visualType": "slicer"}, "position": {"x": 460.0, "y": 281.0, "width": 138.0, "height": 57.0}}
+    chart = {"visual": {"visualType": "clusteredColumnChart"}, "position": {"x": 460.0, "y": 334.0, "width": 267.0, "height": 136.0}}
+    _resolve_slicer_visual_overlaps([slicer, chart])
+    assert chart["position"]["y"] == 340.0
+    assert chart["position"]["height"] == 130.0
+
 
 
 def test_mixed_constant_and_computed_reference_lines():

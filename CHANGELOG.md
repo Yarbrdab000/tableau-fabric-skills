@@ -14,6 +14,25 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.396.0` -> `2.397.0`): proportional bubble maps, multi-measure legend suppression, KPI & dynamic header cards, `sortDefinition` wrap sync, and layout polish.**
+  Route `Automatic`-mark geographic maps carrying a `Size` measure and no `Color` shading measure to
+  proportional symbol/bubble `azureMap` (`VT_MAP`) instead of filled choropleths (fixing `Quantity by
+  Location` and `Avg. Total Score by State`). Suppress Power BI's default multi-series legend on
+  dashboard cartesian charts (including dual-axis measure-trellis bands) when Tableau has no legend
+  zone for that worksheet, hide axis titles (`showAxisTitle: false`) on hidden measure-trellis axes,
+  and strip trailing standalone `_` spacer lines from resolved dynamic titles (`By Owner`). Filter
+  dummy constant-literal spacer/highlight-killer fields (`" "`, `TRUE`/`FALSE`) during KPI card
+  classification so Tableau `<customized-label>` BAN tiles emit `cardVisual`/`multiRowCard` ordered
+  headline-first without blank arrow rows (fixing `Clients per Staff`, `Avg. Days Since Participation`,
+  and `Service Delivery` KPIs), preserve percentage model `formatString` on KPI title cards instead of
+  stamping `#,0` (`% of Case Plan Goals Complete`), and emit single-value dynamic header worksheets as
+  compact `cardVisual` headers instead of cropped `tableEx` tables. Synchronize `visual.query.sortDefinition`
+  when `_apply_row_predicate_wrapped_measures` wraps a sort-by projection (restoring live `Sort By Staff
+  Capacity`), set `active: true` on multi-level discrete `Category` projections on bar/column charts,
+  clear slicer-to-chart vertical overlaps and horizontal slicer-to-caption clips (keeping `Program
+  Engagement Stage` aligned with its sibling headers), and tighten compact textbox padding to prevent
+  bold section-header scrollbars.
+
 - **`tableau-migration` (skill `2.395.0` -> `2.396.0`): star-schema zero-inflation guards, scoped slicer interactions, `STR()` / parent-grain `FIXED` columns, and nullable-column subtraction.**
   Guard star-schema top-level `COALESCE(..., 0)` measures with `IF(NOT ISEMPTY('<fact>'), ...)` when
   their driving table participates in relationships, eliminating thousands of phantom zero rows on

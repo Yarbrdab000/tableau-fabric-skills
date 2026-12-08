@@ -5305,3 +5305,54 @@ def test_apply_row_predicate_wraps_param_bucket_visual_and_merges_same_table_fil
     assert len(wraps2) == 1
     assert "NOT ISFILTERED('Goal Bucket'[Goal Bucket])" in out_m2["definition/tables/_Measures.tmdl"]
 
+
+def test_apply_row_predicate_updates_sort_definition_to_wrapped_measure():
+    # Regression (Staff Capacity Sort By): wrapping Tooltips[0] from 'Sort By' -> 'Sort By (filtered)'
+    # must also update visual.query.sortDefinition.sort[].field to the wrapped measure, otherwise
+    # sortDefinition dangles and Power BI silently falls back to alphabetical order.
+    sort_field = {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sort By"}}
+    vis_json = {
+        "name": "vis-staff",
+        "visual": {
+            "visualType": "clusteredBarChart",
+            "query": {
+                "queryState": {
+                    "Category": {"projections": [{"field": {"Column": {
+                        "Expression": {"SourceRef": {"Entity": "User"}}, "Property": "Name"}}}]},
+                    "Y": {"projections": [{"field": {"Measure": {
+                        "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                        "Property": "Count of Engagements"}}, "nativeQueryRef": "Count of Engagements"}]},
+                    "Tooltips": {"projections": [{"field": dict(sort_field), "nativeQueryRef": "Sort By"}]},
+                },
+                "sortDefinition": {
+                    "sort": [{"field": dict(sort_field), "direction": "Descending"}],
+                    "isDefaultSort": False,
+                },
+            },
+        },
+    }
+    vp = "definition/pages/p1/visuals/vis-staff/visual.json"
+    model_parts = {
+        "definition/tables/_Measures.tmdl": (
+            "table _Measures\n\tmeasure 'Count of Engagements' = COUNTROWS('PE')\n"
+            "\tmeasure 'Sort By' = [Count of Engagements]\n"
+            "\tpartition _Measures = calculated\n\t\tmode: import\n\t\tsource = { BLANK() }\n"
+        ),
+    }
+    res_report = {"filter_bindings": {"Date FIlter": {
+        "status": "translated", "measure_name": "Date FIlter",
+        "visuals": ["Engagements by Dimension"],
+        "row_filter": {"table": "PE", "predicate_dax": "'PE'[StartDate] >= [Start Date Value]"},
+    }}}
+    out_r, _out_m, wraps = me._apply_row_predicate_wrapped_measures(
+        {vp: json.dumps(vis_json)}, model_parts,
+        {"candidate_records": [{"worksheet": "Engagements by Dimension", "visual": "vis-staff"}]},
+        res_report)
+    assert len(wraps) == 1
+    rewritten = json.loads(out_r[vp])
+    tt_field = rewritten["visual"]["query"]["queryState"]["Tooltips"]["projections"][0]["field"]
+    sd_field = rewritten["visual"]["query"]["sortDefinition"]["sort"][0]["field"]
+    assert tt_field["Measure"]["Property"] == "Sort By (filtered)"
+    assert sd_field == tt_field
+
+

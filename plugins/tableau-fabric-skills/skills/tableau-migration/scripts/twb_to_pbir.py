@@ -2671,7 +2671,7 @@ def _has_date_dimension(fields):
 
 def _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
                  enc_dims=(), enc_meas=(), geo_detail=False, map_meas=False,
-                 map_signal=False):
+                 map_signal=False, map_size_only=False):
     """Pick the internal visual-type enum from the mark class + shelf/encoding layout.
 
     Deliberately conservative: only proven layouts map to a chart; ambiguous or unrecognized
@@ -2681,7 +2681,9 @@ def _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
     and scatter (a dimension on detail/color). ``geo_detail`` is True when a geographic-role
     dimension sits on the Detail encoding (the map Location); ``map_signal`` is an extra
     spatial confirmation (generated lat/lon on the axes or a geometry encoding) used to keep
-    ambiguous marks from hijacking ordinary charts.
+    ambiguous marks from hijacking ordinary charts. ``map_size_only`` is True when a map carries
+    a Size measure and no Color shading measure (Tableau's Automatic mark renders a proportional
+    symbol/bubble map in that case rather than a filled choropleth).
     """
     m = (mark or "").strip().lower()
     axis_dim = bool(dims_rows or dims_cols)
@@ -2730,6 +2732,8 @@ def _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
         if m == "pie" and map_signal:
             return VT_MAP
         if m in ("automatic", "") and map_signal:
+            if map_size_only:
+                return VT_MAP
             return VT_SHAPE_MAP
         # geo on Detail but no confirming spatial signal -> fall through to chart heuristics
 
@@ -5313,6 +5317,82 @@ def _strip_label_control(text):
     return _LABEL_BREAK_RE.sub("", t).strip()
 
 
+_DUMMY_CONST_FORMULA_RE = re.compile(
+    r"""^\s*(?:"[^"]*"|'[^']*'|true|false|-?\d+(?:\.\d+)?)\s*$""", re.IGNORECASE
+)
+_LABEL_TOKEN_REF_RE = re.compile(r"<(\[[^\]]+\]\.\[[^\]]+\])>")
+
+
+def _is_dummy_constant_field(field):
+    """True when ``field`` is a constant-literal Tableau spacer or highlight-killer calc.
+
+    Tableau authors commonly place a constant whitespace calc (``" "``) on Rows or ``TRUE``/``FALSE``
+    constants on Detail to tune KPI alignment or suppress click highlighting. Those carry zero data
+    cardinality and must not prevent a KPI text mark from classifying as ``VT_CARD``.
+    """
+    if not isinstance(field, dict) or not field.get("is_calc"):
+        return False
+    formula = field.get("formula") or ""
+    return bool(_DUMMY_CONST_FORMULA_RE.match(formula))
+
+
+def _parse_customized_label_meta(all_panes):
+    """Extract ordered field tokens, largest-font headline token, and static title from customized-label."""
+    for p in all_panes or []:
+        cl = _first(p, "customized-label")
+        ft = _first(cl, "formatted-text") if cl is not None else None
+        if ft is None:
+            continue
+        runs = list(_children_local(ft, "run"))
+        if not runs:
+            continue
+        # Concatenate split `<` / `[ds].[field]` / `>` runs while preserving per-run font sizes.
+        full = "".join(r.text or "" for r in runs)
+        tokens_in_order = []
+        for m in _LABEL_TOKEN_REF_RE.finditer(full):
+            ds_t, fid_t = _split_token(m.group(1))
+            key = (ds_t, fid_t)
+            if key not in tokens_in_order:
+                tokens_in_order.append(key)
+        headline_token = None
+        best_size = -1.0
+        static_header = None
+        seen_token = False
+        for r in runs:
+            txt = _strip_label_control(r.text or "")
+            if not txt:
+                continue
+            try:
+                sz = float(r.get("fontsize")) if r.get("fontsize") else 0.0
+            except (TypeError, ValueError):
+                sz = 0.0
+            m = _LABEL_TOKEN_REF_RE.search(txt)
+            if m:
+                seen_token = True
+                if sz > best_size:
+                    best_size = sz
+                    headline_token = _split_token(m.group(1))
+            elif (not seen_token and (r.get("bold") or "").lower() == "true"
+                  and "<" not in txt and ">" not in txt):
+                if static_header is None:
+                    static_header = txt
+        # Extract static prefix/suffix around a single field token (e.g. "Clients Receiving <[UOM]>").
+        static_template = None
+        if len(tokens_in_order) == 1:
+            stripped = _LABEL_TOKEN_REF_RE.sub("", full)
+            cleaned = _strip_label_control(stripped)
+            if cleaned:
+                static_template = cleaned
+        return {
+            "has_customized_label": True,
+            "tokens_in_order": tokens_in_order,
+            "headline_token": headline_token,
+            "static_header": static_header,
+            "static_template": static_template,
+        }
+    return None
+
+
 def _parse_card_label_colors(all_panes):
     """Tableau card ``customized-label`` run colours -> ``{category_color, value_color, value_size}``.
 
@@ -5669,6 +5749,9 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                       if (measure_palette and _colors_by_measure) else None)
     card_label_colors = _parse_card_label_colors(all_panes)
     label_slots = _parse_label_slots(all_panes)
+    custom_label_meta = _parse_customized_label_meta(all_panes)
+    header_label_card = False
+    card_label_title = None
 
     dims_rows = [f for f in rows if f["kind"] == "category"]
     dims_cols = [f for f in cols if f["kind"] == "category"]
@@ -5777,9 +5860,54 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         has_latlon_axes = ("latitude (generated)" in shelf_text
                            and "longitude (generated)" in shelf_text)
         map_signal = has_latlon_axes or _has_geometry(pane)
-        visual_type = _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
-                                   enc_dims, enc_meas, geo_detail=geo_detail,
-                                   map_meas=map_meas, map_signal=map_signal)
+        map_size_only = bool(
+            encodings["size"] and encodings["size"]["kind"] == "value"
+            and not (color and color["kind"] == "value")
+        )
+        # Filter dummy constant-literal spacer/highlight-killer calcs (e.g. ``" "`` on Rows or
+        # ``TRUE``/``FALSE`` on Detail) out of KPI card classification so Tableau BAN tiles with
+        # no real grouping dimension classify cleanly as VT_CARD instead of degrading to tableEx.
+        _lbl_numeric_meas = [
+            f for f in (encodings.get("label_fields") or [])
+            if f and f.get("kind") == "value" and (f.get("datatype") or "").lower() != "string"
+        ]
+        _card_candidate = (
+            (mark or "").strip().lower() in ("text", "automatic", "")
+            and not dims_cols and not meas_rows and not meas_cols
+            and not geo_detail
+            and bool(_lbl_numeric_meas)
+            and all(_is_dummy_constant_field(f) for f in dims_rows)
+            and all(_is_dummy_constant_field(f) for f in enc_dims)
+        )
+        if _card_candidate:
+            visual_type = VT_CARD
+            if custom_label_meta and custom_label_meta.get("static_header"):
+                card_label_title = custom_label_meta["static_header"]
+        elif (
+            (mark or "").strip().lower() in ("text", "automatic", "")
+            and not dims_rows and not dims_cols and not meas_rows and not meas_cols
+            and not enc_meas and not geo_detail
+            and custom_label_meta and custom_label_meta.get("has_customized_label")
+            and len(encodings.get("label_fields") or []) == 1
+            and encodings["label_fields"][0].get("kind") == "category"
+            and any(
+                (flt.get("selection") or {}).get("mode") == "include"
+                and len((flt.get("selection") or {}).get("values") or []) == 1
+                for flt in filters
+            )
+        ):
+            # Single-value dynamic header label (e.g. ``Clients Receiving <[Unit of Measurement]>``
+            # scoped by a single-member filter): emit as a compact borderless cardVisual instead of
+            # a cropped one-column tableEx showing the raw physical column name + scrollbar.
+            visual_type = VT_CARD
+            header_label_card = True
+            if custom_label_meta.get("static_template"):
+                card_label_title = custom_label_meta["static_template"]
+        else:
+            visual_type = _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
+                                       enc_dims, enc_meas, geo_detail=geo_detail,
+                                       map_meas=map_meas, map_signal=map_signal,
+                                       map_size_only=map_size_only)
 
         # #197: native scatter X/Y also accept two column groupings. For a plain Circle view of
         # one raw numeric pill per axis, the underlying grain is distinct coordinate pairs, not
@@ -6367,6 +6495,9 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "mark_colors": mark_colors,
         "measure_colors": measure_colors,
         "card_label_colors": card_label_colors,
+        "custom_label_meta": custom_label_meta,
+        "header_label_card": header_label_card,
+        "card_label_title": card_label_title,
         "label_slots": label_slots,
         "data_labels": data_labels,
         "reference_lines": reference_lines,
@@ -8439,8 +8570,13 @@ def _build_query_state(ws, model_table, field_map, warnings):
         # hierarchy that sums across the lower level (#191). Declines on every other shape.
         cat = _collapse_date_part_axis(cat, warnings, ws["name"])
         if cat:
-            state["Category"] = {"projections": _role_projections(
-                cat, model_table, field_map, used_refs)}
+            cat_projs = _role_projections(cat, model_table, field_map, used_refs)
+            if len(cat_projs) >= 2:
+                # Expand multi-level discrete categories (e.g. Program Name / Service Name) to
+                # the full authored detail level instead of opening collapsed at level 1.
+                for cp in cat_projs:
+                    cp["active"] = True
+            state["Category"] = {"projections": cat_projs}
         if val:
             state["Y"] = {"projections": _role_projections(
                 val, model_table, field_map, used_refs)}
@@ -8634,21 +8770,46 @@ def _build_query_state(ws, model_table, field_map, warnings):
             state["Y"] = {"projections": _role_projections(
                 vals, model_table, field_map, used_refs)}
     elif vt == VT_CARD:
-        # A Tableau KPI "BAN" arranges MANY Text pills into one rich mark label: a static caption,
-        # a big number, and a set of MUTUALLY EXCLUSIVE coloured delta measures (exactly one is
-        # non-blank in a given month, its colour carrying the direction). Binding only the first
-        # pill rendered "(Blank)" on every card whose live value sat in a later slot. Project every
-        # value-kind label pill so the live one is always present; ``_pbir_vtype`` then resolves
-        # >=2 values to a native multiRowCard, Power BI's row of labelled big numbers.
-        vals = _dedupe(values(rows) + values(cols)
-                       + values(label_fields)
-                       + ([size] if size and size["kind"] == "value" else []))
-        if vals:
-            _pairs = []
-            _projs = _role_projections(vals, model_table, field_map, used_refs,
-                                       pairs_out=_pairs)
-            state["Values"] = {"projections": _collapse_label_slot_projections(
-                _pairs, _projs, ws)}
+        # Single-value dynamic header label (e.g. ``Clients Receiving <[Unit of Measurement]>``):
+        # bind Min/First of the single text column so cardVisual displays the value cleanly without
+        # a raw table column header or scrollbar.
+        if ws.get("header_label_card") and label_fields:
+            hf = dict(label_fields[0])
+            hf["binding"] = "aggregation"
+            hf["aggregation"] = "Min"
+            hf["kind"] = "value"
+            state["Values"] = {"projections": _role_projections(
+                [hf], model_table, field_map, used_refs)}
+        else:
+            # A Tableau KPI "BAN" arranges MANY Text pills into one rich mark label: a static caption,
+            # a big number, and delta/baseline measures. Order numeric measures from customized-label
+            # (largest-font headline first, then delta/baseline in template order) and omit string-
+            # typed arrow indicators (▲/▼/●) when numeric KPI measures exist so multiRowCard never
+            # displays blank arrow rows.
+            vals = _dedupe(values(rows) + values(cols)
+                           + values(label_fields)
+                           + ([size] if size and size["kind"] == "value" else []))
+            num_vals = [f for f in vals if (f.get("datatype") or "").lower() != "string"]
+            clm = ws.get("custom_label_meta") or {}
+            if num_vals and clm.get("has_customized_label") and len(num_vals) < len(vals):
+                vals = num_vals
+            if len(vals) > 1 and clm.get("tokens_in_order"):
+                order_map = {tok: idx for idx, tok in enumerate(clm["tokens_in_order"])}
+                headline_tok = clm.get("headline_token")
+                # Keep measures referenced in the customized-label (in template order, headline first).
+                in_tmpl = [f for f in vals if f.get("label_token") in order_map]
+                if in_tmpl:
+                    in_tmpl.sort(key=lambda f: (
+                        0 if f.get("label_token") == headline_tok else 1,
+                        order_map.get(f.get("label_token"), 999),
+                    ))
+                    vals = in_tmpl[:3]
+            if vals:
+                _pairs = []
+                _projs = _role_projections(vals, model_table, field_map, used_refs,
+                                           pairs_out=_pairs)
+                state["Values"] = {"projections": _collapse_label_slot_projections(
+                    _pairs, _projs, ws)}
     elif vt == VT_SHAPE_MAP:
         # Shape map (built-in-topology choropleth): the geo-role dimension on Detail is the Category
         # (Location), bound at the FINEST geo level present (State over its parent Country). A single
@@ -8915,7 +9076,7 @@ def _detect_measure_trellis(ws, state):
 def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
                           page_name, page_display, model_table, field_map, vname_base,
                           sort_definition, label_objects, data_point_objects, warnings,
-                          title=None, show_title=True):
+                          title=None, show_title=True, legend_objects=None):
     """Fan a measure-trellis into N single-measure ``clustered{Bar,Column}Chart`` visuals aligned on a
     shared category axis. Returns ``(visuals, records)``.
 
@@ -9000,8 +9161,15 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
         vname_k = _sanitize(f"{vname_base}-mt{k}")
         pos = _position(xk, yk, wk, hk, tab=tab)
         extra = {
-            "valueAxis": [{"properties": {"show": _bool_literal(False)}}],
-            "categoryAxis": [{"properties": {"show": _bool_literal(cat_shown)}}],
+            "valueAxis": [{"properties": {
+                "show": _bool_literal(False),
+                "showAxisTitle": _bool_literal(False),
+            }}],
+            "categoryAxis": [{"properties": (
+                {"show": _bool_literal(True)}
+                if cat_shown else
+                {"show": _bool_literal(False), "showAxisTitle": _bool_literal(False)}
+            )}],
         }
         # A band holding a folded PAIR is an overlay in its own right, so it carries the same
         # Overlap card and per-series style the single-rectangle route emits.
@@ -9012,6 +9180,10 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             {i: styles[i].get("transparency") for i in group},
             {i: styles[i].get("size") for i in group}) if band_overlay else None)
         k_title = title if (k == 0 and show_title) else None
+        if isinstance(k_title, str):
+            # Strip trailing standalone "_" spacer lines that Tableau authors place in dynamic titles.
+            _lines = [ln for ln in k_title.splitlines() if ln.strip() != "_"]
+            k_title = "\n".join(_lines).strip() or None
         cat_caption = _integer_category_caption(ws, sub_state, model_table, field_map)
         cat_title = (ws.get("axis_titles") or {}).get("categoryAxis") if cat_caption else None
         _shelf_insts = list(ws.get("shelf_measure_instances") or ())
@@ -9032,11 +9204,13 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
                     _band_names.add(str(col_p).strip().lower())
         band_analytics = _reference_line_analytics_objects(
             ws, axis_instances=_band_insts, axis_names=_band_names)
+        band_legend = legend_objects if band_overlay else None
         visuals.append(_visual_json(
             vname_k, vtype, pos, sub_state, sub_sort,
             title=k_title, show_title=bool(k_title),
             axis_titles={"categoryAxis": cat_title} if cat_title and cat_shown else None,
             label_objects=label_objects, data_point_objects=data_point_objects,
+            legend_objects=band_legend,
             analytics_objects=band_analytics,
             extra_objects=extra, container_fill=ws.get("canvas_fill"),
             lipstick_overlap=band_overlay,
@@ -9081,12 +9255,15 @@ def _emit_kpi_title_card(ws, kpi, x, y, w, h, tab, page_name, page_display,
     # 2,326,534.35 is shown as "2,326,534", 745,567.53 as "745,568" (rounded, not truncated). Power
     # BI, given no format, prints the raw double, so a headline KPI came out as "2,326,534.35" where
     # An AUTHORED format always wins (``_role_projections`` has already put it on the projection);
-    # this only fills the silence -- and only for a NUMBER. A trend-arrow tile is bound to a STRING
-    # measure, where a numeric format string has nothing to format.
+    # this only fills the silence -- and only for non-percentage NUMBERS. A trend-arrow tile is
+    # bound to a STRING measure, and a percentage measure (e.g. ``% Goals Completed``) inherits its
+    # ``0.0%`` formatString from ``_Measures.tmdl`` (stamping ``#,0`` would round 0.173 to ``0``).
     _numeric = all((f.get("datatype") or "") != "string" for f in kpi["measure_fields"])
     if _numeric:
-        for proj in projections:
-            proj.setdefault("format", _TABLEAU_AUTOMATIC_NUMBER_FORMAT)
+        for f, proj in zip(kpi["measure_fields"], projections):
+            _cap = str(f.get("caption") or f.get("property") or "").lower()
+            if not ("%" in _cap or "percent" in _cap or "pct" in _cap):
+                proj.setdefault("format", _TABLEAU_AUTOMATIC_NUMBER_FORMAT)
     state = {"Values": {"projections": projections}}
     pos = _position(x, y, w, h, tab=tab)
     vtype = _SINGLE_VALUE_CARD if len(projections) == 1 else VT_CARD
@@ -12031,22 +12208,25 @@ def _legend_side(ws_zone, lz):
     return sides[0] if len(sides) == 1 else None
 
 
-def _legend_objects(ws, ws_zone, legend_zones, vtype):
+def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     """Tableau dashboard colour legend -> (legend_objects, fact).
 
     ``legend_objects`` is the ``visual.objects.legend`` entry list (``show`` + optional ``position``,
     applied uniformly -- no selector) or ``None``; ``fact`` is an additive candidate-record
-    descriptor, or ``None`` when the worksheet has no categorical colour Series or the visual type has
-    no legend concept (table / matrix / card / map).
+    descriptor, or ``None`` when the worksheet has no colour Series or multi-measure Y legend, or
+    the visual type has no legend concept (table / matrix / card / map).
 
     WARN-NEVER-WRONG: a ``position`` is emitted ONLY when a present colour zone sits unambiguously on
     one side of the chart (:func:`_legend_side`); an overlapping/corner zone keeps Power BI's default
-    legend position (``status`` ``position_deferred``). ``show:false`` is emitted only when a
-    worksheet that genuinely carries a categorical colour Series has NO colour zone on this dashboard
-    -- i.e. the author hid the legend; a worksheet with no colour Series produces no legend in either
-    tool and is left alone.
+    legend position (``status`` ``position_deferred``). ``show:false`` is emitted when a dashboard
+    worksheet carries a categorical colour Series OR >= 2 visible measures on ``Y`` (which makes
+    Power BI draw a legend by default) yet has NO colour zone on this dashboard -- i.e. the author
+    hid per-chart legends (often using a single shared legend image instead).
     """
-    if vtype not in _LEGEND_TYPES or not _has_color_series(ws):
+    y_projs = [p for p in (((state or {}).get("Y") or {}).get("projections") or [])
+               if not p.get("hidden")]
+    multi_measure_series = len(y_projs) >= 2
+    if vtype not in _LEGEND_TYPES or not (_has_color_series(ws) or multi_measure_series):
         return None, None
     lz = next((z for z in (legend_zones or []) if z["worksheet"] == ws["name"]), None)
     fact = {"kind": "legend"}
@@ -14323,7 +14503,9 @@ def _fit_textbox_padding(visual, position, font_pt=None):
     spare = height - need
     if spare >= 2 * _TEXTBOX_DEFAULT_PAD:
         return                      # the default already fits -- emit nothing (never-regress)
-    pad = max(0.0, math.floor(spare / 2.0))
+    # Power BI's ProseMirror textbox reserves ~6px of internal line-box margin beyond raw glyph
+    # height, so spending that margin first keeps compact 12pt bold section titles scrollbar-free.
+    pad = max(0.0, math.floor((spare - 6.0) / 2.0))
     visual.setdefault("visualContainerObjects", {})["padding"] = [{"properties": {
         "top": {"expr": {"Literal": {"Value": "%dD" % int(pad)}}},
         "bottom": {"expr": {"Literal": {"Value": "%dD" % int(pad)}}},
@@ -15401,10 +15583,16 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     data_point_objects = ms_objects
             # LAST resort: the worksheet's flat constant mark colour. Every richer source above
             # wins; this only replaces Power BI's default blue with the colour the author chose.
-            card_label_objects = _card_label_objects(ws, vtype)
+            if ws.get("header_label_card") and vtype == _SINGLE_VALUE_CARD:
+                card_label_objects = _card_label_objects(
+                    {"card_label_colors": {"value_size": "12D", "value_color": "#333333"}},
+                    vtype, hide_category=True)
+            else:
+                card_label_objects = _card_label_objects(
+                    ws, vtype, hide_category=bool(ws.get("card_label_title") and vtype == _SINGLE_VALUE_CARD))
             label_objects, dl_fact = _data_labels(ws, ws["visual_type"], warnings)
             legend_objects, lg_fact = _legend_objects(
-                ws, zone, db.get("legend_zones"), ws["visual_type"])
+                ws, zone, db.get("legend_zones"), ws["visual_type"], state=state)
             applied_fc = _applied_filter_config_for(
                 ws, _surfaced_filter_keys(ir.get("worksheets") or [], db),
                 model_table, field_map, warnings)
@@ -15434,13 +15622,15 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     page_name, db["name"] or page_name, model_table, field_map, vname,
                     sort_def,
                     label_objects, data_point_objects, warnings,
-                    title=_tt, show_title=_ts)
+                    title=_tt, show_title=_ts, legend_objects=legend_objects)
                 visuals += _inherit_flag_filters(tvis, flag_fc)
                 records += trecs
                 ws_visual_names.setdefault(ws["name"], []).extend(
                     v["name"] for v in tvis if isinstance(v, dict) and v.get("name"))
                 continue
             spark_title, show_title = _title_display(ws, zone.get("show_title", True))
+            if not show_title and ws.get("card_label_title") and ws.get("visual_type") == VT_CARD:
+                spark_title, show_title = ws["card_label_title"], True
             kpi_card = ws.get("kpi_title_card")
             if kpi_card:
                 # KPI title-card: rebuild the title-embedded headline number as a companion card in
@@ -15556,6 +15746,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         # band and compress to fit -- exactly what Tableau does on "Show Filters". No-op when nothing
         # overlaps (never-regress).
         _reflow_worksheets_below_slicers(visuals, _page_h())
+        _resolve_slicer_visual_overlaps(visuals)
         # Dashboard image / button objects: place each packaged PNG (logo, export/filter/info icon) as
         # a positioned image visual at its own zone geometry. Added AFTER the reflow so a top-corner
         # image is never shoved by the slicer-band compaction (it is decoration, not worksheet
@@ -16319,6 +16510,86 @@ def _emit_worksheet_param_control_slicers(controls, ws_name, page_name, warnings
 # push a band past a sheet the solver placed clear of it. Measured endpoints: the case the reflow
 # exists for overlaps 72% of the band; the false positive that motivated this, 7%.
 _REFLOW_MIN_OVERLAP = 0.25
+
+
+def _resolve_slicer_visual_overlaps(visuals, *, max_intrusion=18.0, gap=2.0, min_h=40.0):
+    """Nudge chart/card visuals clear of a slicer whose minimum control height intrudes from above.
+
+    When a mid-page parameter or filter slicer is floored to ``SLICER_DROPDOWN_MIN_H`` (57px) or
+    ``DATE_PICKER_MIN_H`` (64px) after layout solving, its bottom edge can clip the top of the
+    chart sitting directly underneath it by a few pixels (e.g. Service Delivery's 4px overlap
+    between ``Show vs PY or Goal`` slicers and the monthly charts below them). Trimming ONLY the
+    intruded top edge of the chart below (preserving its bottom edge) eliminates the overlap
+    without cascading into lower rows.
+    """
+    slicers = [v for v in visuals
+               if isinstance(v, dict)
+               and (v.get("visual") or {}).get("visualType") in ("slicer", "listSlicer")
+               and isinstance(v.get("position"), dict)]
+    if not slicers:
+        return
+    for v in visuals:
+        if not isinstance(v, dict):
+            continue
+        vt = (v.get("visual") or {}).get("visualType")
+        if vt in ("slicer", "listSlicer", "textbox", "image", None):
+            continue
+        vp = v.get("position")
+        if not isinstance(vp, dict):
+            continue
+        vx, vy = float(vp.get("x") or 0.0), float(vp.get("y") or 0.0)
+        vw, vh = float(vp.get("width") or 0.0), float(vp.get("height") or 0.0)
+        if vw <= 0 or vh <= min_h:
+            continue
+        need_y = vy
+        for s in slicers:
+            sp = s["position"]
+            sx, sy = float(sp.get("x") or 0.0), float(sp.get("y") or 0.0)
+            sw, sh = float(sp.get("width") or 0.0), float(sp.get("height") or 0.0)
+            if sy >= vy:
+                continue
+            ox = min(vx + vw, sx + sw) - max(vx, sx)
+            if ox <= 10.0:
+                continue
+            s_bottom = sy + sh
+            intrusion = s_bottom - vy
+            if 0.0 < intrusion <= max_intrusion:
+                need_y = max(need_y, s_bottom + gap)
+        if need_y > vy:
+            delta = need_y - vy
+            if vh - delta >= min_h:
+                vp["y"] = round(need_y, 2)
+                vp["height"] = round(vh - delta, 2)
+
+    # Also clear horizontal side-clips between a floored slicer and a floating caption textbox
+    # sitting beside it (e.g. Staff Capacity's Sort By slicer clipping the left edge of the
+    # ``Program Engagement Stage`` column header). Trimming the caption's overlapped side keeps
+    # it aligned with its sibling column headers instead of forcing _deoverlap_captions to evict
+    # it to the bottom of the page.
+    for v in visuals:
+        if not isinstance(v, dict):
+            continue
+        if (v.get("position") or {}).get("z") != _Z_CAPTION:
+            continue
+        if (v.get("visual") or {}).get("visualType") != "textbox":
+            continue
+        vp = v["position"]
+        vx, vy = float(vp.get("x") or 0.0), float(vp.get("y") or 0.0)
+        vw, vh = float(vp.get("width") or 0.0), float(vp.get("height") or 0.0)
+        for s in slicers:
+            sp = s["position"]
+            sx, sy = float(sp.get("x") or 0.0), float(sp.get("y") or 0.0)
+            sw, sh = float(sp.get("width") or 0.0), float(sp.get("height") or 0.0)
+            oy = min(vy + vh, sy + sh) - max(vy, sy)
+            ox = min(vx + vw, sx + sw) - max(vx, sx)
+            if oy <= 2.0 or ox <= 2.0:
+                continue
+            # Slicer clips the LEFT edge of this caption and enough clear width remains on the right.
+            if sx < vx < sx + sw and (vx + vw) - (sx + sw + 4.0) >= 140.0:
+                new_x = round(sx + sw + 4.0, 2)
+                vp["width"] = round((vx + vw) - new_x, 2)
+                vp["x"] = new_x
+                vx, vw = new_x, vp["width"]
 
 
 def _reflow_worksheets_below_slicers(visuals, page_h, *, gap=8.0, tol=1.0):

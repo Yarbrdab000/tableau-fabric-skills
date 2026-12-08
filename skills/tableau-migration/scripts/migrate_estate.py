@@ -2308,7 +2308,9 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
         if failed or not pending:
             continue
 
+        field_remap = {}
         for proj, key, base_dax in pending:
+            old_field = proj.get("field")
             wrap = wrap_cache.get(key)
             if wrap is None:
                 srcs = sorted(
@@ -2337,12 +2339,26 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                 wrap = {"name": name, "block": block, "dax": dax}
                 wrap_cache[key] = wrap
                 measure_blocks.append(block)
-            proj["field"] = {
+            new_field = {
                 "Measure": {
                     "Expression": {"SourceRef": {"Entity": "_Measures"}},
                     "Property": wrap["name"],
                 }
             }
+            if isinstance(old_field, dict):
+                field_remap[json.dumps(old_field, sort_keys=True)] = new_field
+            proj["field"] = new_field
+
+        # Keep visual.query.sortDefinition synchronized with wrapped projections: Power BI silently
+        # ignores any sortDefinition whose field is no longer in queryState (falling back to
+        # alphabetical order and breaking parameter-driven Sort By controls).
+        sd = (vis.get("query") or {}).get("sortDefinition")
+        if field_remap and isinstance(sd, dict) and isinstance(sd.get("sort"), list):
+            for s_entry in sd["sort"]:
+                if isinstance(s_entry, dict) and isinstance(s_entry.get("field"), dict):
+                    s_key = json.dumps(s_entry["field"], sort_keys=True)
+                    if s_key in field_remap:
+                        s_entry["field"] = dict(field_remap[s_key])
 
         new_fc, removed = _strip_flag_measure_filters(
             j.get("filterConfig"),
