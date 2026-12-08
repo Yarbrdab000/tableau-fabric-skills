@@ -11274,11 +11274,11 @@ def test_collapsed_zero_width_swap_partner_is_paired_not_leaked_as_standalone_ta
 def test_dense_dashboard_plan_scales_uniformly_preserving_fixed_vs_flex_ratios():
     from twb_to_pbir import _dense_dash_scale, _scale_layout_plan
     assert _dense_dash_scale({"w": 1366, "h": 768}, density=5) == 1.0
-    assert _dense_dash_scale({"w": 1366, "h": 768}, density=12) > 1.2
+    assert 1.1 <= _dense_dash_scale({"w": 1366, "h": 768}, density=12) <= 1.25
     assert _dense_dash_scale({"w": 1920, "h": 1080}, density=20) == 1.0
     plan = {"page": (1366.0, 768.0), "rects": {"a": (0.0, 0.0, 200.0, 100.0), "b": (200.0, 0.0, 400.0, 100.0)}}
-    scaled = _scale_layout_plan(plan, 1.34)
-    assert scaled["page"] == (round(1366.0 * 1.34, 2), round(768.0 * 1.34, 2))
+    scaled = _scale_layout_plan(plan, 1.16)
+    assert scaled["page"] == (round(1366.0 * 1.16, 2), round(768.0 * 1.16, 2))
     # Relative proportions between fixed and flex siblings stay exact (1:2).
     assert abs((scaled["rects"]["b"][2] / scaled["rects"]["a"][2]) - 2.0) < 1e-3
 
@@ -11330,4 +11330,24 @@ def test_exclude_null_worksheet_filter_emits_nonblank_visual_filter():
     assert fc and len(fc["filters"]) == 1
     cond = fc["filters"][0]["filter"]["Where"][0]["Condition"]
     assert cond["Not"]["Expression"]["In"]["Values"] == [[{"Literal": {"Value": "null"}}]]
+
+
+def test_wave5_kpi_white_fill_and_trellis_unrounded_labels():
+    from twb_to_pbir import _card_label_objects, _compact_card_chrome
+    objs = _card_label_objects({"card_label_colors": {"value_color": "#ac145a"}}, "cardVisual", multi_kpi_count=3)
+    assert objs["value"][0]["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "20D"
+    assert objs["label"][0]["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "10D"
+    vis = {
+        "visualType": "cardVisual",
+        "query": {"queryState": {"Data": {"projections": [
+            {"nativeQueryRef": "A"}, {"nativeQueryRef": "B"},
+        ]}}},
+        "objects": {}, "visualContainerObjects": {},
+    }
+    _compact_card_chrome(vis)
+    fc = vis["objects"]["fillCustom"][0]["properties"]
+    assert fc["show"]["expr"]["Literal"]["Value"] == "true"
+    assert fc["transparency"]["expr"]["Literal"]["Value"] == "100D"
+    assert vis["objects"]["cardCalloutArea"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+
 

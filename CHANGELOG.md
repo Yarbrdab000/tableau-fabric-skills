@@ -14,6 +14,20 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.399.0` -> `2.400.0`): FitToPage readability scale (`1.16x`), hero-sized white KPI cards, clean 1D dot plots, donut Category+Value labels, and unrounded trellis labels.**
+  Dial uniform dense-dashboard canvas scaling from `1.34x` to `1.16x` (`1366x768 -> 1585x891`) so
+  `FitToPage` keeps slicers, axes, and headers natural-sized without cramping; scale banner titles
+  to `22pt` on scaled canvases. Increase multi-value KPI `cardVisual` typography to `20D`/`22D`
+  callouts + `10D` labels on a pure transparent/white surface (`fillCustom.transparency: 100D`,
+  `cardCalloutArea.show: false`) eliminating grey card boxes. Suppress continuous color-ramp
+  gradients and legends on 1D strip dot plots (`Distribution by Staff`), emit `labelStyle: 'Both'`
+  (`Category, data value`) with `labelDisplayUnits: 1D` and `10D` font on legend-hidden
+  `donutChart`/`pieChart` visuals (`Program Engagement Stage`), set `labelDisplayUnits: 1D` +
+  `10D` font on measure-trellis and lipstick data labels (exact `2,848` instead of `3.0K`), and
+  suppress redundant internal worksheet titles on horizontal measure trellises when 2+ dashboard
+  column-header textboxes already sit directly above the strip. Verified live in Power BI Desktop
+  (`2.161.351.0`, `REFRESH: DATA_OK + PERSISTED`, `1023.5 KB` `cache.abf`).
+
 - **`tableau-migration` (skill `2.398.0` -> `2.399.0`): uniform dense-dashboard breathing room, modern horizontal `cardVisual` KPI tiles, proportional bubble maps, trellis row alignment & labels, 1D strip dot plots, and exclude-null filters.**
   Solve dense Tableau dashboards (`>= 9` zones/controls on `< 1600px` canvases) at Tableau's exact
   authored pixel dimensions first so `fixed-size` and flex ratios stay 1:1, then uniformly scale

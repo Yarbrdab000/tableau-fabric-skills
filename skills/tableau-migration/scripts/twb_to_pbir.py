@@ -296,7 +296,7 @@ def _dash_page_dims(size):
 # or low-density dashboards.
 _DENSE_DASH_MIN_ITEMS = 9
 _DENSE_DASH_MAX_W = 1600
-_DENSE_DASH_SCALE = 1.34
+_DENSE_DASH_SCALE = 1.16
 
 
 def _dense_dash_scale(size, density=0):
@@ -9360,7 +9360,16 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
         if band_labels is None:
             _dl_raw = (ws.get("data_labels") or {}).get("raw_values") or []
             if any(_dl_raw):
-                band_labels = [{"properties": {"show": _bool_literal(True)}}]
+                band_labels = [{"properties": {
+                    "show": _bool_literal(True),
+                    "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
+                    "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
+                }}]
+        elif isinstance(band_labels, list) and band_labels:
+            band_labels = copy.deepcopy(band_labels)
+            _bp = band_labels[0].setdefault("properties", {})
+            _bp.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
+            _bp.setdefault("fontSize", {"expr": {"Literal": {"Value": "10D"}}})
         cat_caption = _integer_category_caption(ws, sub_state, model_table, field_map)
         cat_title = (ws.get("axis_titles") or {}).get("categoryAxis") if cat_caption else None
         _shelf_insts = list(ws.get("shelf_measure_instances") or ())
@@ -12291,12 +12300,12 @@ def _card_label_objects(ws, vtype, *, hide_category=False, multi_kpi_count=1):
                               position={"expr": {"Literal": {"Value": "'belowValue'"}}})
         value_props["horizontalAlignment"] = center
         if multi_kpi_count >= 2:
-            # Cap multi-callout cardVisual font size so 2-3 KPIs sit cleanly in ONE horizontal
-            # row without clipping or scrollbars, with compact 8pt grey labels underneath.
+            # Hero-sized callouts in ONE horizontal row with crisp 10pt grey labels underneath so
+            # KPI tiles remain bold and legible under FitToPage without clipping or scrollbars.
             value_props["fontSize"] = {"expr": {"Literal": {
-                "Value": "16D" if multi_kpi_count >= 3 else "18D"}}}
+                "Value": "20D" if multi_kpi_count >= 3 else "22D"}}}
             category_props["show"] = _bool_literal(True)
-            category_props["fontSize"] = {"expr": {"Literal": {"Value": "8D"}}}
+            category_props["fontSize"] = {"expr": {"Literal": {"Value": "10D"}}}
             category_props.setdefault("fontColor", {"solid": {"color": {"expr": {
                 "Literal": {"Value": "'#666666'"}}}}})
             category_props["textWrap"] = _bool_literal(True)
@@ -12334,16 +12343,22 @@ def _compact_card_chrome(visual, *, header_card=False):
     layout_props = {"paddingUniform": inner_zero}
     if len(data_projs) >= 2:
         # Force single-row horizontal arrangement for multi-metric KPI cards (orientation '0' =
-        # Single Row) so 2-3 callouts never wrap onto a clipped second row with a scrollbar.
+        # Single Row) with pure transparent/white tile fills (no grey boxes) so 2-3 callouts
+        # sit side by side seamlessly like single-value KPI cards.
         layout_props.update({
             "orientation": {"expr": {"Literal": {"Value": "'0'"}}},
             "maxTiles": {"expr": {"Literal": {"Value": f"{len(data_projs)}L"}}},
             "cellPadding": {"expr": {"Literal": {"Value": "4L"}}},
             "autoGrid": _bool_literal(True),
         })
-        objects["cardCalloutArea"] = [{"properties": {
+        objects["fillCustom"] = _card_instance({
             "show": _bool_literal(True),
-            "paddingUniform": {"expr": {"Literal": {"Value": "2L"}}},
+            "fillColor": {"solid": {"color": {"expr": {"Literal": {"Value": "'#FFFFFF'"}}}}},
+            "transparency": {"expr": {"Literal": {"Value": "100D"}}},
+        })
+        objects["cardCalloutArea"] = [{"properties": {
+            "show": _bool_literal(False),
+            "paddingUniform": inner_zero,
             "backgroundTransparency": {"expr": {"Literal": {"Value": "100D"}}},
         }}]
         for dp in data_projs:
@@ -14687,8 +14702,10 @@ def _banner_textbox_visual(name, position, banner):
     ``visualContainer/1.0.0`` schema this engine stamps for every visual (``SCHEMA_VISUAL``)."""
     fill = banner["fill"]
     color = banner.get("text_color") or "#ffffff"
+    _b_pt = 22.0 if _page_w() > 1450 else _BANNER_FONT_PT
+    _b_sz = f"{int(_b_pt)}pt" if _b_pt != _BANNER_FONT_PT else _BANNER_FONT_SIZE
     run = {"value": _scrub_sentinels(banner["text"]),
-           "textStyle": {"fontWeight": "bold", "fontSize": _BANNER_FONT_SIZE, "color": color}}
+           "textStyle": {"fontWeight": "bold", "fontSize": _b_sz, "color": color}}
     visual = {
         "visualType": "textbox",
         "objects": {
@@ -14706,7 +14723,7 @@ def _banner_textbox_visual(name, position, banner):
         },
         "drillFilterOtherVisuals": True,
     }
-    _fit_textbox_padding(visual, position, _BANNER_FONT_PT)
+    _fit_textbox_padding(visual, position, _b_pt)
     return {"$schema": SCHEMA_VISUAL, "name": name, "position": position, "visual": visual}
 
 
@@ -16034,11 +16051,16 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         cf_fact = cf_fact or _mf
             data_point_objects, mc_fact = _data_point_colors(
                 ws, state, ws["visual_type"], model_table, field_map, warnings)
-            cont_objects, cont_fact = _chart_discrete_measure_fill(
-                ws, state, ws["visual_type"], model_table, field_map, warnings, _param_values)
-            if cont_objects is None:
-                cont_objects, cont_fact = _chart_continuous_fill(
-                    ws, state, ws["visual_type"], model_table, field_map, warnings)
+            if ws.get("strip_dot_plot"):
+                # A 1D strip dot plot uses a constant baseline measure on Color; skip continuous
+                # gradient fills so Power BI paints solid brand dots without a bogus 1.00-1.00 ramp.
+                cont_objects, cont_fact = None, None
+            else:
+                cont_objects, cont_fact = _chart_discrete_measure_fill(
+                    ws, state, ws["visual_type"], model_table, field_map, warnings, _param_values)
+                if cont_objects is None:
+                    cont_objects, cont_fact = _chart_continuous_fill(
+                        ws, state, ws["visual_type"], model_table, field_map, warnings)
             if cont_objects:
                 # a continuous colour scale owns the mark fill; the Measure-Names series is N/A
                 ms_objects, ms_fact = None, None
@@ -16065,9 +16087,34 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             if label_objects is None and ws.get("lipstick_overlap"):
                 _dl_raw = (ws.get("data_labels") or {}).get("raw_values") or []
                 if any(_dl_raw):
-                    label_objects = [{"properties": {"show": _bool_literal(True)}}]
+                    label_objects = [{"properties": {
+                        "show": _bool_literal(True),
+                        "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
+                        "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
+                    }}]
             legend_objects, lg_fact = _legend_objects(
                 ws, zone, db.get("legend_zones"), ws["visual_type"], state=state)
+            if ws.get("strip_dot_plot"):
+                legend_objects = [{"properties": {"show": _bool_literal(False)}}]
+            if (vtype in ("donutChart", "pieChart")
+                    and legend_objects
+                    and (((legend_objects[0].get("properties") or {}).get("show") or {})
+                         .get("expr") or {}).get("Literal", {}).get("Value") == "false"):
+                # A donut/pie whose legend is hidden relies on callout labels to identify each
+                # slice (Tableau shows Category + Value, e.g. "Active 85"). Power BI defaults to
+                # "Data value, percent of total" with no category names; switch to "Both" (Category
+                # + Data value) with exact units so every slice is self-explanatory.
+                _lbl_show = True
+                if label_objects and (((label_objects[0].get("properties") or {}).get("show") or {})
+                                      .get("expr") or {}).get("Literal", {}).get("Value") == "false":
+                    _lbl_show = False
+                if _lbl_show:
+                    label_objects = [{"properties": {
+                        "show": _bool_literal(True),
+                        "labelStyle": {"expr": {"Literal": {"Value": "'Both'"}}},
+                        "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
+                        "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
+                    }}]
             applied_fc = _applied_filter_config_for(
                 ws, _surfaced_filter_keys(ir.get("worksheets") or [], db),
                 model_table, field_map, warnings)
@@ -16089,6 +16136,19 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 # Measure-trellis: fan the N '+'-concatenated measures into N side-by-side bar
                 # charts aligned on a shared category axis (no native PBI multi-measure trellis).
                 _tt, _ts = _title_display(ws, zone.get("show_title", True))
+                # If the dashboard already places 2+ column-header text objects directly above a
+                # horizontal measure trellis (e.g. Staff Capacity's 4 metric headers), suppress
+                # the redundant internal worksheet title so the bars sit flush beneath their
+                # column headers without a wasted top band.
+                if _ts and ws["visual_type"] == VT_BAR and db.get("text_objects"):
+                    _hdr_above = 0
+                    for _tob in db["text_objects"]:
+                        _tx, _ty, _tw, _th = _scale_zone(_tob, ref_w, ref_h)
+                        if (_tx + _tw > x and _tx < x + w
+                                and _ty + _th <= y + 20.0 and y - (_ty + _th) <= 90.0):
+                            _hdr_above += 1
+                    if _hdr_above >= 2:
+                        _tt, _ts = None, False
                 # _sort_definition may add a Tooltips projection to `state`; bind it explicitly
                 # here rather than relying on argument-evaluation order.
                 sort_def = _sort_definition(ws, state, model_table, field_map)
