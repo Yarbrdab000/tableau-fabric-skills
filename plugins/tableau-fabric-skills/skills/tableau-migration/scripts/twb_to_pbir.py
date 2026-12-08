@@ -14100,7 +14100,7 @@ def _solid_fill_object(hex_color):
     }}
 
 
-def _page_json(name, display_name, canvas_fill=None):
+def _page_json(name, display_name, canvas_fill=None, visual_interactions=None):
     page = {
         "$schema": SCHEMA_PAGE,
         "name": name,
@@ -14119,6 +14119,8 @@ def _page_json(name, display_name, canvas_fill=None):
             "background": [_solid_fill_object(canvas_fill)],
             "outspace": [_solid_fill_object(canvas_fill)],
         }
+    if visual_interactions:
+        page["visualInteractions"] = list(visual_interactions)
     return page
 
 
@@ -14128,10 +14130,11 @@ def _page_json(name, display_name, canvas_fill=None):
 _EMPTY_REPORT_PAGE_NAME = "No visuals rebuilt"
 
 
-def _emit_page(parts, page_name, display_name, visuals, canvas_fill=None):
+def _emit_page(parts, page_name, display_name, visuals, canvas_fill=None, visual_interactions=None):
     """Write a page.json plus its visual.json parts; ``visuals`` is a list of dicts."""
     base = f"definition/pages/{page_name}"
-    parts[f"{base}/page.json"] = _dumps(_page_json(page_name, display_name, canvas_fill))
+    parts[f"{base}/page.json"] = _dumps(
+        _page_json(page_name, display_name, canvas_fill, visual_interactions=visual_interactions))
     for v in visuals:
         parts[f"{base}/visuals/{v['name']}/visual.json"] = _dumps(v)
 
@@ -15252,6 +15255,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 % (len(_band["members"]), ", ".join(repr(m) for m in _band["members"]),
                    _lead, len(_band["members"]), len(_band["members"]))))
         card_ws = []
+        ws_visual_names = {}
         for i, zone in enumerate(zones):
             ws = ws_by_name.get(zone["worksheet"])
             if not ws:
@@ -15271,6 +15275,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     if kvis:
                         visuals.extend(kvis)
                         records.extend(krecs)
+                        ws_visual_names.setdefault(ws["name"], []).extend(
+                            v["name"] for v in kvis if isinstance(v, dict) and v.get("name"))
                         placed.add(ws["name"])
                         continue
                 # v2-3: a caption-only worksheet (a thin status / refresh / filter-breadcrumb bar
@@ -15431,6 +15437,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     title=_tt, show_title=_ts)
                 visuals += _inherit_flag_filters(tvis, flag_fc)
                 records += trecs
+                ws_visual_names.setdefault(ws["name"], []).extend(
+                    v["name"] for v in tvis if isinstance(v, dict) and v.get("name"))
                 continue
             spark_title, show_title = _title_display(ws, zone.get("show_title", True))
             kpi_card = ws.get("kpi_title_card")
@@ -15444,6 +15452,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 if card_vis:
                     visuals.extend(card_vis)
                     records.extend(card_recs)
+                    ws_visual_names.setdefault(ws["name"], []).extend(
+                        v["name"] for v in card_vis if isinstance(v, dict) and v.get("name"))
                     pos = _position(x, y + card_h, w, max(1, h - card_h), tab=i)
                     # Drop the sparkline's caption AND say so explicitly: leaving the title object
                     # off would let Power BI auto-generate a field-name one under the card.
@@ -15469,6 +15479,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 lipstick_series_colors=ws.get("lipstick_series_colors"),
                 lipstick_series_transparency=ws.get("lipstick_series_transparency"),
                 container_fill=ws.get("canvas_fill")))
+            ws_visual_names.setdefault(ws["name"], []).append(vname)
             rec = _candidate_record(page_name, vname, ws, vtype, state, pos,
                                     page_display=db["name"] or page_name,
                                     model_table=model_table, field_map=field_map)
@@ -15503,11 +15514,12 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 if rec_cols:
                     rec["applied_filters"] = rec_cols
             records.append(rec)
+        slicer_scopes = []
         visuals += _emit_slicers(
             page_ws, page_name, model_table, field_map, warnings,
             shown_tokens={tuple(t) for t in (db.get("filter_field_tokens") or ())},
             filter_zones=db.get("filter_zones") or [], ref_w=ref_w, ref_h=ref_h,
-            filter_ws=card_ws)
+            filter_ws=card_ws, slicer_scopes_out=slicer_scopes)
         visuals += _emit_param_control_slicers(
             ir.get("parameter_controls", []), db["name"], page_name, ref_w, ref_h, warnings)
         # Header band: rebuild the author's full-width title banner (crimson fill + white title) as a
@@ -15604,8 +15616,11 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         _grown_h = _deoverlap_captions(visuals, _page_w(), _page_h())
         if _grown_h and _grown_h > _page_h():
             _PAGE_H_OVERRIDE = _whole_px(_grown_h)
+        vis_interactions = _dashboard_slicer_interactions(
+            slicer_scopes, card_ws, ws_visual_names)
         _emit_page(parts, page_name, db["name"] or page_name, visuals,
-                   canvas_fill=db.get("canvas_fill"))
+                   canvas_fill=db.get("canvas_fill"),
+                   visual_interactions=vis_interactions)
         page_order.append(page_name)
 
     _PAGE_W_OVERRIDE = None
@@ -15895,8 +15910,63 @@ def _layout_slicers(entries, *, ctrl_h=SLICER_CTRL_H, pad_x=SLICER_PAD_X,
         shift += grew + (gutter if grew > 0 else 0.0)
 
 
+def _dashboard_slicer_interactions(slicer_scopes, card_ws, ws_visual_names):
+    """Emit PBIR ``NoFilter`` visualInteractions for Tableau 'Apply to Selected Worksheets' filters.
+
+    Power BI page slicers cross-filter EVERY same-datasource visual on the page by default. In
+    Tableau, a filter card shared across a subset of worksheets (e.g. Service Delivery's Program /
+    Service slicers targeting all 15 detail/KPI sheets while deliberately excluding ``Count of
+    Service Deliveries`` on the left) is encoded by which worksheets carry that ``filter_token``.
+
+    Conservative gate (preserves default cross-filtering on single-owner / unshared filters):
+    emits ``NoFilter`` interactions ONLY when the filter token targets at least 2 distinct
+    same-datasource worksheets on this dashboard (including its owning sheet) AND excludes at
+    least 1 same-datasource worksheet on the same dashboard.
+    """
+    if not (slicer_scopes and card_ws and ws_visual_names):
+        return []
+    unique_ws = {}
+    for ws in card_ws:
+        nm = (ws or {}).get("name")
+        if nm and nm not in unique_ws:
+            unique_ws[nm] = ws
+    interactions = []
+    seen = set()
+    for slicer_vname, owner_ws, tok in slicer_scopes:
+        if not (slicer_vname and tok and len(tok) >= 2):
+            continue
+        fds = tok[0]
+        tok_t = tuple(tok)
+        same_ds = [ws for ws in unique_ws.values() if ws.get("datasource_name") == fds]
+        if len(same_ds) < 3:
+            continue
+        targeted, untargeted = [], []
+        for ws in same_ds:
+            w_toks = {tuple(f["filter_token"]) for f in (ws.get("filters") or [])
+                      if f.get("filter_token") is not None}
+            if tok_t in w_toks:
+                targeted.append(ws["name"])
+            else:
+                untargeted.append(ws["name"])
+        if len(targeted) < 2 or not untargeted:
+            continue
+        if owner_ws and owner_ws not in targeted:
+            continue
+        for wname in untargeted:
+            for target_vname in ws_visual_names.get(wname, ()):
+                key = (slicer_vname, target_vname)
+                if key not in seen:
+                    seen.add(key)
+                    interactions.append({
+                        "source": slicer_vname,
+                        "target": target_vname,
+                        "type": "NoFilter",
+                    })
+    return interactions
+
+
 def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_zones,
-                            ref_w, ref_h, warnings=None):
+                            ref_w, ref_h, warnings=None, slicer_scopes_out=None):
     """Emit one slicer per dashboard filter *card*, at its own scaled position + show mode.
 
     Each ``filter_zones`` entry is a parsed ``<zone type-v2='filter'>`` (raw token + geometry +
@@ -15971,7 +16041,7 @@ def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_z
         x, y, w, h = _scale_zone(fz, ref_w, ref_h)
         entries.append({"x": x, "y": y, "w": w, "h": h,
                         "mode": _tableau_filter_mode_to_pbi(fz.get("mode")),
-                        "f": f, "i": i})
+                        "f": f, "i": i, "owner": fz.get("owner"), "tok": tok})
     # Reproduce Tableau's inter-card gaps: inset each slicer inside its (tangent) zone as a uniform
     # centered control so neighbouring rows/columns no longer collide (see _layout_slicers).
     _layout_slicers(entries)
@@ -15980,11 +16050,14 @@ def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_z
         visuals.append(_slicer_json(
             vname, e["f"], _position(e["x"], e["y"], e["w"], e["h"], z=_Z_SLICER, tab=100 + e["i"]),
             model_table, field_map, mode=e["mode"], warnings=warnings))
+        if slicer_scopes_out is not None:
+            slicer_scopes_out.append((vname, e["owner"], e["tok"]))
     return visuals
 
 
 def _emit_slicers(ws_list, page_name, model_table, field_map, warnings=None, shown_tokens=None,
-                  filter_zones=None, ref_w=None, ref_h=None, filter_ws=None):
+                  filter_zones=None, ref_w=None, ref_h=None, filter_ws=None,
+                  slicer_scopes_out=None):
     """Emit the page's filter slicers.
 
     On a dashboard page ``filter_zones`` carries the parsed filter *cards* (geometry + Tableau
@@ -16000,7 +16073,8 @@ def _emit_slicers(ws_list, page_name, model_table, field_map, warnings=None, sho
     if filter_zones:
         return _emit_dashboard_slicers(
             filter_ws if filter_ws is not None else ws_list,
-            page_name, model_table, field_map, filter_zones, ref_w, ref_h, warnings)
+            page_name, model_table, field_map, filter_zones, ref_w, ref_h, warnings,
+            slicer_scopes_out=slicer_scopes_out)
     visuals = []
     fields = _filter_slicer_fields(ws_list, shown_tokens)
     for i, f in enumerate(fields):

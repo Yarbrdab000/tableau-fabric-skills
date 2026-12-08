@@ -6140,6 +6140,45 @@ def test_narrow_single_numeric_parameter_slicer_sets_responsive_false_and_hides_
     assert objs["general"][0]["properties"]["responsive"]["expr"]["Literal"]["Value"] == "false"
 
 
+def test_dashboard_scoped_filter_emits_nofilter_visual_interactions():
+    # When a dashboard filter card targets >= 2 same-datasource worksheets (Apply to Selected
+    # Worksheets) while excluding another same-datasource worksheet on the same dashboard,
+    # page.json emits explicit PBIR NoFilter visualInteractions so the excluded sheet is not
+    # collapsed by Power BI's default page-wide slicer filtering.
+    f_reg = ("<filter class='categorical' column='[federated.abc].[none:Region:nk]'>"
+             "<groupfilter function='member' level='[none:Region:nk]' member='\"East\"' /></filter>")
+    ws1 = _worksheet("DetailA", "Bar", "[federated.abc].[sum:Sales:qk]",
+                     "[federated.abc].[none:Category:nk]", deps_extra=_INST, filters=f_reg)
+    ws2 = _worksheet("DetailB", "Bar", "[federated.abc].[sum:Profit:qk]",
+                     "[federated.abc].[none:Category:nk]", deps_extra=_INST, filters=f_reg)
+    ws3 = _worksheet("AllSummary", "Bar", "[federated.abc].[sum:Sales:qk]",
+                     "[federated.abc].[none:Region:nk]", deps_extra=_INST)
+    inner = ("<zone h='100000' w='100000' x='0' y='0'>"
+             "<zone h='90000' w='30000' x='0' y='10000' name='AllSummary' id='1' />"
+             "<zone h='45000' w='70000' x='30000' y='10000' name='DetailA' id='2' />"
+             "<zone h='45000' w='70000' x='30000' y='55000' name='DetailB' id='3' />"
+             "<zone name='DetailA' param='[federated.abc].[none:Region:nk]' type-v2='filter' "
+             "h='8000' w='20000' x='30000' y='0' id='20' /></zone>")
+    dash = ("<dashboard name='Dash'><size maxheight='800' maxwidth='1200' />"
+            "<zones>" + inner + "</zones></dashboard>")
+    parts = emit_pbir(parse_twb(_workbook(ws1 + ws2 + ws3, dash)))
+    [page_key] = [k for k in parts if k.endswith("page.json")]
+    page = json.loads(parts[page_key])
+    vis_by_name = {v["name"]: v for v in _visual_parts(parts).values()}
+    [slicer_id] = [n for n, v in vis_by_name.items() if v["visual"]["visualType"] == "slicer"]
+    [summary_id] = [
+        n for n, v in vis_by_name.items()
+        if v["visual"]["visualType"] != "slicer"
+        and any(p["queryRef"].endswith(".Region")
+                for p in v["visual"]["query"]["queryState"].get("Category", {}).get("projections", []))
+    ]
+    assert page["visualInteractions"] == [{
+        "source": slicer_id,
+        "target": summary_id,
+        "type": "NoFilter",
+    }]
+
+
 def test_mixed_constant_and_computed_reference_lines():
     # a column chart with BOTH a constant target and an average line: the constant is rebuilt, the
     # average is deferred, and the warning names only the dropped (computed) line.

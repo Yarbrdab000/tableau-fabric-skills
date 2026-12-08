@@ -14,6 +14,20 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.395.0` -> `2.396.0`): star-schema zero-inflation guards, scoped slicer interactions, `STR()` / parent-grain `FIXED` columns, and nullable-column subtraction.**
+  Guard star-schema top-level `COALESCE(..., 0)` measures with `IF(NOT ISEMPTY('<fact>'), ...)` when
+  their driving table participates in relationships, eliminating thousands of phantom zero rows on
+  dimension axes (fixing blank `Service Provider Details` panels 2 & 3, `(Blank)` month buckets, and
+  228 phantom `Program x Service` rows while preserving genuine zeros). Emit PBIR `NoFilter`
+  `visualInteractions` in `page.json` for Tableau "Apply to Selected Worksheets" dashboard filter cards
+  that target `>= 2` same-datasource sheets while excluding others (restoring `Count of Service Deliveries`).
+  Translate `STR()` via `CONVERT(..., STRING)`, preserve per-island copies of field-referencing
+  dimension calcs across consolidated workbooks, collapse parent-grain `{FIXED [PK]: AGG(child)}`
+  columns via DAX context transition and hidden `(Row Value)` helper columns when referenced by
+  dimension bins (restoring `Avg. Total Score by Age`, `Clients by Age`, and `Days since Participation
+  Bin`, plus 3 additional corpus calcs), and propagate `BLANK()` through subtraction over nullable
+  no-ELSE calculated columns (eliminating fake `-100%` months on `% Change in Score by Month`).
+
 - **`tableau-migration` (skill `2.394.0` -> `2.395.0`): parameter-dependent dynamic bucket dimensions.**
   Promote single-table categorical bucket dimensions referencing interactive what-if parameters
   (`IF`/`ELSEIF`/`IIF`/`CASE` returning `>= 2` literal string labels, such as `Clients above or Below Assessment  Goal`)

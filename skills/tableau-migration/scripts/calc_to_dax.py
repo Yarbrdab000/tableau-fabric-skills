@@ -246,7 +246,7 @@ _DATE_FNS = {
     "DATEPART", "DATEADD", "DATEDIFF", "DATETRUNC", "DATE", "MAKEDATE",
     "ISOWEEK", "ISOWEEKDAY", "ISOYEAR", "DATENAME", "DATETIME",
 }
-_CAST_FNS = {"INT", "FLOAT"}
+_CAST_FNS = {"INT", "FLOAT", "STR"}
 # Scalar ROW-LEVEL functions (string / date / numeric-cast). Available in BOTH measure and column
 # mode: in a measure the argument must itself be measure-valid (an aggregate, an LOD result, a
 # constant, or a parameter) -- a bare row-level [field] argument still raises via the row-field
@@ -534,13 +534,17 @@ class _Parser:
     def __init__(self, toks, resolver, tables_used, mode="measure", param_resolver=None,
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
                  conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=(),
-                 scalar_measure_refs=None, null_safe_comparisons=False):
+                 scalar_measure_refs=None, null_safe_comparisons=False, nullable_columns=()):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
         self.tables_used = tables_used
         self.mode = mode          # "measure" (default) or "column" (row-level)
         self.null_safe_comparisons = bool(null_safe_comparisons)
+        self.nullable_columns = {
+            (str(t).strip().lower(), str(c).strip().lower())
+            for t, c in (nullable_columns or ())
+        }
         # tablecalc: when set (ONLY by translate_tableau_table_calc_to_dax), a table-calculation
         # head is a legal PRIMARY anywhere an expression is legal, so a composite such as
         # ``WINDOW_AVG(SUM([Sales])) + WINDOW_STDEV(SUM([Sales])) * [Param]`` or ``INDEX()/SIZE()``
@@ -1354,7 +1358,11 @@ class _Parser:
             else:
                 dtype = "number"  # SUM/AVG/MEDIAN/COUNT/COUNTD
             self.tables_used.add(table)
-            return (f"{_AGG_MAP[name]}({_dax_table(table)}{_dax_col(col)})", dtype)
+            agg_dax = f"{_AGG_MAP[name]}({_dax_table(table)}{_dax_col(col)})"
+            if (name in ("AVG", "SUM", "MIN", "MAX", "MEDIAN")
+                    and (table.strip().lower(), col.strip().lower()) in self.nullable_columns):
+                self.nullable_values.add(agg_dax)
+            return (agg_dax, dtype)
         # Otherwise the argument is a conditional/arithmetic ROW-level expression
         # (e.g. SUM(IF c THEN v END), SUM([x] * [y])) -> fold with the X-iterator.
         return self._agg_iterator(name)
@@ -1988,8 +1996,16 @@ class _Parser:
         raise _CalcError(f"unsupported string function {name}")
 
     def _cast_fn(self, name):
-        self._next()  # INT / FLOAT
+        self._next()  # INT / FLOAT / STR
         self._expect_op("(")
+        if name == "STR":
+            x = self._expr()
+            self._expect_op(")")
+            if x[1] == "text":
+                return x
+            # CONVERT(x, STRING) preserves BLANK() (verified on Analysis Services) and converts
+            # numbers, dates, and booleans to text without coercing BLANK() to "0" or "".
+            return (f"CONVERT({x[0]}, STRING)", "text")
         x = self._expect_number(self._expr())
         self._expect_op(")")
         if name == "INT":
@@ -2311,7 +2327,20 @@ class _Parser:
             f_table = next(iter(inner_tables))
             xgrain = self._resolve_xgrain(raw_caps, f_table)
             table = f_table
-        return kind, table, cols, inner, xgrain
+        # Nested {FIXED [PK]: AGG(child_col)} in column mode when the grain table is the ONE-side
+        # parent of a direct M:1 relationship from the child table: in a calculated column on the
+        # parent table, DAX context transition via ``CALCULATE(<inner>)`` automatically filters the
+        # child table to the current parent row, keeping the expression single-table on ``table``.
+        parent_context_transition = False
+        if (self._lod_column_context and kind == "FIXED" and table is not None
+                and len(cols) == 1 and not defer_xgrain):
+            extra_tables = (self.tables_used - before) - {table}
+            if len(extra_tables) == 1:
+                child_tbl = next(iter(extra_tables))
+                if self._related_grain_path(child_tbl, table) is not None:
+                    self.tables_used.discard(child_tbl)
+                    parent_context_transition = True
+        return kind, table, cols, inner, xgrain, parent_context_transition
 
     def _lod_cols_dax(self, table, cols):
         return ", ".join(_dax_table(table) + _dax_col(c) for c in cols)
@@ -2320,7 +2349,9 @@ class _Parser:
         # {FIXED d : AGG(...)}        -> CALCULATE(AGG(...), ALLEXCEPT('T', 'T'[d], ...))
         # {AGG(...)} / {FIXED : AGG(...)} (table-scoped, no dims) -> CALCULATE(AGG(...), ALL('T'))
         # {EXCLUDE d : AGG(...)}      -> CALCULATE(AGG(...), REMOVEFILTERS('T'[d], ...))
-        kind, table, cols, inner, xgrain = self._lod_core()
+        kind, table, cols, inner, xgrain, parent_ct = self._lod_core()
+        if parent_ct:
+            return (f"CALCULATE({inner[0]})", inner[1])
         if xgrain is not None:
             # Deferred cross-table FIXED LOD (column mode): broadcast the inner aggregate over the fact,
             # grouped so each fact row sees the value for ITS own grain tuple. Capture the current row's
@@ -2357,7 +2388,9 @@ class _Parser:
         #   the inner -- exactly "add d to the view grain, then roll up", which is INCLUDE.
         if outer_agg not in _AGG_X:
             raise _CalcError(f"{outer_agg} cannot re-aggregate a FIXED LOD")
-        kind, table, cols, inner, xgrain = self._lod_core()
+        kind, table, cols, inner, xgrain, parent_ct = self._lod_core()
+        if parent_ct:
+            return (f"CALCULATE({inner[0]})", inner[1])
         if xgrain is not None:
             # A cross-table FIXED grain broadcast is already a per-fact-row scalar; re-aggregating it
             # would need a SUMMARIZE over a synthetic cross-table grain we cannot prove faithful.
@@ -2709,7 +2742,7 @@ def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measur
 def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, measure_refs=None,
                                         known_tables=None, inline_calcs=None, related_tables=None,
                                         conformed_hubs=None, nullable_measures=(),
-                                        scalar_measure_refs=None):
+                                        scalar_measure_refs=None, nullable_columns=()):
     """Like ``translate_tableau_calc_to_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -2729,13 +2762,14 @@ def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, 
         toks, resolver, param_resolver=param_resolver, measure_refs=measure_refs,
         known_tables=known_tables, inline_calcs=inline_calcs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
-        nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs)
+        nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs,
+        nullable_columns=nullable_columns)
 
 
 def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=None,
                             known_tables=None, inline_calcs=None, related_tables=None,
                             conformed_hubs=None, nullable_measures=(),
-                            scalar_measure_refs=None):
+                            scalar_measure_refs=None, nullable_columns=()):
     """Measure-mode parse + the shared post-parse guards, over an ALREADY-tokenized formula.
 
     Lifted verbatim out of ``translate_tableau_calc_to_dax_typed`` (which now delegates here, so
@@ -2753,7 +2787,8 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
             measure_refs=measure_refs, known_tables=known_tables,
             inline_calcs=inline_calcs, related_tables=related_tables,
             conformed_hubs=conformed_hubs, nullable_measures=nullable_measures,
-            scalar_measure_refs=scalar_measure_refs).parse()
+            scalar_measure_refs=scalar_measure_refs,
+            nullable_columns=nullable_columns).parse()
         # Single-table only: terms spanning >1 table fall back (a relationship path
         # does not guarantee the DAX filter context reproduces Tableau's result).
         if len(tables_used) > 1:

@@ -1357,13 +1357,63 @@ def _aggregate_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
     return flag_measures, filter_bindings
 
 
+_FILTER_TABLE_RE = re.compile(r"\bFILTER\(\s*'((?:[^']|'')+)'\s*,")
+_DIRECT_TABLE_REF_RE = re.compile(
+    r"(?:'((?:[^']|'')+)'\[|\b(?:SUMX|AVERAGEX|MINX|MAXX|COUNTX|MEDIANX)\(\s*'((?:[^']|'')+)'\s*,)"
+)
+
+
+def _guard_star_schema_zero_coalesce(dax, related_tables):
+    """Wrap star-schema top-level ``COALESCE(..., 0)`` measures with ``IF(NOT ISEMPTY('<fact>'), ...)``.
+
+    In Tableau, ``ZN(expr)`` and ``COUNTD(IF cond THEN [id] END)`` return ``0`` only for dimension
+    marks that actually exist in the filtered query result. On a Power BI star schema where a fact
+    table joins to dimension or calendar tables (e.g. ``Contact1`` with 2,640 rows or ``Date``),
+    unguarded ``COALESCE(..., 0)`` evaluates to ``0`` on EVERY dimension row with zero fact rows,
+    flooding bar charts with thousands of phantom zero bars and materializing ``(Blank)`` date
+    buckets. Guarding on ``NOT ISEMPTY('<fact>')`` keeps genuine zeros for slices that have fact
+    rows (e.g. a provider with PY rows and 0 CY rows) while returning ``BLANK()`` for empty slices.
+
+    Fail-closed: only fires when ``related_tables`` is non-empty (single-table models stay
+    byte-identical), ``dax`` is top-level ``COALESCE(..., 0)``, and a single related driving table
+    is unambiguously identified. Visual-calc and implicit row-count base measures bypass this.
+    """
+    if not (isinstance(dax, str) and related_tables):
+        return dax
+    s = dax.strip()
+    if not (s.startswith("COALESCE(") and s.endswith(", 0)")):
+        return dax
+    rel_set = set(related_tables.keys()) if isinstance(related_tables, dict) else set(related_tables)
+    if not rel_set:
+        return dax
+    # Prefer the driving FILTER('Table', ...) table (ignoring FILTER(ALL('Table'), ...)).
+    ftables = {m.group(1).replace("''", "'") for m in _FILTER_TABLE_RE.finditer(s)}
+    if len(ftables) == 1:
+        t = next(iter(ftables))
+        if t in rel_set:
+            t_dax = "'" + t.replace("'", "''") + "'"
+            return f"IF(NOT ISEMPTY({t_dax}), {s})"
+    if not ftables:
+        dtables = {
+            (m.group(1) or m.group(2)).replace("''", "'")
+            for m in _DIRECT_TABLE_REF_RE.finditer(s)
+        }
+        if len(dtables) == 1:
+            t = next(iter(dtables))
+            if t in rel_set:
+                t_dax = "'" + t.replace("'", "''") + "'"
+                return f"IF(NOT ISEMPTY({t_dax}), {s})"
+    return dax
+
+
 def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                    calc_lookup=None, approved_calc_dax=None, synth_measures=None,
                    known_tables=None, table_calc_usages=None, order_resolver=None,
                    flag_measures=None, resolve_for=None, inline_calcs=None,
                    related_tables=None, conformed_hubs=None, calc_outer_aggs=None,
                    row_scalar_table=None, colour_palettes=None, semantic_colours=False,
-                   row_count_tables=None, relationships=None, related_fixed_lod=None):
+                   row_count_tables=None, relationships=None, related_fixed_lod=None,
+                   nullable_columns=()):
     """Translate ``calcs`` and render the ``_Measures`` table TMDL + a per-measure report.
 
     ``calcs`` is an iterable of ``{"name": str, "formula": str}``. Calcs whose name is in
@@ -1612,7 +1662,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             calc.get("formula", ""), _arc(calc), param_resolver=param_resolver,
             measure_refs=measure_refs, known_tables=known_tables, inline_calcs=inline_calcs,
             related_tables=related_tables, conformed_hubs=conformed_hubs,
-            nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs)
+            nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs,
+            nullable_columns=nullable_columns)
         if dax is None and related_fixed_lod and calc.get("related_fixed_lod_usage") is not None:
             match = related_fixed_lod(calc)
             if match is not None:
@@ -1790,6 +1841,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             },
         }
         if dax:
+            dax = _guard_star_schema_zero_coalesce(dax, related_tables)
+            row["dax"] = dax
             if agg_provenance:
                 _gen_measure(
                     name, formula, dax,
@@ -4033,38 +4086,44 @@ def _param_constant_literal(value, dtype):
     return None
 
 
+def _dax_if_has_no_else(dax):
+    """True when top-level ``IF(cond, then_expr)`` has only 2 arguments (returns BLANK on false)."""
+    s = (dax or "").strip()
+    if not (s.startswith("IF(") and s.endswith(")")):
+        return False
+    inner = s[3:-1]
+    depth = 0
+    in_sq = False
+    in_dq = False
+    commas = 0
+    for ch in inner:
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                commas += 1
+    return commas == 1
+
+
 def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relationships=None,
-                       param_resolver=None, seed=None):
+                       param_resolver=None, seed=None, scoped_seed=None, return_scoped=False):
     """Fix-point map ``{ref_key: (home_table, caption, tmdl_type)}`` of the deterministically
     translatable, single-home, typed calc COLUMNS among ``calcs``.
 
-    The column-mode peer of the measures' ``measure_refs`` cascade. A dimension calc that references
-    ANOTHER dimension calc column stubs on a single pass with ``unresolved_reference`` -- the sibling
-    is being CREATED and so is absent from the datasource-metadata resolver. Pre-scan the
-    deterministically-translatable calcs to a fix-point, recording each single-home translation so a
-    later calc can resolve a bare ``[Sibling Calc]`` to ``'Home'[Sibling Calc]`` with its real type.
-
-    ``rc`` is a per-calc resolver selector (``calc -> resolver``) for island scoping; pass
-    ``lambda _c: resolve`` for the un-scoped case. Each recorded calc is dual-keyed by its caption
-    (stripped/lowered) AND its internal ``Calculation_*`` token, so a sibling that references it by
-    either form resolves -- the stored ``column_name`` stays the CAPTION so the emitted
-    ``'Table'[Caption]`` reference targets the real calculated column regardless of which key
-    resolved it. ONLY a deterministic, single-home, typed translation is recorded, so a chain that
-    cannot be faithfully resolved stays a stub (fail-closed). Empty when no calc references a sibling
-    -> a caller's main loop is byte-identical to a single pass.
-
-    Factored out of ``_calc_columns_part`` so the row-level reroute pre-router
-    (``_reroute_row_level_measure_calcs``) shares the EXACT same sibling-resolution semantics.
+    When ``return_scoped=True``, returns ``(column_refs, scoped_refs)`` where ``scoped_refs`` maps
+    each datasource island name to its own ref dictionary so two islands sharing an internal
+    ``Calculation_*`` id (e.g. ``Age`` in Clients vs ``Age (Assessments)`` in Assessments) resolve
+    to their own physical table instead of colliding.
     """
     consumed_lower = consumed_lower or set()
-    # ``seed`` pre-registers refs that are KNOWN rather than derived -- the synthetic calc columns
-    # (Tableau Groups, Bins and Sets) that are spliced onto their home table after assembly and are
-    # therefore absent from the datasource-metadata resolver. Exactly the condition this fix-point
-    # already exists for, so they enter through the same door with the same shape
-    # ``(home_table, caption, tmdl_type)``. Seeding rather than adding a resolver keeps the
-    # DESCRIPTOR untouched, which matters because the descriptor also feeds the M query: a synthetic
-    # column that leaked into it would ask the source for a column that does not exist.
     column_refs = dict(seed or {})
+    scoped_refs = {ds: dict(m) for ds, m in (scoped_seed or {}).items()}
     pending = [c for c in (calcs or [])
                if (c.get("name") or "").lower() not in consumed_lower]
     changed = True
@@ -4073,29 +4132,30 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
         still = []
         for calc in pending:
             cname = calc["name"]
+            ds = calc.get("datasource")
+            eff_refs = column_refs
+            if ds and ds in scoped_refs:
+                eff_refs = dict(column_refs)
+                eff_refs.update(scoped_refs[ds])
             cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
                 calc.get("formula", ""), rc(calc), known_tables=known_tables,
-                column_refs=column_refs, relationships=relationships,
+                column_refs=eff_refs, relationships=relationships,
                 param_resolver=param_resolver)
             if cdax and len(ctabs) == 1 and cdt:
                 entry = (next(iter(ctabs)), cname, _DTYPE_TO_TMDL.get(cdt, "string"))
                 column_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
-                if tid:
+                if tid and str(tid).strip().lower() not in column_refs:
                     column_refs[str(tid).strip().lower()] = entry
+                if ds:
+                    sr = scoped_refs.setdefault(ds, {})
+                    sr[cname.strip().lower()] = entry
+                    if calc.get("base_name"):
+                        sr[str(calc["base_name"]).strip().lower()] = entry
+                    if tid:
+                        sr[str(tid).strip().lower()] = entry
                 changed = True
             elif cdax and len(ctabs) == 0 and cdt:
-                # A ROW-INVARIANT FOUNDATION calc: it renders in column mode (``cdax``) but touches
-                # ZERO physical tables (``TODAY()``/``NOW()``/literals/literal arithmetic, or chains
-                # thereof). It has no single home table, so the ``len(ctabs) == 1`` gate above dropped
-                # it -- leaving every dependent (e.g. ``Age = DATEDIFF('year',[Birthdate],[Today])``)
-                # unresolvable and stubbed as a bare row-level measure. Register it as an INLINE
-                # sentinel so ``_row_field`` splices its already-rendered body into a dependent's row
-                # context (the value is constant per row -> faithful) instead of a ``'Table'[Col]``
-                # reference. Dual-keyed (caption + internal token) like the single-home case; chains
-                # via the fix-point (a second zero-table calc referencing this one re-renders with the
-                # sentinel already in ``column_refs``). Fail-closed: a param ref stubs (cdax falsy) in
-                # column mode, so this truthiness gate never registers one.
                 entry = (_INLINE_REF_SENTINEL, cdax, _DTYPE_TO_TMDL.get(cdt, "string"))
                 column_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
@@ -4105,7 +4165,85 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
             else:
                 still.append(calc)
         pending = still
+    if return_scoped:
+        return column_refs, scoped_refs
     return column_refs
+
+
+def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_tables,
+                                  relationships=None, resolve_for=None,
+                                  param_resolver=None, synthetic_refs=None):
+    """Materialize hidden row-level helper columns for ``{FIXED}`` measure calcs referenced by dim calcs.
+
+    A Tableau calc like ``Age = {FIXED [Contact ID]: MIN(DATEDIFF('year', [Birthdate], TODAY()))}``
+    or ``Days Since Participation = {FIXED [Record ID]: MAX(DATEDIFF('day', ...))}`` carries
+    ``role='measure'`` and translates cleanly as a measure, so ``_reroute_row_level_measure_calcs``
+    keeps it in ``_Measures``. When a dimension calc (e.g. ``Age Bins Label`` or
+    ``Days since Participation Bin``) references that calc by caption or internal id, column mode
+    cannot reference a measure directly. If the referenced ``{FIXED}`` calc ALSO translates cleanly
+    in column mode onto one single table, emit a hidden companion calculated column
+    (``<name> (Row Value)``) on that table and return it as seed refs for ``_calc_columns_part``
+    while keeping the original measure untouched.
+    """
+    if not (measure_calcs and dim_calcs):
+        return {}, {}, {}, set()
+    dim_ref_keys = set()
+    for dc in dim_calcs:
+        for fr in field_references(dc.get("formula") or ""):
+            if not fr["qualified"]:
+                dim_ref_keys.add(fr["caption"].strip().lower())
+    if not dim_ref_keys:
+        return {}, {}, {}, set()
+
+    def _rc(calc):
+        if resolve_for is not None:
+            rr = resolve_for((calc or {}).get("datasource"))
+            if rr is not None:
+                return rr
+        return resolve
+
+    _arc = _anchoring_rc(_rc)
+    # Seed row-invariant foundations (like ``TODAY()``) from dim_calcs so referenced FIXED calcs
+    # can resolve ``[Today]`` during column-mode translation.
+    base_refs = _build_column_refs(
+        dim_calcs, _arc, known_tables, relationships=relationships,
+        param_resolver=param_resolver, seed=synthetic_refs)
+
+    by_table = {}
+    seed_refs = {}
+    scoped_seed = {}
+    nullable_cols = set()
+    for mc in measure_calcs:
+        formula = (mc.get("formula") or "").strip()
+        if "{" not in formula:
+            continue
+        cname = (mc.get("name") or "").strip()
+        tid = str(mc.get("internal_name") or "").strip()
+        keys = {k.lower() for k in (cname, mc.get("base_name"), tid) if k}
+        if not (keys & dim_ref_keys):
+            continue
+        cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
+            formula, _arc(mc), known_tables=known_tables, column_refs=base_refs,
+            relationships=relationships, param_resolver=param_resolver)
+        if not (cdax and len(ctabs) == 1 and cdt):
+            continue
+        target = next(iter(ctabs))
+        col_name = f"{dax_safe_measure_name(cname)} (Row Value)"
+        tmdl_type = _DTYPE_TO_TMDL.get(cdt, "double")
+        by_table[target] = by_table.get(target, "") + T.generate_calc_column_tmdl(
+            col_name, formula, cdax, tmdl_type=tmdl_type, is_hidden=True,
+            translated_by="deterministic (dimension-referenced FIXED LOD row value)")
+        entry = (target, col_name, tmdl_type)
+        ds = mc.get("datasource")
+        if ds:
+            sr = scoped_seed.setdefault(ds, {})
+            for k in keys:
+                sr[k] = entry
+        for k in keys:
+            seed_refs.setdefault(k, entry)
+        if "CALCULATE(" in cdax or _dax_if_has_no_else(cdax):
+            nullable_cols.add((target.lower(), col_name.lower()))
+    return by_table, seed_refs, scoped_seed, nullable_cols
 
 
 def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
@@ -4236,7 +4374,8 @@ def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
 def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
                        date_table=None, active_date_cols=None, consumed=None,
                        approved_calc_dax=None, known_tables=None, resolve_for=None,
-                       relationships=None, param_resolver=None, synthetic_refs=None):
+                       relationships=None, param_resolver=None, synthetic_refs=None,
+                       scoped_seed=None, nullable_seed_cols=()):
     """Translate row-level (dimension) ``dim_calcs`` via column mode and group the rendered
     calculated-column TMDL by target table, plus a per-column report.
 
@@ -4331,22 +4470,16 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
     # the deterministically-translatable dim calcs to a fix-point. Factored into the shared
     # ``_build_column_refs`` so the row-level reroute pre-router uses the EXACT same semantics. Empty
     # when no calc references a sibling -> the main loop is byte-identical to the prior single pass.
-    column_refs = _build_column_refs(dim_calcs, _arc, known_tables, consumed_lower=consumed_lower,
-                                     relationships=relationships, param_resolver=param_resolver,
-                                     seed=synthetic_refs)
+    column_refs, scoped_col_refs = _build_column_refs(
+        dim_calcs, _arc, known_tables, consumed_lower=consumed_lower,
+        relationships=relationships, param_resolver=param_resolver,
+        seed=synthetic_refs, scoped_seed=scoped_seed, return_scoped=True)
+    nullable_seed = {(t.lower(), c.lower()) for t, c in (nullable_seed_cols or ())}
     for calc in dim_calcs or []:
         name, formula = calc["name"], calc.get("formula", "")
         if name.lower() in consumed_lower:
             continue
         if _is_row_level_constant_calc(calc):
-            # Tableau's row-level constant (its stock 1-per-row field, or any hand-written literal
-            # calc) -> a real column of that constant on the fact (anchor) table, summarizeBy sum so
-            # dropping it into a visual SUMs to n*k, matching Tableau's auto-aggregation. Faithful,
-            # unlike the nonsense ``measure = k`` the measure path would emit -- which evaluates once
-            # and always returns k, so ``SUM([Number of Records])`` came back 1 instead of the row
-            # count. Deliberately NOT registered in ``column_refs``: a measure's
-            # ``SUM([Number of Records])`` keeps using the compiler's COUNTROWS path, which fails
-            # closed on an ambiguous multi-table count -- a guarantee a blanket column ref would lose.
             _lit = (calc.get("formula") or "").strip()
             _int = "." not in _lit
             by_table[anchor_table] = by_table.get(anchor_table, "") + T.generate_calc_column_tmdl(
@@ -4377,9 +4510,23 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
                 "date_bound": True, "date_table": date_table, "date_attribute": date_column,
             })
             continue
-        dax, reason, tables_used = translate_tableau_calc_to_column_dax(
-            formula, _arc(calc), column_refs=column_refs, relationships=relationships,
-            param_resolver=param_resolver)
+        ds = calc.get("datasource")
+        eff_col_refs = column_refs
+        if ds and ds in scoped_col_refs:
+            eff_col_refs = dict(column_refs)
+            eff_col_refs.update(scoped_col_refs[ds])
+        use_null_safe = False
+        if nullable_seed and formula.strip().upper().startswith(("IF ", "IF(", "IIF(")):
+            for fr in field_references(formula):
+                if not fr["qualified"]:
+                    hit = eff_col_refs.get(fr["caption"].strip().lower())
+                    if hit and (hit[0].lower(), hit[1].lower()) in nullable_seed:
+                        use_null_safe = True
+                        break
+        dax, reason, tables_used, _cdt = translate_tableau_calc_to_column_dax_typed(
+            formula, _arc(calc), known_tables=known_tables, column_refs=eff_col_refs,
+            relationships=relationships, param_resolver=param_resolver,
+            null_safe_comparisons=use_null_safe)
         if dax and len(tables_used) == 1:
             target = next(iter(tables_used))
         elif len(tables_used) == 1:          # untranslatable but single known home
@@ -5381,6 +5528,16 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # each calc is emitted through exactly one mode (the pre-router above has already decided which).
     _const_param_resolver = build_parameter_constant_resolver(parameters)
     _dim_consumed = (set(consumed) | flag_source_names) if flag_source_names else set(consumed)
+    _fixed_ref_cols_by_table, _fixed_seed_refs, _fixed_scoped_seed, _fixed_nullable = (
+        _dim_referenced_fixed_columns(
+            calcs, dim_calcs, resolve, known_tables=set(table_names),
+            relationships=all_rels, resolve_for=_raw_scoped_resolver,
+            param_resolver=_const_param_resolver, synthetic_refs=synthetic_refs)
+    )
+    _combined_seed = dict(synthetic_refs or {})
+    for _fk, _fv in _fixed_seed_refs.items():
+        _combined_seed.setdefault(_fk, _fv)
+
     pbuckets = _emit_param_bucket_dimensions(
         dim_calcs, resolve, param_resolver,
         known_tables=set(table_names),
@@ -5388,7 +5545,7 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         consumed_lower=_dim_consumed,
         relationships=all_rels, resolve_for=_raw_scoped_resolver,
         const_param_resolver=_const_param_resolver,
-        synthetic_refs=synthetic_refs)
+        synthetic_refs=_combined_seed)
     if pbuckets["consumed"]:
         _dim_consumed = _dim_consumed | pbuckets["consumed"]
 
@@ -5398,10 +5555,20 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         approved_calc_dax=approved_calc_dax, known_tables=set(table_names),
         resolve_for=_raw_scoped_resolver, relationships=all_rels,
         param_resolver=_const_param_resolver,
-        synthetic_refs=synthetic_refs,
+        synthetic_refs=_combined_seed,
+        scoped_seed=_fixed_scoped_seed,
+        nullable_seed_cols=_fixed_nullable,
         consumed=_dim_consumed if _dim_consumed else consumed)
+    for _ftbl, _fblk in _fixed_ref_cols_by_table.items():
+        calc_columns_by_table[_ftbl] = _fblk + calc_columns_by_table.get(_ftbl, "")
     if pbuckets["report_rows"]:
         calc_column_report.extend(pbuckets["report_rows"])
+    nullable_calc_columns = {
+        (row.get("table"), row.get("column"))
+        for row in calc_column_report
+        if row.get("status") == "translated" and row.get("table") and row.get("column")
+        and _dax_if_has_no_else(row.get("dax"))
+    }
     # FIX C -- keep the INLINE-sentinel foundation entries OUT of the measure-side resolver. A
     # row-invariant foundation calc (``_INLINE_REF_SENTINEL`` first slot) is meaningful only to the
     # column translator's ``_row_field`` (which splices its body at row level). The measure resolvers
@@ -5575,7 +5742,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         resolve_for=_measure_scoped_resolver,
         flag_measures=flag_measures, inline_calcs=inline_calcs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
-        calc_outer_aggs=calc_outer_aggs, related_fixed_lod=related_fixed_lod)
+        calc_outer_aggs=calc_outer_aggs, related_fixed_lod=related_fixed_lod,
+        nullable_columns=nullable_calc_columns)
     parts["definition/tables/_Measures.tmdl"] = measures_table
     table_names.append("_Measures")
 

@@ -3165,9 +3165,9 @@ _CASES_DIM_CALCS = [{"name": "Date Filter Case", "internal_name": "Calculation_d
 _CASES_CONSUMER = [{"name": "Open Cases in Range",
                     "formula": "COUNTD(IF [Date Filter Case] THEN [Case Id] END)"}]
 _CASES_INLINED_DAX = (
-    "COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK('Cases'[Case_Id]), "
+    "IF(NOT ISEMPTY('Cases'), COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK('Cases'[Case_Id]), "
     "FILTER('Cases', ('Cases'[Intake_Created_Date] >= [Start Date Value] && "
-    "'Cases'[Intake_Created_Date] <= [End Date Value]))), 0)")
+    "'Cases'[Intake_Created_Date] <= [End Date Value]))), 0))")
 
 
 def test_stage2_inline_date_window_measure_translates_end_to_end():
@@ -3705,6 +3705,25 @@ def test_param_bucket_dimension_emits_disconnected_table_and_skips_blank_stub():
     assert "NOT ISBLANK('Assessments'[Score])" in rep["param_buckets"][0]["bucket_dax"]
     assert rep["calc_column_coverage"]["summary"]["stub"] == 0
     assert rep["calc_column_coverage"]["summary"]["translated"] == 1
+
+
+def test_star_schema_coalesce_zero_guard_and_dim_referenced_fixed_column():
+    # On a related star schema, top-level COALESCE(..., 0) measures guard on NOT ISEMPTY('<fact>')
+    # so empty dimension slices (e.g. uninvolved Contacts or (Blank) Date rows) stay BLANK instead
+    # of flooding charts with thousands of phantom zeros; on a relationship-free model they stay
+    # untouched. Also verifies a {FIXED} measure referenced by a dimension bin materializes a
+    # hidden (Row Value) column so the dependent bin translates cleanly.
+    g = am._guard_star_schema_zero_coalesce(
+        "COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK('Contact'[Id]), "
+        "TREATAS(CALCULATETABLE(VALUES('SD'[ContactId]), FILTER('SD', 'SD'[CY])), 'Contact'[Id])), 0)",
+        {"SD": [("Contact", "ContactId", "Id")]},
+    )
+    assert g.startswith("IF(NOT ISEMPTY('SD'), COALESCE(")
+    assert am._guard_star_schema_zero_coalesce("COALESCE(SUM('SD'[Q]), 0)", {}) == "COALESCE(SUM('SD'[Q]), 0)"
+    assert am._guard_star_schema_zero_coalesce("COALESCE(SUM('SD'[Q]), 0)", {"SD": [("Date", "D", "D")]}) == (
+        "IF(NOT ISEMPTY('SD'), COALESCE(SUM('SD'[Q]), 0))"
+    )
+
 
 
 

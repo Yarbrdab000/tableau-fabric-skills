@@ -825,7 +825,6 @@ COLUMN_FALLBACKS = [
     "LTRIM([Region])",
     "RTRIM([Region])",
     'SPLIT([Region], ",", 1)',                    # no general DAX equivalent
-    "STR([Sales])",                               # culture-sensitive formatting
     'DATE("2020-01-01")',                         # DATE(text) is culture-sensitive parsing
     'DATENAME("day", [Order Date])',              # single-char FORMAT token is ambiguous -> not mapped
     'DATENAME("quarter", [Order Date])',          # no faithful quarter-NAME FORMAT token
@@ -3009,4 +3008,47 @@ def test_null_safe_comparisons_guards_non_literal_operands_in_column_mode():
         fields.get, param_resolver=pres, null_safe_comparisons=True,
     )
     assert dax_bad is None
+
+
+def test_str_cast_and_parent_grain_fixed_lod_in_column_mode():
+    # STR() maps to CONVERT(..., STRING) (and passthrough for text), enabling age-bin label
+    # expressions like STR(INT([Age]/5)*5) + "-" + STR(INT([Age]/5)*5+4) while preserving BLANK().
+    fields = {
+        "Age": ("Contact", "Age", "int64"),
+        "Segment": ("Contact", "Segment", "string"),
+        "Record ID": ("Engagement", "Id", "string"),
+        "Delivery Date": ("Delivery", "DeliveryDate", "dateTime"),
+    }
+    dax, reason, tables, dtype = translate_tableau_calc_to_column_dax_typed(
+        'STR(INT([Age] / 5) * 5) + "-" + STR(INT([Age] / 5) * 5 + 4)', fields.get)
+    assert reason == "ok" and tables == {"Contact"} and dtype == "text"
+    assert "CONVERT(TRUNC(DIVIDE('Contact'[Age], 5)) * 5, STRING)" in dax
+    dax_txt, _, _, dtype_txt = translate_tableau_calc_to_column_dax_typed("STR([Segment])", fields.get)
+    assert dax_txt == "'Contact'[Segment]" and dtype_txt == "text"
+
+    # Parent-grain {FIXED [Record ID]: MAX([Delivery Date])} on Engagement (1) <- Delivery (*)
+    # collapses via DAX context transition CALCULATE(MAX('Delivery'[DeliveryDate])) onto Engagement.
+    rels = [{"from_table": "Delivery", "from_col": "EngagementId",
+             "to_table": "Engagement", "to_col": "Id"}]
+    dax_lod, reason_lod, tables_lod, dtype_lod = translate_tableau_calc_to_column_dax_typed(
+        "{FIXED [Record ID]: MAX(DATEDIFF('day', {FIXED [Record ID]: MAX([Delivery Date])}, TODAY()))}",
+        fields.get, known_tables={"Engagement", "Delivery"}, relationships=rels)
+    assert reason_lod == "ok" and tables_lod == {"Engagement"} and dtype_lod == "number"
+    assert "CALCULATE(MAX('Delivery'[DeliveryDate]))" in dax_lod
+
+
+def test_nullable_columns_guard_subtraction_against_blank_coercion():
+    # In DAX, BLANK() - 105 = -105, which turns a month with blank Last Score into -100%.
+    # Passing nullable_columns propagates BLANK() through subtraction just like Tableau SQL.
+    fields = {
+        "Last": ("Assessments", "Last", "double"),
+        "First": ("Assessments", "First", "double"),
+    }
+    dax, reason, _, _ = translate_tableau_calc_to_dax_typed(
+        "(AVG([Last]) - AVG([First])) / AVG([First])",
+        fields.get, nullable_columns={("Assessments", "Last"), ("Assessments", "First")})
+    assert reason == "ok"
+    assert "NOT ISBLANK(AVERAGE('Assessments'[Last]))" in dax
+    assert "NOT ISBLANK(AVERAGE('Assessments'[First]))" in dax
+
 

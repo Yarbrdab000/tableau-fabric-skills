@@ -650,9 +650,13 @@ def extract_calculations(xml_text, *, include_dimensions=False):
             if not include_dimensions:
                 skipped.append({"name": caption, "reason": f"non-measure calculated field (role={role})"})
                 continue
-            row_filter = (col.get("datatype") == "boolean"
-                          and "[parameters]." in formula.casefold())
-            emitted = _claim(caption, formula, col, row_filter=row_filter)
+            # Preserve per-island copies of field-referencing dimension calcs across consolidated
+            # multi-datasource workbooks (e.g. ``Age Bins Label`` authored in both Clients and
+            # Assessments, plus parameter-driven row filters) so each island materializes its own
+            # column on its own physical table instead of dropping the second island as a duplicate.
+            # Zero-field constants like ``TODAY()`` stay single-copy.
+            per_island_dim = ("[" in formula)
+            emitted = _claim(caption, formula, col, row_filter=per_island_dim)
             if emitted is None:
                 skipped.append({"name": caption, "reason": "duplicate calculated-field name"})
                 continue
