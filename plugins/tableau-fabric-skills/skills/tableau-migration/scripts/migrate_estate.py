@@ -805,11 +805,12 @@ def _viz_adapter(cand, layout=None):
     supports_field_map = "field_map" in params
     supports_column = "column_binding" in params
     supports_region = "region_binding" in params
+    supports_month_trunc = "month_trunc_binding" in params
     supports_resources = "resources" in params
     supports_layout = "layout" in params
     def _call(twb_text, name, date_binding=None, measure_binding=None, row_count_binding=None,
               param_binding=None, model_table=None, field_map=None, column_binding=None,
-              resources=None, region_binding=None):
+              resources=None, region_binding=None, month_trunc_binding=None):
         if name_kwargs:
             kwargs = {k: name for k in name_kwargs}
             if supports_date and date_binding is not None:
@@ -828,6 +829,8 @@ def _viz_adapter(cand, layout=None):
                 kwargs["column_binding"] = column_binding
             if supports_region and region_binding is not None:
                 kwargs["region_binding"] = region_binding
+            if supports_month_trunc and month_trunc_binding is not None:
+                kwargs["month_trunc_binding"] = month_trunc_binding
             if supports_resources and resources:
                 kwargs["resources"] = resources
             if supports_layout and layout:
@@ -2360,6 +2363,68 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                     if s_key in field_remap:
                         s_entry["field"] = dict(field_remap[s_key])
 
+        # Also wrap any visual-level ``wsfilter-nonnull-*`` measure filter with the same
+        # row-predicate / parameter-bucket filters so "is not blank" filters (e.g. Service
+        # Efficacy's non-null ``% Change in Score``) evaluate inside the visual's active window.
+        fc_filters = (j.get("filterConfig") or {}).get("filters")
+        if isinstance(fc_filters, list):
+            for fc_item in fc_filters:
+                if not (isinstance(fc_item, dict)
+                        and str(fc_item.get("name") or "").startswith("wsfilter-nonnull")):
+                    continue
+                fc_field = fc_item.get("field")
+                if not (isinstance(fc_field, dict) and "Measure" in fc_field):
+                    continue
+                fc_base = _projection_base_dax(fc_field)
+                if not fc_base:
+                    continue
+                fc_key = (
+                    json.dumps(fc_field, sort_keys=True),
+                    tuple((rf["table"], rf["predicate_dax"]) for rf in row_filters),
+                )
+                wrap = wrap_cache.get(fc_key)
+                if wrap is None:
+                    srcs = sorted(
+                        {s.get("token") for s in (specs or []) if s.get("token")}
+                        | {b.get("calc_name") for b in active_buckets if b.get("calc_name")}
+                    )
+                    wname = _wrapper_measure_name(
+                        {"field": fc_field, "nativeQueryRef": (fc_field.get("Measure") or {}).get("Property") or ""},
+                        row_filters, reserved_lower)
+                    fexpr = ", ".join(
+                        f"FILTER({_dax_table_ref(rf['table'])}, {rf['predicate_dax']})"
+                        for rf in row_filters
+                    )
+                    wdax = f"CALCULATE({fc_base}, {fexpr})"
+                    tby = (
+                        "deterministic (dynamic parameter-bucket visual wrapper)"
+                        if active_buckets else "deterministic (row-predicate visual wrapper)"
+                    )
+                    wblock = _tg.generate_measure_tmdl(
+                        wname,
+                        "filtered by %s" % ", ".join(srcs) if srcs else "",
+                        wdax,
+                        translated_by=tby,
+                        format_string=_inherited_format_string(fc_field, format_index))
+                    wrap = {"name": wname, "block": wblock, "dax": wdax}
+                    wrap_cache[fc_key] = wrap
+                    measure_blocks.append(wblock)
+                fc_item["field"] = {
+                    "Measure": {
+                        "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                        "Property": wrap["name"],
+                    }
+                }
+                flt_obj = fc_item.get("filter") or {}
+                for fr in (flt_obj.get("From") or []):
+                    if isinstance(fr, dict):
+                        fr["Entity"] = "_Measures"
+                for wh in (flt_obj.get("Where") or []):
+                    cond = (wh or {}).get("Condition") if isinstance(wh, dict) else None
+                    cmp_node = (((cond or {}).get("Not") or {}).get("Expression") or {}).get("Comparison")
+                    if isinstance(cmp_node, dict) and isinstance(cmp_node.get("Left"), dict) and "Measure" in cmp_node["Left"]:
+                        cmp_node["Left"]["Measure"]["Property"] = wrap["name"]
+
         new_fc, removed = _strip_flag_measure_filters(
             j.get("filterConfig"),
             {s.get("flag_measure") for s in (specs or []) if s.get("flag_measure")},
@@ -2396,6 +2461,327 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
     if hasattr(_tg, "stabilize_lineage_tags"):
         _tg.stabilize_lineage_tags(out_model)
     return out_report, out_model, wrapped
+
+
+def _column_meta_from_model(model_parts):
+    """``{(table_lower, col_lower): {"dataType": str|None, "sortByColumn": str|None}}`` parsed from
+    emitted table TMDL parts."""
+    meta = {}
+    if not isinstance(model_parts, dict):
+        return meta
+    col_re = re.compile(r"^\tcolumn\s+(?:'((?:[^']|'')+)'|([^\s=]+))")
+    dt_re = re.compile(r"^\t\tdataType:\s*(\S+)")
+    sort_re = re.compile(r"^\t\tsortByColumn:\s*(?:'((?:[^']|'')+)'|(\S+))")
+    for path, content in model_parts.items():
+        p = str(path).replace("\\", "/")
+        if not (isinstance(content, str) and p.startswith("definition/tables/") and p.endswith(".tmdl")):
+            continue
+        table, _cols = _parse_tmdl_columns(content)
+        if not table:
+            continue
+        t_low = table.lower()
+        cur = None
+        for line in content.splitlines():
+            m = col_re.match(line)
+            if m:
+                cname = (m.group(1).replace("''", "'") if m.group(1) is not None else m.group(2))
+                cur = meta.setdefault((t_low, cname.lower()), {"dataType": None, "sortByColumn": None, "name": cname})
+                continue
+            if cur is not None:
+                if line.startswith("\t") and not line.startswith("\t\t"):
+                    cur = None
+                    continue
+                md = dt_re.match(line)
+                if md:
+                    cur["dataType"] = md.group(1)
+                    continue
+                ms = sort_re.match(line)
+                if ms:
+                    cur["sortByColumn"] = (ms.group(1).replace("''", "'") if ms.group(1) is not None else ms.group(2))
+    return meta
+
+
+def _dax_param_literal(raw_val, dtype):
+    """Format a Tableau parameter member value as a DAX literal matching the parameter column type."""
+    s = str(raw_val).strip()
+    if (dtype or "").lower() in ("int64", "double", "integer", "real", "decimal"):
+        try:
+            float(s)
+            return s
+        except ValueError:
+            pass
+    if (dtype or "").lower() == "boolean":
+        return "TRUE()" if s.lower() in ("true", "1") else "FALSE()"
+    return '"' + s.replace('"', '""') + '"'
+
+
+def _unique_swap_measure_name(base_label, suffix, reserved_lower):
+    """Allocate a readable, collision-free measure name for a synthesized sheet-swap measure."""
+    clean = re.sub(r"[^A-Za-z0-9 %._/()-]+", " ", (base_label or "Measure")).strip()
+    clean = re.sub(r"\s+", " ", clean) or "Measure"
+    cand = f"{clean} {suffix}" if suffix else clean
+    if cand.lower() not in reserved_lower:
+        reserved_lower.add(cand.lower())
+        return cand
+    i = 2
+    while f"{cand} {i}".lower() in reserved_lower:
+        i += 1
+    out = f"{cand} {i}"
+    reserved_lower.add(out.lower())
+    return out
+
+
+def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param_binding):
+    """Synthesize live ``SWITCH([<Param> Value], ...)`` measures and conditional reference lines
+    for paired dashboard sheet-swap zones (where a collapsed ``w=0``/``h=0`` worksheet swaps in for
+    its active partner in the same container).
+
+    Supports:
+      1. Equal-slot KPI cards (``multiRowCard`` / ``cardVisual``): switches each differing KPI slot
+         live between the active and collapsed sheets' measures (carrying any extra non-surfaced
+         single-value filter from the collapsed sheet via ``CALCULATE``).
+      2. Monthly/cartesian charts with a collapsed Goal reference line: hides the baseline series
+         in Goal mode, switches the primary series to cumulative running total when the collapsed
+         sheet uses ``RUNNING_SUM``, and attaches a conditional ``y1AxisReferenceLine`` that shows
+         only in the collapsed sheet's parameter state.
+    """
+    pairs = ((rebuilt or {}).get("ir") or {}).get("dashboard_swap_pairs") or []
+    if not (pairs and isinstance(report_parts, dict) and isinstance(model_parts, dict)
+            and isinstance(param_binding, dict)):
+        return report_parts, model_parts, []
+    measures_tmdl = model_parts.get("definition/tables/_Measures.tmdl")
+    if not isinstance(measures_tmdl, str):
+        return report_parts, model_parts, []
+    try:
+        from . import tmdl_generate as _tg
+    except ImportError:
+        try:
+            import tmdl_generate as _tg
+        except ImportError:
+            return report_parts, model_parts, []
+
+    pvals = param_binding.get("values") or {}
+    pvals_ci = {}
+    for k, v in pvals.items():
+        if not isinstance(v, dict):
+            continue
+        k_norm = str(k).strip().strip("[]").strip().lower()
+        if k_norm:
+            pvals_ci[k_norm] = v
+        c_norm = str(v.get("caption") or "").strip().lower()
+        if c_norm and c_norm not in pvals_ci:
+            pvals_ci[c_norm] = v
+    col_meta = _column_meta_from_model(model_parts)
+    format_index = _declared_format_index(model_parts)
+    existing_measures, _ = _model_object_names(model_parts)
+    reserved_lower = set(existing_measures or ())
+
+    visual_paths = {}
+    for p in report_parts:
+        pn = str(p).replace("\\", "/")
+        if pn.endswith("/visual.json") and "/visuals/" in pn:
+            visual_paths[pn.split("/")[-2]] = p
+
+    out_report = dict(report_parts)
+    out_model = dict(model_parts)
+    measure_blocks = []
+    merged = []
+
+    for pair in pairs:
+        pid = str(pair.get("param_id") or "").strip()
+        pcap = str(pair.get("param_caption") or "").strip()
+        pval = (pvals.get(pid) or pvals_ci.get(pid.lower())
+                or pvals_ci.get(pcap.lower()))
+        if not (isinstance(pval, dict) and pval.get("table") and pval.get("measure")):
+            continue
+        p_table, p_meas = pval["table"], pval["measure"]
+        p_ref = f"{_dax_table_ref(p_table)}[{p_meas}]"
+        # Detect parameter value column dataType from its TMDL table.
+        p_dtype = None
+        for (tl, _cl), m in col_meta.items():
+            if tl == p_table.lower() and not _cl.endswith(" label"):
+                p_dtype = m.get("dataType")
+                break
+        active_lit = _dax_param_literal(pair.get("active_val"), p_dtype)
+        collapsed_lit = _dax_param_literal(pair.get("collapsed_val"), p_dtype)
+
+        extra_filter_args = []
+        for ef in (pair.get("collapsed_extra_filters") or []):
+            ee, ep, ev = ef.get("entity"), ef.get("property"), ef.get("value")
+            if not (ee and ep):
+                continue
+            em = col_meta.get((ee.lower(), ep.lower())) or {}
+            edt = em.get("dataType") or ef.get("datatype")
+            elit = _dax_param_literal(ev, edt)
+            extra_filter_args.append(f"{_dax_table_ref(ee)}[{ep}] = {elit}")
+
+        cstate = pair.get("collapsed_state") or {}
+        cref_lines = pair.get("collapsed_ref_lines") or {}
+
+        for vis_name in (pair.get("active_visuals") or []):
+            vpath = visual_paths.get(vis_name)
+            if not vpath:
+                continue
+            try:
+                j = json.loads(out_report[vpath])
+            except (TypeError, ValueError):
+                continue
+            vis = j.get("visual") or {}
+            vtype = vis.get("visualType")
+            qs = ((vis.get("query") or {}).get("queryState")) or {}
+            changed = False
+
+            # Case 1: equal-slot KPI card swap (multiRowCard / cardVisual)
+            if vtype in ("multiRowCard", "cardVisual") and pair.get("collapsed_visual_type") == "card":
+                role = "Values" if "Values" in qs else ("Data" if "Data" in qs else None)
+                a_projs = (qs.get(role) or {}).get("projections") or [] if role else []
+                c_projs = ((cstate.get("Values") or cstate.get("Data") or {}).get("projections") or [])
+                if role and len(a_projs) == len(c_projs) >= 1:
+                    for ap, cp in zip(a_projs, c_projs):
+                        af, cf = ap.get("field"), cp.get("field")
+                        if not (isinstance(af, dict) and isinstance(cf, dict)):
+                            continue
+                        if json.dumps(af, sort_keys=True) == json.dumps(cf, sort_keys=True):
+                            continue
+                        a_dax = _projection_base_dax(af)
+                        c_dax = _projection_base_dax(cf)
+                        if not (a_dax and c_dax):
+                            continue
+                        if extra_filter_args:
+                            c_dax = f"CALCULATE({c_dax}, {', '.join(extra_filter_args)})"
+                        sw_dax = f"SWITCH({p_ref}, {active_lit}, {a_dax}, {collapsed_lit}, {c_dax})"
+                        fmt = (_inherited_format_string(af, format_index)
+                               or _inherited_format_string(cf, format_index))
+                        mname = _unique_swap_measure_name(
+                            ap.get("nativeQueryRef") or "KPI", "(Swap)", reserved_lower)
+                        measure_blocks.append(_tg.generate_measure_tmdl(
+                            mname,
+                            f"sheet swap '{pair.get('active_ws')}' <-> '{pair.get('collapsed_ws')}'",
+                            sw_dax,
+                            translated_by="deterministic (parameter sheet-swap merge)",
+                            format_string=fmt))
+                        ap["field"] = {
+                            "Measure": {
+                                "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                "Property": mname,
+                            }
+                        }
+                        changed = True
+
+            # Case 2: cartesian chart swap with a conditional reference line (e.g. vs PY <-> vs Goal)
+            elif (vtype in ("clusteredColumnChart", "clusteredBarChart", "columnChart", "barChart", "lineChart")
+                  and cref_lines.get("y1AxisReferenceLine")):
+                y_projs = (qs.get("Y") or {}).get("projections") or []
+                cat_projs = (qs.get("Category") or {}).get("projections") or []
+                if len(y_projs) == 2:
+                    y0_dax = _projection_base_dax(y_projs[0].get("field"))
+                    y1_dax = _projection_base_dax(y_projs[1].get("field"))
+                    if y0_dax:
+                        sw0_dax = f"SWITCH({p_ref}, {active_lit}, {y0_dax}, BLANK())"
+                        m0 = _unique_swap_measure_name(
+                            y_projs[0].get("nativeQueryRef") or "Baseline", "(Swap)", reserved_lower)
+                        measure_blocks.append(_tg.generate_measure_tmdl(
+                            m0,
+                            f"sheet swap '{pair.get('active_ws')}' <-> '{pair.get('collapsed_ws')}'",
+                            sw0_dax,
+                            translated_by="deterministic (parameter sheet-swap merge)",
+                            format_string=_inherited_format_string(y_projs[0].get("field"), format_index)))
+                        y_projs[0]["field"] = {
+                            "Measure": {
+                                "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                "Property": m0,
+                            }
+                        }
+                        changed = True
+                    if y1_dax and pair.get("collapsed_has_running_sum") and cat_projs:
+                        ccol = ((cat_projs[0].get("field") or {}).get("Column")) or {}
+                        cat_ent = ((ccol.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
+                        cat_prop = ccol.get("Property")
+                        if cat_ent and cat_prop:
+                            cmeta = col_meta.get((cat_ent.lower(), cat_prop.lower())) or {}
+                            sort_col = cmeta.get("sortByColumn") or cat_prop
+                            ctref = _dax_table_ref(cat_ent)
+                            if sort_col != cat_prop:
+                                allsel = f"ALLSELECTED({ctref}[{cat_prop}], {ctref}[{sort_col}])"
+                            else:
+                                allsel = f"ALLSELECTED({ctref}[{cat_prop}])"
+                            cum_dax = (
+                                f"IF(NOT ISBLANK({y1_dax}), "
+                                f"SUMX(FILTER({allsel}, {ctref}[{sort_col}] <= MAX({ctref}[{sort_col}])), CALCULATE({y1_dax})))"
+                            )
+                            sw1_dax = f"SWITCH({p_ref}, {active_lit}, {y1_dax}, {collapsed_lit}, {cum_dax})"
+                            m1 = _unique_swap_measure_name(
+                                y_projs[1].get("nativeQueryRef") or "Current", "(Swap)", reserved_lower)
+                            measure_blocks.append(_tg.generate_measure_tmdl(
+                                m1,
+                                f"sheet swap '{pair.get('active_ws')}' <-> '{pair.get('collapsed_ws')}'",
+                                sw1_dax,
+                                translated_by="deterministic (parameter sheet-swap merge)",
+                                format_string=_inherited_format_string(y_projs[1].get("field"), format_index)))
+                            y_projs[1]["field"] = {
+                                "Measure": {
+                                    "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                    "Property": m1,
+                                }
+                            }
+                            changed = True
+
+                new_rls = []
+                for idx_rl, rl in enumerate(cref_lines.get("y1AxisReferenceLine") or []):
+                    props = rl.get("properties") if isinstance(rl, dict) else None
+                    val_expr = ((props or {}).get("value") or {}).get("expr") if isinstance(props, dict) else None
+                    if not isinstance(val_expr, dict):
+                        continue
+                    if "Measure" in val_expr:
+                        ref_dax = _projection_base_dax(val_expr)
+                    elif "Literal" in val_expr:
+                        raw_l = str((val_expr.get("Literal") or {}).get("Value") or "").rstrip("DL")
+                        ref_dax = raw_l if raw_l else None
+                    else:
+                        ref_dax = None
+                    if not ref_dax:
+                        continue
+                    rl_dax = f"SWITCH({p_ref}, {collapsed_lit}, {ref_dax}, BLANK())"
+                    dname_raw = (((props.get("displayName") or {}).get("expr") or {}).get("Literal") or {}).get("Value") or "'Goal'"
+                    dlabel = str(dname_raw).strip("'")
+                    rmeas = _unique_swap_measure_name(f"{dlabel} Line", "(Swap)", reserved_lower)
+                    measure_blocks.append(_tg.generate_measure_tmdl(
+                        rmeas,
+                        f"conditional reference line for '{pair.get('collapsed_ws')}'",
+                        rl_dax,
+                        translated_by="deterministic (parameter sheet-swap reference line)"))
+                    rl_copy = json.loads(json.dumps(rl))
+                    rl_copy["properties"]["value"] = {
+                        "expr": {
+                            "Measure": {
+                                "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                "Property": rmeas,
+                            }
+                        }
+                    }
+                    new_rls.append(rl_copy)
+                if new_rls:
+                    vis.setdefault("objects", {})["y1AxisReferenceLine"] = new_rls
+                    changed = True
+
+            if changed:
+                out_report[vpath] = json.dumps(j, indent=2)
+                merged.append({
+                    "visual": vis_name,
+                    "active_ws": pair.get("active_ws"),
+                    "collapsed_ws": pair.get("collapsed_ws"),
+                    "param": pcap or pid,
+                })
+
+    if not measure_blocks:
+        return report_parts, model_parts, []
+    out_model["definition/tables/_Measures.tmdl"] = _append_measure_blocks_to_measures_table(
+        measures_tmdl, measure_blocks)
+    try:
+        _tg.stabilize_lineage_tags(out_model)
+    except AttributeError:
+        pass
+    return out_report, out_model, merged
 
 
 def _date_binding_from_model(res_report):
@@ -2625,6 +3011,38 @@ def _region_binding_from_model(model_parts):
     except ImportError:
         import assemble_model as _am
     suffix = getattr(_am, "REGION_COLUMN_SUFFIX", " (Region)")
+    out = {}
+    for path, content in model_parts.items():
+        p = str(path).replace("\\", "/")
+        if not (isinstance(content, str) and p.endswith(".tmdl")):
+            continue
+        table, cols = _parse_tmdl_columns(content)
+        if not table:
+            continue
+        present = {(c or "").casefold() for c, _is_calc in cols}
+        for cname, _is_calc in cols:
+            if not (cname and cname.endswith(suffix)):
+                continue
+            source = cname[: -len(suffix)].strip()
+            if source and source.casefold() in present:
+                out.setdefault(table, {})[source.casefold()] = cname
+    return out or None
+
+
+def _month_trunc_binding_from_model(model_parts):
+    """``{table: {source_column_lower: month_column}}`` read from the BUILT model's TMDL parts.
+
+    Peer of :func:`_region_binding_from_model`: discovers materialized ``<col> (Month)`` companion
+    columns from the shipped TMDL so ``twb_to_pbir`` only binds unbound ``Month-Trunc`` pills to a
+    column that genuinely exists in the model.
+    """
+    if not isinstance(model_parts, dict) or not model_parts:
+        return None
+    try:
+        from . import assemble_model as _am
+    except ImportError:
+        import assemble_model as _am
+    suffix = getattr(_am, "MONTH_TRUNC_COLUMN_SUFFIX", " (Month)")
     out = {}
     for path, content in model_parts.items():
         p = str(path).replace("\\", "/")
@@ -3844,6 +4262,21 @@ def _scatter_keys_from_ir(result):
         return []
 
 
+def _month_trunc_cols_from_ir(result):
+    """Inactive/unbound ``Month-Trunc`` date columns this workbook's IR requires, or ``[]``."""
+    try:
+        ir = (result or {}).get("ir") if isinstance(result, dict) else None
+        if not ir:
+            return []
+        try:
+            from . import twb_to_pbir as _tp
+        except ImportError:
+            import twb_to_pbir as _tp
+        return _tp.month_trunc_fields(ir)
+    except Exception:
+        return []
+
+
 def _date_usage_from_ir(result):
     """``{date column (lowered): shelf uses}`` this workbook's IR reports, or ``{}``.
 
@@ -4307,6 +4740,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                                  # the key column before the second pass binds it. Empty (and the
                                  # model byte-identical) unless such a scatter exists.
                                  scatter_keys=_scatter_keys_from_ir(result),
+                                 month_trunc_cols=_month_trunc_cols_from_ir(result),
                                  # The author's own discrete colour assignments, read from the
                                  # first viz pass so the model's colour twin paints the members the
                                  # colours the workbook actually declares. Empty -> Tableau's own
@@ -4508,20 +4942,25 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     # Which state-grain geo columns got a normalising region companion, read back from the
     # SHIPPED TMDL so a choropleth can only bind to a column that really exists.
     region_binding = _region_binding_from_model(res.get("parts"))
+    month_trunc_binding = _month_trunc_binding_from_model(res.get("parts"))
     # Packaged dashboard images (logos / export-filter-info icons stored inside the .twbx). Extracted
     # once here and threaded to the viz stage so each image object rebuilds as a positioned PBIR image
     # visual. Empty for a bare .twb / live source (never-regress: viz emits no image visuals).
     wb_images = _twbx_images(wb_id)
     if (date_binding or measure_binding or row_count_binding or param_binding
-            or field_map or column_binding or wb_images) and viz is not None:
+            or field_map or column_binding or wb_images or month_trunc_binding) and viz is not None:
         try:
+            _extra_viz_kw = {}
+            if region_binding and _viz_accepts(viz, "region_binding"):
+                _extra_viz_kw["region_binding"] = region_binding
+            if month_trunc_binding and _viz_accepts(viz, "month_trunc_binding"):
+                _extra_viz_kw["month_trunc_binding"] = month_trunc_binding
             rebuilt = viz(twb_text, viz_name,
                           date_binding=date_binding, measure_binding=measure_binding,
                           row_count_binding=row_count_binding, param_binding=param_binding,
                           model_table=field_model_table, field_map=field_map,
                           column_binding=column_binding, resources=wb_images or None,
-                          **({"region_binding": region_binding}
-                             if region_binding and _viz_accepts(viz, "region_binding") else {}))
+                          **_extra_viz_kw)
             if isinstance(rebuilt, dict) and rebuilt.get("parts"):
                 report_parts = _rebind_report_byPath(rebuilt["parts"], model_safe)
                 final_viz = rebuilt
@@ -4534,6 +4973,15 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                         "projections": sum(r.get("wrapped", 0) for r in row_wraps),
                         "worksheets": sorted({r.get("worksheet") for r in row_wraps
                                               if r.get("worksheet")}),
+                    }
+                    _recheck_openability_after_wrap(res_report, wrapped_model_parts)
+                report_parts, wrapped_model_parts, swap_merges = _apply_parameter_sheet_swap_merges(
+                    report_parts, res.get("parts"), rebuilt, param_binding)
+                if swap_merges:
+                    res["parts"] = wrapped_model_parts
+                    entry["sheet_swap_merge"] = {
+                        "visuals": len(swap_merges),
+                        "pairs": [f"{m['active_ws']} <-> {m['collapsed_ws']}" for m in swap_merges],
                     }
                     _recheck_openability_after_wrap(res_report, wrapped_model_parts)
                 if date_binding:

@@ -3104,7 +3104,8 @@ def _worksheet_shared_filters(ws, shared_index):
 def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
                    worksheet, warnings, warn_special=True, internal_fields=None,
                    date_binding=None, table_calc_filters=None, table_calc_peers=0,
-                   extra_filters=(), set_defs=None):
+                   extra_filters=(), set_defs=None, measure_binding=None,
+                   non_null_measure_filters=None):
     """Returns ``(filters, swap_controls)``. ``swap_controls`` carries any parameter-driven
     sheet-swap visibility controls detected on this worksheet (a categorical filter pinned to a
     pure parameter-passthrough calc). Recognising them structurally keeps them from being
@@ -3147,10 +3148,12 @@ def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
         # datetime column, where the integer-year members match no datetime value and silently empty
         # the visual. Same tight gate as the axis path (active date + mapped part only); a secondary/
         # inactive date, or any workbook with no date_binding, is byte-identical to before.
+        _inc_vals = (filt.get("included-values") or "").strip().lower()
+        _use_mb = measure_binding if (cls == "quantitative" and _inc_vals == "non-null") else None
         f = _resolve_field(ds or ds_default, fid, base_cols, instances, index,
                            ds_caption, worksheet, warnings, warn_special=warn_special,
                            internal_fields=internal_fields, date_binding=date_binding,
-                           for_filter=True)
+                           measure_binding=_use_mb, for_filter=True)
         if f is None:
             continue
         # Parameter-driven sheet swap: a filter pinned to a pure passthrough control calc
@@ -3219,6 +3222,15 @@ def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
             continue
         _calc_unsliceable = f["is_calc"] and (
             f["role"] == "measure" or "[Parameters]" in _calc_formula)
+        if (cls == "quantitative" and _inc_vals == "non-null"
+                and f.get("measure_rebound") and f.get("binding") == "measure"
+                and non_null_measure_filters is not None):
+            non_null_measure_filters.append({
+                "entity": f["entity"],
+                "property": f["property"],
+                "caption": f["caption"],
+            })
+            continue
         if f["binding"] == "aggregation" or _calc_unsliceable:
             warnings.append(_warn(
                 "worksheet", worksheet,
@@ -5725,13 +5737,16 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                  column_binding=column_binding,
                                  parameter_values_by_id=parameter_values_by_id)
     _tc_filters = []
+    _nn_measure_filters = []
     filters, swap_controls = _parse_filters(view, ds_default, base_cols, instances, index,
                                             ds_caption, name, warnings, warn_special=warn_special,
                                             internal_fields=internal_fields, date_binding=date_binding,
                                             table_calc_filters=_tc_filters,
                                             table_calc_peers=_worksheet_table_calc_count(ws),
                                             extra_filters=_worksheet_shared_filters(ws, shared_filters),
-                                            set_defs=set_defs)
+                                            set_defs=set_defs,
+                                            measure_binding=measure_binding,
+                                            non_null_measure_filters=_nn_measure_filters)
     sort = _parse_sort(view, ds_default, base_cols, instances, index,
                        ds_caption, name, warnings, internal_fields=internal_fields)
 
@@ -6508,6 +6523,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         **({"measure_values_unenumerated": True} if mv_status == "none" else {}),
         "encodings": encodings,
         "filters": filters,
+        "non_null_measure_filters": _nn_measure_filters,
         "table_calc_filters": _tc_filters,
         "swap_controls": swap_controls,
         "fidelity_note": fidelity_note,
@@ -6778,6 +6794,7 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
         device_zones.update(_findall_local(holder, "zone"))
 
     zones = []
+    collapsed_zones = []
     param_controls = []
     legend_zones = []
     filter_field_tokens = set()
@@ -6987,7 +7004,16 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
         # worksheet zones carry no decoration type (legends/filters/titles do)
         if ztype:
             continue
-        if None in (x, y, w, h) or w <= 0 or h <= 0:
+        if None in (x, y, w, h):
+            continue
+        if w <= 0 or h <= 0:
+            # Record collapsed worksheet zones (w == 0 or h == 0, typical of an inactive
+            # parameter-driven sheet-swap partner inside a layout container) so dashboard emit can
+            # pair them with their visible partner instead of dumping them as standalone tabs.
+            collapsed_zones.append({
+                "worksheet": zname, "zone_id": zone.get("id"),
+                "x": x, "y": y, "w": w, "h": h,
+            })
             continue
         if first_ws_ord is None:
             first_ws_ord = zone_ord
@@ -7020,6 +7046,7 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
             # <dashboard> element is in scope.
             "canvas_fill": _container_background_fill(db),
             "extent": {"w": ext_w or None, "h": ext_h or None}, "zones": zones,
+            "collapsed_zones": collapsed_zones,
             "param_controls": param_controls, "legend_zones": legend_zones,
             "filter_field_tokens": sorted(filter_field_tokens),
             "filter_zones": filter_zones,
@@ -7751,7 +7778,9 @@ def _detect_sheet_swaps(worksheets, dashboards, params, warnings):
         names = {n for n, _ in entries}
         host = None
         for db in dashboards:
-            if len(names & {z["worksheet"] for z in db["zones"]}) >= 2:
+            db_ws = ({z["worksheet"] for z in db["zones"]}
+                     | {z["worksheet"] for z in (db.get("collapsed_zones") or [])})
+            if len(names & db_ws) >= 2:
                 host = db["name"]
                 break
         swaps.append({"param_id": pid, "param_caption": caption,
@@ -8411,13 +8440,46 @@ def _unsynthesize_table_aggregations(ws):
                 _use_raw_value(f)
 
 
-def _build_query_state(ws, model_table, field_map, warnings):
+def _rebind_month_trunc_fields(fields, model_table, field_map, month_trunc_binding):
+    """Redirect unbound ``Month-Trunc`` (``tmn:``) axis pills onto the model's materialized
+    ``<col> (Month)`` companion column when present in ``month_trunc_binding``.
+
+    Active business dates already rebound to ``Date[Month Start]`` (``date_rebound=True``) and are
+    untouched. Fail-closed: if no companion column exists in the shipped model, returns ``fields``
+    unchanged.
+    """
+    if not (fields and month_trunc_binding):
+        return fields
+    out = []
+    changed = False
+    for f in fields:
+        if (isinstance(f, dict)
+                and f.get("derivation") == "Month-Trunc"
+                and not f.get("date_rebound")
+                and f.get("binding") == "column"):
+            ent, prop, _b = _apply_override(f, model_table, field_map)
+            mcol = (month_trunc_binding.get(ent) or {}).get((prop or "").lower())
+            if mcol:
+                nf = dict(f)
+                nf["entity"] = ent
+                nf["property"] = mcol
+                nf["column_rebound"] = True
+                nf["derivation"] = None
+                out.append(nf)
+                changed = True
+                continue
+        out.append(f)
+    return out if changed else fields
+
+
+def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding=None):
     """Map a worksheet IR to a PBIR ``queryState`` (role -> projections)."""
     vt = ws["visual_type"]
     _unsynthesize_table_aggregations(ws)
     used_refs = set()
 
-    rows, cols = ws["rows"], ws["cols"]
+    rows = _rebind_month_trunc_fields(ws["rows"], model_table, field_map, month_trunc_binding)
+    cols = _rebind_month_trunc_fields(ws["cols"], model_table, field_map, month_trunc_binding)
     color = ws["encodings"]["color"]
     label = ws["encodings"]["label"]
     # EVERY Text/Label pill, in template order (see ``_parse_encodings``). ``label`` remains the
@@ -8972,7 +9034,38 @@ def _query_state_complete(vt, state):
     return False
 
 
-def _pbir_vtype(vt, state):
+def _is_grouped_series_bar(ws, state, model_table, field_map):
+    """True when a bar/column chart's ``Series`` (colour) dimension ALSO sits on its category
+    shelf (e.g. Tableau nested rows ``[Service Name] / [Goal Bucket]`` with Color = ``[Goal Bucket]``).
+
+    In Tableau, putting a dimension on Rows/Columns as a nested header alongside Color draws
+    side-by-side grouped bars per outer category, NOT a single stacked bar.
+    """
+    if ws.get("visual_type") not in (VT_BAR, VT_COLUMN):
+        return False
+    cats = (state.get("Category") or {}).get("projections") or []
+    sers = (state.get("Series") or {}).get("projections") or []
+    if not (cats and sers):
+        return False
+    ser_keys = set()
+    for sp in sers:
+        col = ((sp.get("field") or {}).get("Column")) or {}
+        ent = ((col.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
+        prop = col.get("Property")
+        if ent and prop:
+            ser_keys.add((ent.lower(), prop.lower()))
+    if not ser_keys:
+        return False
+    for f in (ws.get("rows") or []) + (ws.get("cols") or []):
+        if f.get("kind") != "category":
+            continue
+        ent, prop, _b = _apply_override(f, model_table, field_map)
+        if ent and prop and (ent.lower(), prop.lower()) in ser_keys:
+            return True
+    return False
+
+
+def _pbir_vtype(vt, state, *, grouped_series=False):
     """Resolve the PBIR type after label slots have been projected and collapsed."""
     if vt == VT_CARD:
         n = len(state.get("Values", {}).get("projections", []))
@@ -8980,20 +9073,18 @@ def _pbir_vtype(vt, state):
             return _SINGLE_VALUE_CARD
         return "multiRowCard" if n > 1 else vt
     # A colour DIMENSION on a bar/column/area mark stacks its segments within each bar/band by
-    # default in Tableau ("Stack marks" is on by default for bar AND area marks). Power BI's
-    # clustered* charts render the legend side-by-side and its plain areaChart OVERLAPS the bands,
-    # so when a Series (legend) dimension is present the faithful default is the STACKED variant --
-    # preserving the Tableau layout rather than silently re-rendering a stacked chart as grouped /
-    # overlapping. (Default-stacking behaviour fact-checked against Tableau docs.) NOTE: Power BI
-    # spells a stacked column/bar as the UNQUALIFIED "columnChart" / "barChart" -- the look-alikes
-    # "stackedColumnChart" / "stackedBarChart" are NOT valid PBIR types (they render as a missing
-    # custom visual; caught by pbir_lint / powerbi-report-author validate). The clustered variants
-    # are "clusteredColumnChart" / "clusteredBarChart".
+    # default in Tableau ("Stack marks" is on by default for bar AND area marks) UNLESS the same
+    # dimension also sits on the category shelf as a nested grouping header (side-by-side grouped
+    # bars -> clusteredColumnChart / clusteredBarChart). Power BI's plain areaChart OVERLAPS bands,
+    # so when a Series (legend) dimension is present the faithful default is the STACKED variant.
+    # NOTE: Power BI spells a stacked column/bar as the UNQUALIFIED "columnChart" / "barChart" --
+    # the look-alikes "stackedColumnChart" / "stackedBarChart" are NOT valid PBIR types. The
+    # clustered variants are "clusteredColumnChart" / "clusteredBarChart".
     if state.get("Series", {}).get("projections"):
         if vt == VT_COLUMN:
-            return "columnChart"
+            return "clusteredColumnChart" if grouped_series else "columnChart"
         if vt == VT_BAR:
-            return "barChart"
+            return "clusteredBarChart" if grouped_series else "barChart"
         if vt == VT_AREA:
             # Same "Stack marks" default as bars: a colour-dimension area chart stacks its bands.
             return "stackedAreaChart"
@@ -11494,6 +11585,32 @@ def scatter_composite_keys(ir):
     return out
 
 
+def month_trunc_fields(ir):
+    """``[{entity, property, datasource}]`` -- inactive/unbound ``Month-Trunc`` (``tmn:``) shelf
+    date pills that need a first-of-month calculated companion column on their own table.
+
+    Active business dates bind to ``Date[Month Start]`` (``date_rebound=True``); secondary/inactive
+    date fields keep ``derivation == "Month-Trunc"`` and would otherwise degrade to raw daily grain.
+    Returns ``[]`` when no worksheet has such a pill.
+    """
+    out, seen = [], set()
+    for ws in (ir or {}).get("worksheets") or []:
+        for shelf in ("rows", "cols"):
+            for f in (ws.get(shelf) or []):
+                if (isinstance(f, dict)
+                        and f.get("derivation") == "Month-Trunc"
+                        and not f.get("date_rebound")
+                        and f.get("binding") == "column"):
+                    ent = (f.get("entity") or "").strip()
+                    prop = (f.get("property") or "").strip()
+                    ds = (f.get("datasource") or "").strip()
+                    key = (ds.lower(), ent.lower(), prop.lower())
+                    if prop and key not in seen:
+                        seen.add(key)
+                        out.append({"entity": ent, "property": prop, "datasource": ds})
+    return out
+
+
 def _scatter_category_dims(ws):
     """The ordered category dimensions a scatter worksheet grains its marks by."""
     enc = ws.get("encodings") or {}
@@ -13521,6 +13638,21 @@ def _filter_measure_ref(entity, prop, *, source=None):
     return {"Measure": {"Expression": {"SourceRef": src}, "Property": prop}}
 
 
+def _measure_filter_container(entity, measure, condition, name):
+    """One visual-level ``Advanced`` measure filter container."""
+    return {
+        "name": name,
+        "field": _filter_measure_ref(entity, measure),
+        "type": "Advanced",
+        "filter": {
+            "Version": 2,
+            "From": [{"Name": _FILTER_SOURCE_ALIAS, "Entity": entity, "Type": 0}],
+            "Where": [{"Condition": condition}],
+        },
+        "howCreated": "User",
+    }
+
+
 def _flag_filter_container(entity, measure, literal, name):
     """One visual-level measure keep-filter container (``[measure] == literal``, Equal)."""
     condition = {"Comparison": {
@@ -13647,6 +13779,31 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
         if fc:
             seen.add((entity, prop))
             containers.extend(fc["filters"])
+    # Carry quantitative ``included-values='non-null'`` visual filters on model-confirmed measures
+    # (e.g. ``% Change in Score IS NOT BLANK`` on a service efficacy chart) so null-value categories
+    # are suppressed just as Tableau suppresses them.
+    seen_nn = set()
+    for j, nf in enumerate(ws.get("non_null_measure_filters") or []):
+        ent = nf.get("entity")
+        prop = nf.get("property")
+        if not (ent and prop) or (ent, prop) in seen_nn:
+            continue
+        seen_nn.add((ent, prop))
+        mref = _filter_measure_ref(ent, prop, source=_FILTER_SOURCE_ALIAS)
+        cond = {
+            "Not": {
+                "Expression": {
+                    "Comparison": {
+                        "ComparisonKind": 0,
+                        "Left": mref,
+                        "Right": {"Literal": {"Value": "null"}},
+                    }
+                }
+            }
+        }
+        containers.append(_measure_filter_container(
+            ent, prop, cond,
+            _sanitize(f"wsfilter-nonnull-{ws.get('name')}-{j}-{prop}")))
     return {"filters": containers} if containers else None
 
 
@@ -15255,7 +15412,124 @@ def _stitched_band_zone(zones):
     return merged
 
 
+def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_visual_names,
+                                  placed, surfaced_keys, model_table, field_map, vc_index,
+                                  month_trunc_binding=None):
+    """Pair each collapsed (``w <= 0`` or ``h <= 0``) dashboard sheet-swap zone with its visible
+    partner in the same layout container.
+
+    Marks every uniquely paired collapsed worksheet in ``placed`` so it never leaks as an orphaned
+    standalone report tab, and returns additive pair descriptors so ``migrate_estate`` can wire live
+    ``SWITCH([<Param> Value], ...)`` measures and conditional Goal reference lines onto the active
+    visual.
+    """
+    collapsed = db.get("collapsed_zones") or []
+    visible = db.get("zones") or []
+    if not (collapsed and sheet_swaps):
+        return []
+    pairs = []
+    for sw in sheet_swaps:
+        if sw.get("dashboard") != db.get("name"):
+            continue
+        pid = sw.get("param_id")
+        if not pid:
+            continue
+        shown_by_ws = {}
+        for a in (sw.get("assignments") or []):
+            vals = [str(s["value"]) for s in (a.get("shown_for") or []) if s.get("value") is not None]
+            if a.get("worksheet") and len(vals) == 1:
+                shown_by_ws[a["worksheet"]] = vals[0]
+        if len(shown_by_ws) < 2:
+            continue
+        for cz in collapsed:
+            cws_name = cz.get("worksheet")
+            if cws_name not in shown_by_ws or cws_name not in ws_by_name:
+                continue
+            cval = shown_by_ws[cws_name]
+            matches = []
+            for az in visible:
+                aws_name = az.get("worksheet")
+                if aws_name not in shown_by_ws or aws_name not in placed:
+                    continue
+                if shown_by_ws[aws_name] == cval:
+                    continue
+                horiz = (cz["w"] <= 0 and az["w"] > 0
+                         and abs(az["y"] - cz["y"]) <= 300
+                         and abs(az["h"] - cz["h"]) <= 300
+                         and (abs(cz["x"] - az["x"]) <= 300
+                              or abs(cz["x"] - (az["x"] + az["w"])) <= 300))
+                vert = (cz["h"] <= 0 and az["h"] > 0
+                        and abs(az["x"] - cz["x"]) <= 300
+                        and abs(az["w"] - cz["w"]) <= 300
+                        and (abs(cz["y"] - az["y"]) <= 300
+                             or abs(cz["y"] - (az["y"] + az["h"])) <= 300))
+                if horiz or vert:
+                    matches.append(az)
+            if len(matches) != 1:
+                continue
+            az = matches[0]
+            aws_name = az["worksheet"]
+            active_visuals = list(ws_visual_names.get(aws_name) or [])
+            if not active_visuals:
+                continue
+            placed.add(cws_name)
+            cws = ws_by_name[cws_name]
+            aws = ws_by_name[aws_name]
+            cstate = _build_query_state(cws, model_table, field_map, [],
+                                        month_trunc_binding=month_trunc_binding)
+            cref_lines = _reference_line_analytics_objects(cws)
+            has_running_sum = False
+            for f in (cws.get("rows") or []) + (cws.get("cols") or []):
+                if "RUNNING_SUM" in (f.get("formula") or "").upper() or "RUNNING_SUM" in (f.get("caption") or "").upper():
+                    has_running_sum = True
+                    break
+            if not has_running_sum and vc_index:
+                for u in (vc_index.get(cws_name) or []):
+                    ct = (u.get("calc_type") if isinstance(u, dict) else getattr(u, "calc_type", None)) or ""
+                    uf = (u.get("formula") if isinstance(u, dict) else getattr(u, "formula", None)) or ""
+                    if ct.lower() in ("cumtotal", "running_total", "running-total", "cum") or "RUNNING_SUM" in uf.upper():
+                        has_running_sum = True
+                        break
+            aws_filter_keys = set()
+            for af in (aws.get("filters") or []):
+                ae, ap, ab = _apply_override(af, model_table, field_map)
+                if ab == "column":
+                    aws_filter_keys.add((ae, ap))
+            extra_filters = []
+            for cf in (cws.get("filters") or []):
+                sel = cf.get("selection")
+                if not sel or sel.get("mode") != "include" or len(sel.get("values") or []) != 1:
+                    continue
+                ce, cp, cb = _apply_override(cf, model_table, field_map)
+                if cb != "column" or (ce, cp) in surfaced_keys or (ce, cp) in aws_filter_keys:
+                    continue
+                extra_filters.append({
+                    "entity": ce,
+                    "property": cp,
+                    "value": sel["values"][0],
+                    "datatype": cf.get("datatype") or "",
+                })
+            pairs.append({
+                "dashboard": db.get("name"),
+                "page_name": page_name,
+                "param_id": pid,
+                "param_caption": sw.get("param_caption") or pid,
+                "active_ws": aws_name,
+                "collapsed_ws": cws_name,
+                "active_val": shown_by_ws[aws_name],
+                "collapsed_val": cval,
+                "active_visuals": active_visuals,
+                "collapsed_visual_type": cws.get("visual_type"),
+                "collapsed_state": cstate,
+                "collapsed_ref_lines": cref_lines,
+                "collapsed_has_running_sum": has_running_sum,
+                "collapsed_extra_filters": extra_filters,
+            })
+    return pairs
+
+
 def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=None,
+              month_trunc_binding=None,
               model_table=None, field_map=None, table_calc_usages=None, resources=None):
     """Emit a PBIR report definition (a ``{relative_path: text}`` parts dict) from the IR.
 
@@ -15326,6 +15600,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
 
     page_order = []
     placed = set()
+    dashboard_swap_pairs = []
 
     global _PAGE_H_OVERRIDE, _PAGE_W_OVERRIDE, _LAYOUT_PLAN, _ZONE_PAD_SCALE, _REGION_BINDING
     # The model's normalising region columns, for a choropleth Location bind. Scoped to the whole
@@ -15499,7 +15774,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             _band_followers = _band_leader.get(ws["name"]) or []
             if _band_followers:
                 zone = _band_zone.get(ws["name"], zone)
-            state = _build_query_state(ws, model_table, field_map, warnings)
+            state = _build_query_state(ws, model_table, field_map, warnings,
+                                       month_trunc_binding=month_trunc_binding)
             if not _query_state_complete(ws["visual_type"], state):
                 warnings.append(_warn_no_page(
                     "worksheet", ws["name"],
@@ -15514,10 +15790,11 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             native_pct = _detect_native_pct_stacked(ws, state, vc_index)
             fchain_handled, fchain_fact = _apply_formula_table_calc_chain(
                 ws, state, chain_index, model_table, field_map, warnings, _param_values)
+            _grouped_series = _is_grouped_series_bar(ws, state, model_table, field_map)
             if fchain_handled:
                 # A nested formula table-calc chain rebuilt as nested Visual Calculations owns the
                 # value shelf; the quick-calc / native-percent paths do not also run for this visual.
-                vtype = _pbir_vtype(ws["visual_type"], state)
+                vtype = _pbir_vtype(ws["visual_type"], state, grouped_series=_grouped_series)
                 vc_value_objects, vc_fact = None, fchain_fact
             elif native_pct:
                 # A colour-legend within-bar percent-of-total emits as a native 100%-stacked chart:
@@ -15526,7 +15803,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 vtype = native_pct
                 vc_value_objects, vc_fact = None, None
             else:
-                vtype = _pbir_vtype(ws["visual_type"], state)
+                vtype = _pbir_vtype(ws["visual_type"], state, grouped_series=_grouped_series)
                 vc_value_objects, vc_fact = _apply_visual_calcs(
                     ws, state, vc_index, model_table, field_map, warnings)
             if vc_fact is None and fchain_fact is not None:
@@ -15809,6 +16086,10 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             _PAGE_H_OVERRIDE = _whole_px(_grown_h)
         vis_interactions = _dashboard_slicer_interactions(
             slicer_scopes, card_ws, ws_visual_names)
+        dashboard_swap_pairs.extend(_collect_dashboard_swap_pairs(
+            db, page_name, ir.get("sheet_swaps") or [], ws_by_name, ws_visual_names,
+            placed, _surfaced_filter_keys(ir.get("worksheets") or [], db),
+            model_table, field_map, vc_index, month_trunc_binding=month_trunc_binding))
         _emit_page(parts, page_name, db["name"] or page_name, visuals,
                    canvas_fill=db.get("canvas_fill"),
                    visual_interactions=vis_interactions)
@@ -15822,7 +16103,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         if ws["name"] in placed or ws["visual_type"] == VT_UNSUPPORTED:
             continue
         page_name = _sanitize("page-ws-" + ws["name"])
-        state = _build_query_state(ws, model_table, field_map, warnings)
+        state = _build_query_state(ws, model_table, field_map, warnings,
+                                   month_trunc_binding=month_trunc_binding)
         if not _query_state_complete(ws["visual_type"], state):
             warnings.append(_warn_no_page(
                 "worksheet", ws["name"],
@@ -15832,10 +16114,11 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         native_pct = _detect_native_pct_stacked(ws, state, vc_index)
         fchain_handled, fchain_fact = _apply_formula_table_calc_chain(
             ws, state, chain_index, model_table, field_map, warnings, _param_values)
+        _grouped_series = _is_grouped_series_bar(ws, state, model_table, field_map)
         if fchain_handled:
             # A nested formula table-calc chain rebuilt as nested Visual Calculations owns the
             # value shelf; the quick-calc / native-percent paths do not also run for this visual.
-            vtype = _pbir_vtype(ws["visual_type"], state)
+            vtype = _pbir_vtype(ws["visual_type"], state, grouped_series=_grouped_series)
             vc_value_objects, vc_fact = None, fchain_fact
         elif native_pct:
             # A colour-legend within-bar percent-of-total emits as a native 100%-stacked chart:
@@ -15844,7 +16127,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             vtype = native_pct
             vc_value_objects, vc_fact = None, None
         else:
-            vtype = _pbir_vtype(ws["visual_type"], state)
+            vtype = _pbir_vtype(ws["visual_type"], state, grouped_series=_grouped_series)
             vc_value_objects, vc_fact = _apply_visual_calcs(
                 ws, state, vc_index, model_table, field_map, warnings)
         if vc_fact is None and fchain_fact is not None:
@@ -16005,6 +16288,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
     ir.setdefault("warnings", []).extend(warnings)
     ir["warnings"] = _reconcile_caption_fallback(ir["warnings"], field_map)
     ir["candidate_records"] = records
+    ir["dashboard_swap_pairs"] = dashboard_swap_pairs
     return parts
 
 
@@ -16913,7 +17197,7 @@ def migrate_twb_to_pbir(xml_text, *, dataset_name="Model", report_name="Report",
                         model_table=None, field_map=None, date_binding=None,
                         row_count_binding=None, measure_binding=None, column_binding=None,
                         param_binding=None, resources=None, layout=LAYOUT_DEFAULT,
-                        region_binding=None):
+                        region_binding=None, month_trunc_binding=None):
     """One-call convenience: parse ``.twb`` text and emit the PBIR parts.
 
     Returns ``{"ir": ..., "parts": ..., "warnings": ..., "candidate_records": ...,
@@ -16984,7 +17268,8 @@ def migrate_twb_to_pbir(xml_text, *, dataset_name="Model", report_name="Report",
     parts = emit_pbir(ir, dataset_name=dataset_name, report_name=report_name,
                       model_table=model_table, field_map=field_map,
                       table_calc_usages=table_calc_usages, resources=resources,
-                      region_binding=region_binding)
+                      region_binding=region_binding,
+                      month_trunc_binding=month_trunc_binding)
     result = {"ir": ir, "parts": parts, "warnings": ir["warnings"],
               "candidate_records": ir.get("candidate_records", [])}
     # Additive per-visual remediation worklist (folds warnings + candidate_records into a structured,

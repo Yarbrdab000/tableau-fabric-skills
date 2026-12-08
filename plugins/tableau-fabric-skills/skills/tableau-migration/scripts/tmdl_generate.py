@@ -386,7 +386,8 @@ def generate_measure_tmdl(field_name, formula, dax=None, *, suggestion=None,
 
 def generate_calc_column_tmdl(field_name, formula, dax=None, *, tmdl_type=None,
                               summarize="none", is_hidden=False, suggestion=None,
-                              translated_by="deterministic", reason=None):
+                              translated_by="deterministic", reason=None,
+                              format_string=None):
     """One calculated column for a row-level (dimension) calc -- the column-mode peer of
     ``generate_measure_tmdl``. The block is meant to be spliced onto an existing data table
     (via ``enrich_table_tmdl(..., calc_columns=...)``), so its DAX must resolve in that table's
@@ -418,9 +419,11 @@ def generate_calc_column_tmdl(field_name, formula, dax=None, *, tmdl_type=None,
         out += "\t\tisHidden\n"
     if tmdl_type:
         out += f"\t\tdataType: {tmdl_type}\n"
-        fmt = _format_string(tmdl_type, summarize)
+        fmt = format_string if format_string is not None else _format_string(tmdl_type, summarize)
         if fmt:
             out += f"\t\tformatString: {fmt}\n"
+    elif format_string:
+        out += f"\t\tformatString: {format_string}\n"
     out += f"\t\tlineageTag: {uuid.uuid4()}\n"
     out += f"\t\tsummarizeBy: {summarize}\n"
     out += tmdl_annotation_value("TableauFormula", formula)

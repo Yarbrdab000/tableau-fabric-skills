@@ -11197,3 +11197,75 @@ def test_the_trellis_band_count_drives_the_geometry():
     assert len(set(xs)) == 3, "three bands must occupy three distinct x slots: %s" % xs
     widths = [round(v["position"]["width"]) for _k, v in charts]
     assert all(wd > 0 for wd in widths), widths
+
+
+def test_grouped_series_on_axis_emits_clustered_bar_and_nonnull_measure_filter():
+    from twb_to_pbir import _applied_filter_config_for, _is_grouped_series_bar, _pbir_vtype
+    # Nested rows [Category] / [Region] with Color = [Region] renders side-by-side grouped bars
+    # in Tableau -> clusteredBarChart (not stacked barChart). Color-only Series stays stacked.
+    ws_grouped = {
+        "visual_type": "bar",
+        "rows": [
+            {"kind": "category", "entity": "Orders", "property": "Category", "caption": "Category", "binding": "column"},
+            {"kind": "category", "entity": "Orders", "property": "Region", "caption": "Region", "binding": "column"},
+        ],
+        "cols": [],
+    }
+    ws_stacked = {
+        "visual_type": "bar",
+        "rows": [{"kind": "category", "entity": "Orders", "property": "Category", "caption": "Category", "binding": "column"}],
+        "cols": [],
+    }
+    state = {
+        "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Orders"}}, "Property": "Category"}}}]},
+        "Series": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Orders"}}, "Property": "Region"}}}]},
+        "Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}}}]},
+    }
+    assert _pbir_vtype("bar", state, grouped_series=_is_grouped_series_bar(ws_grouped, state, None, None)) == "clusteredBarChart"
+    assert _pbir_vtype("bar", state, grouped_series=_is_grouped_series_bar(ws_stacked, state, None, None)) == "barChart"
+    # Non-null measure filter emits an Advanced Not(Equal(Measure, null)) container.
+    fc = _applied_filter_config_for(
+        {"name": "Efficacy", "filters": [], "non_null_measure_filters": [
+            {"entity": "_Measures", "property": "% Change in Score", "caption": "% Change in Score"}]},
+        set(), None, None, [],
+    )
+    assert fc and len(fc["filters"]) == 1
+    f0 = fc["filters"][0]
+    assert f0["name"].startswith("wsfilter-nonnull")
+    assert f0["type"] == "Advanced"
+    assert f0["field"]["Measure"]["Property"] == "% Change in Score"
+    assert f0["filter"]["Where"][0]["Condition"]["Not"]["Expression"]["Comparison"]["Right"]["Literal"]["Value"] == "null"
+
+
+def test_collapsed_zero_width_swap_partner_is_paired_not_leaked_as_standalone_tab():
+    from twb_to_pbir import _collect_dashboard_swap_pairs
+    # A w=0 sheet-swap partner inside a dashboard layout container pairs with its adjacent visible
+    # partner (producing a dashboard_swap_pairs descriptor) and is marked placed so it never leaks
+    # as an orphaned standalone tab.
+    db = {
+        "name": "Service Delivery",
+        "zones": [{"worksheet": "Qty vs PY KPI", "zone_id": "1", "x": 1000, "y": 2000, "w": 20000, "h": 14000}],
+        "collapsed_zones": [{"worksheet": "Qty vs Goal KPI", "zone_id": "2", "x": 21000, "y": 2000, "w": 0, "h": 14000}],
+    }
+    swaps = [{
+        "param_id": "Parameter 8",
+        "param_caption": "Show vs PY or Goal",
+        "dashboard": "Service Delivery",
+        "assignments": [
+            {"worksheet": "Qty vs PY KPI", "shown_for": [{"value": "1", "alias": "PY"}]},
+            {"worksheet": "Qty vs Goal KPI", "shown_for": [{"value": "2", "alias": "Goal"}]},
+        ],
+    }]
+    ws_by_name = {
+        "Qty vs PY KPI": {"name": "Qty vs PY KPI", "visual_type": "card", "rows": [], "cols": [], "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None, "label_fields": []}, "filters": []},
+        "Qty vs Goal KPI": {"name": "Qty vs Goal KPI", "visual_type": "card", "rows": [], "cols": [], "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None, "label_fields": []}, "filters": []},
+    }
+    placed = {"Qty vs PY KPI"}
+    pairs = _collect_dashboard_swap_pairs(
+        db, "page-sd", swaps, ws_by_name, {"Qty vs PY KPI": ["v-kpi"]},
+        placed, set(), None, None, None)
+    assert len(pairs) == 1
+    assert pairs[0]["active_ws"] == "Qty vs PY KPI"
+    assert pairs[0]["collapsed_ws"] == "Qty vs Goal KPI"
+    assert pairs[0]["active_val"] == "1" and pairs[0]["collapsed_val"] == "2"
+    assert "Qty vs Goal KPI" in placed

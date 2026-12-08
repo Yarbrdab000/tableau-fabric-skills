@@ -3436,6 +3436,91 @@ def region_name_columns(tables):
     return {k: "\n".join(v) for k, v in blocks.items()}, mapping
 
 
+MONTH_TRUNC_COLUMN_SUFFIX = " (Month)"
+
+
+def month_trunc_companion_name(column_name):
+    """The month-start companion column name for an inactive/role-playing date column."""
+    return "%s%s" % ((column_name or "").strip(), MONTH_TRUNC_COLUMN_SUFFIX)
+
+
+def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None):
+    """``({table_display: rendered TMDL}, {(table_display, column): companion_name})``.
+
+    Materializes a first-of-month ``DATE(YEAR(...), MONTH(...), 1)`` companion column (formatted
+    ``mmm yyyy``) for each physical ``dateTime`` column used with Tableau's ``Month-Trunc``
+    (``tmn:``) derivation when that column is NOT already bound to the island's active ``Date``
+    dimension. Without this column, inactive/role-playing monthly charts fall back to the raw daily
+    column and render daily hairlines instead of monthly bars/sparklines.
+
+    Additive and fail-closed: empty specs -> ``({}, {})``, active date columns are skipped, and an
+    existing same-named column is never duplicated.
+    """
+    if not (tables and month_trunc_specs):
+        return {}, {}
+    active = {(str(t).casefold(), str(c).casefold()) for t, c in (active_date_cols or ())}
+    blocks, mapping = {}, {}
+    seen = set()
+    for spec in month_trunc_specs:
+        if not isinstance(spec, dict):
+            continue
+        ent = (spec.get("entity") or spec.get("table") or "").strip()
+        prop = (spec.get("property") or spec.get("column") or "").strip()
+        ds = (spec.get("datasource") or "").strip()
+        if not prop:
+            continue
+        prop_cf = prop.casefold()
+        for rel in tables:
+            disp = _table_display(rel)
+            if not disp:
+                continue
+            src_ds = (rel.get("source_datasource") or "").strip()
+            item = (rel.get("item") or "").strip()
+            if ent:
+                ent_cf = ent.casefold()
+                table_match = (
+                    disp.casefold() == ent_cf
+                    or (ds and disp.casefold() == f"{ent} ({ds})".casefold())
+                    or (item.casefold() == ent_cf and (not ds or not src_ds or src_ds.casefold() == ds.casefold()))
+                )
+                if not table_match:
+                    continue
+            elif ds and src_ds and src_ds.casefold() != ds.casefold():
+                continue
+            cols = rel.get("columns") or []
+            owned = {(c.get("model_name") or "").casefold() for c in cols}
+            for col in cols:
+                if (col.get("tmdl_type") or "") != "dateTime":
+                    continue
+                mname = (col.get("model_name") or "").strip()
+                sname = (col.get("source_column") or "").strip()
+                cap = (col.get("caption") or "").strip()
+                if prop_cf not in {mname.casefold(), sname.casefold(), cap.casefold()}:
+                    continue
+                if not mname or (disp.casefold(), mname.casefold()) in active:
+                    continue
+                key = (disp.casefold(), mname.casefold())
+                if key in seen:
+                    continue
+                cname = month_trunc_companion_name(mname)
+                if cname.casefold() in owned:
+                    continue
+                seen.add(key)
+                tref = T._dax_table_ref(disp)
+                col_ref = "%s[%s]" % (tref, mname)
+                dax = "IF(ISBLANK(%s), BLANK(), DATE(YEAR(%s), MONTH(%s), 1))" % (
+                    col_ref, col_ref, col_ref)
+                blocks.setdefault(disp, []).append(T.generate_calc_column_tmdl(
+                    cname,
+                    "DATETRUNC('month', [%s])" % mname,
+                    dax=dax,
+                    tmdl_type="dateTime",
+                    format_string="mmm yyyy",
+                    translated_by="deterministic (month-trunc date grain)"))
+                mapping[(disp, mname)] = cname
+    return {k: "\n".join(v) for k, v in blocks.items()}, mapping
+
+
 def _build_date_dimensions(tables, emitted_names, relationships, *, mark_as_date=True,
                            mode="import", date_range=None, date_usage=None,
                            date_usage_by_island=None):
@@ -5141,7 +5226,7 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
                           scatter_keys=None, storage_decision=None,
                           colour_palettes=None, semantic_colours=False, date_usage=None,
                           date_usage_by_island=None, row_count_tables=None,
-                          synthetic_refs=None):
+                          synthetic_refs=None, month_trunc_cols=None):
     """Assemble the Import/DirectQuery semantic model definition for a parsed descriptor.
 
     Returns ``{"parts": {path: text}, "report": {...}}``. Raises ``ValueError`` if the
@@ -5621,6 +5706,16 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # this defect appears in. Additive and byte-identical when there is no such column.
     _region_blocks, _region_map = region_name_columns(tables)
     for disp, block in _region_blocks.items():
+        path = f"definition/tables/{disp}.tmdl"
+        if path in parts:
+            parts[path] = T.enrich_table_tmdl(parts[path], calc_columns=block)
+
+    # Month-trunc companion columns for inactive/role-playing date fields used with ``Month-Trunc``
+    # (``tmn:``) pills in the workbook. Active dates already bind to ``Date[Month Start]``; inactive
+    # dates get a ``DATE(YEAR(...), MONTH(...), 1)`` column formatted ``mmm yyyy`` so monthly bars
+    # and sparklines keep monthly grain instead of degrading to daily hairlines.
+    _month_blocks, _month_map = month_trunc_columns(tables, month_trunc_cols, active_date_cols)
+    for disp, block in _month_blocks.items():
         path = f"definition/tables/{disp}.tmdl"
         if path in parts:
             parts[path] = T.enrich_table_tmdl(parts[path], calc_columns=block)
@@ -6362,7 +6457,7 @@ def migrate_tds_to_semantic_model(tds_text, *, model_name, calcs=None, dim_calcs
                                   scatter_keys=None, storage_decision=None,
                                   colour_palettes=None, semantic_colours=False,
                                   date_usage=None, date_usage_by_island=None,
-                                  row_count_tables=None):
+                                  row_count_tables=None, month_trunc_cols=None):
     """One-call convenience: parse ``.tds``/``.twb`` text and assemble the Import/DirectQuery model.
 
     ``calcs`` are the MEASURE-role calculated fields and ``dim_calcs`` the DIMENSION/row-level ones
@@ -6493,7 +6588,8 @@ def migrate_tds_to_semantic_model(tds_text, *, model_name, calcs=None, dim_calcs
                                    colour_palettes=colour_palettes,
                                    semantic_colours=semantic_colours,
                                    date_usage=date_usage,
-                                   date_usage_by_island=date_usage_by_island)
+                                   date_usage_by_island=date_usage_by_island,
+                                   month_trunc_cols=month_trunc_cols)
     # Splice harvested Group/Bin calc columns onto their resolved home tables -- the same additive
     # pre-partition injection as dim_calcs (byte-for-byte unchanged when there are no groups/bins).
     harvest_parts = result.get("parts") if isinstance(result, dict) else None

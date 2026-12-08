@@ -14,6 +14,28 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.397.0` -> `2.398.0`): inactive `Month-Trunc` date-grain columns, grouped series clustered bars, non-null measure visual filters, and live parameter sheet-swap merging.**
+  Materialize first-of-month `DATE(YEAR(...), MONTH(...), 1)` (`formatString: mmm yyyy`) calculated
+  companion columns (`<col> (Month)`) for inactive/role-playing `dateTime` columns used with
+  Tableau's `Month-Trunc` (`tmn:`) shelf derivation (`assemble_model.month_trunc_columns`), and
+  bind unbound `Month-Trunc` axis pills to them fail-closed from the shipped TMDL so monthly bars
+  and sparklines (`Stage by Start Month`, `Intake` referral/intake sparklines) preserve monthly
+  grain instead of degrading to daily hairlines. Route bar/column visuals whose colour `Series`
+  dimension also sits on the category shelf (nested rows/cols like `[Service Name] / [Goal Bucket]`)
+  to `clusteredBarChart`/`clusteredColumnChart` instead of stacking them, and carry quantitative
+  `included-values='non-null'` filters on model-confirmed measures into PBIR `Advanced` visual
+  filters (wrapped alongside worksheet row-predicate and parameter-bucket filters so `Service
+  Efficacy` shows only the non-null services). Capture collapsed (`w == 0` / `h == 0`) dashboard
+  sheet-swap zones (`_collect_dashboard_swap_pairs`) so inactive swap partners no longer leak as
+  orphaned standalone report tabs, and merge paired KPI cards and monthly Goal-line charts in-place
+  via synthesized `SWITCH([<Param> Value], ...)` measures, `CALCULATE`-wrapped cumulative `SUMX`
+  running totals, and conditional `y1AxisReferenceLine` measures (`Show vs PY or Goal Units/Clients`
+  live-switching KPIs, cumulative progress bars, and dashed Goal lines on `Service Delivery`).
+  Verified live in Power BI Desktop (`2.161.351.0`) with all 48 tables refreshed and persisted
+  (`1023.8 KB` `cache.abf`) and across the 34-workbook pinned corpus (`needs_review_total` `50`,
+  `visuals_warned` `120 -> 119`, `visuals_rebuilt` `66 -> 67`, zero PBIR lint regressions, 33/33
+  non-Salesforce workbooks clean).
+
 - **`tableau-migration` (skill `2.396.0` -> `2.397.0`): proportional bubble maps, multi-measure legend suppression, KPI & dynamic header cards, `sortDefinition` wrap sync, and layout polish.**
   Route `Automatic`-mark geographic maps carrying a `Size` measure and no `Color` shading measure to
   proportional symbol/bubble `azureMap` (`VT_MAP`) instead of filled choropleths (fixing `Quantity by

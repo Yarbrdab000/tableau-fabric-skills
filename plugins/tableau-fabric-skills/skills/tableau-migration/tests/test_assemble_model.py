@@ -3725,5 +3725,43 @@ def test_star_schema_coalesce_zero_guard_and_dim_referenced_fixed_column():
     )
 
 
+def test_month_trunc_columns_materialize_for_inactive_dates_only():
+    # Inactive/role-playing date columns referenced by Month-Trunc (tmn:) pills get a
+    # DATE(YEAR(...), MONTH(...), 1) companion column formatted "mmm yyyy"; active date keys
+    # (already bound to Date[Month Start]) are skipped so no duplicate column is emitted.
+    tables = [
+        {
+            "name": "Case",
+            "item": "Case",
+            "source_datasource": "Intake",
+            "columns": [
+                {"model_name": "CreatedDate", "source_column": "CreatedDate", "tmdl_type": "dateTime"},
+                {"model_name": "ClosedDate", "source_column": "ClosedDate", "tmdl_type": "dateTime"},
+            ],
+        },
+        {
+            "name": "PE (Intake)",
+            "item": "PE",
+            "source_datasource": "Intake",
+            "columns": [
+                {"model_name": "CreatedDate", "source_column": "CreatedDate", "tmdl_type": "dateTime"},
+            ],
+        },
+    ]
+    specs = [
+        {"entity": "Case", "property": "CreatedDate", "datasource": "Intake"},
+        {"entity": "Case", "property": "ClosedDate", "datasource": "Intake"},
+        {"entity": "PE", "property": "CreatedDate", "datasource": "Intake"},
+    ]
+    blocks, mapping = am.month_trunc_columns(tables, specs, active_date_cols={("Case", "CreatedDate")})
+    assert ("Case", "CreatedDate") not in mapping
+    assert mapping[("Case", "ClosedDate")] == "ClosedDate (Month)"
+    assert mapping[("PE (Intake)", "CreatedDate")] == "CreatedDate (Month)"
+    assert "formatString: mmm yyyy" in blocks["Case"]
+    assert "DATE(YEAR('Case'[ClosedDate]), MONTH('Case'[ClosedDate]), 1)" in blocks["Case"]
+    assert "DATE(YEAR('PE (Intake)'[CreatedDate]), MONTH('PE (Intake)'[CreatedDate]), 1)" in blocks["PE (Intake)"]
+
+
+
 
 

@@ -5356,3 +5356,124 @@ def test_apply_row_predicate_updates_sort_definition_to_wrapped_measure():
     assert sd_field == tt_field
 
 
+def test_parameter_sheet_swap_merges_kpi_and_cumulative_goal_line_plus_nonnull_wrap():
+    # 1. Non-null measure filter inside filterConfig gets wrapped alongside query projections.
+    nn_vis = {
+        "name": "vis-eff",
+        "visual": {
+            "visualType": "clusteredBarChart",
+            "query": {"queryState": {
+                "Y": {"projections": [{"field": {"Aggregation": {
+                    "Expression": {"Column": {"Expression": {"SourceRef": {"Entity": "SD"}}, "Property": "Qty"}},
+                    "Function": 1}}, "nativeQueryRef": "Avg of Qty"}]},
+            }},
+        },
+        "filterConfig": {"filters": [{
+            "name": "wsfilter-nonnull1234",
+            "field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "% Change"}},
+            "type": "Advanced",
+            "filter": {"Version": 2, "From": [{"Name": "f", "Entity": "_Measures", "Type": 0}], "Where": [{
+                "Condition": {"Not": {"Expression": {"Comparison": {
+                    "ComparisonKind": 0,
+                    "Left": {"Measure": {"Expression": {"SourceRef": {"Source": "f"}}, "Property": "% Change"}},
+                    "Right": {"Literal": {"Value": "null"}},
+                }}}}
+            }]},
+        }]},
+    }
+    vp_eff = "definition/pages/p1/visuals/vis-eff/visual.json"
+    m_base = {
+        "definition/tables/_Measures.tmdl": (
+            "table _Measures\n"
+            "\tmeasure '% Change' = DIVIDE(1, 2)\n\t\tformatString: 0.0%\n"
+            "\tmeasure 'Diff PY%' = 0.1\n\t\tformatString: 0.0%\n"
+            "\tmeasure 'Diff Goal%' = 0.2\n\t\tformatString: 0.0%\n"
+            "\tpartition _Measures = calculated\n\t\tmode: import\n\t\tsource = { BLANK() }\n"
+        ),
+        "definition/tables/ShowParam.tmdl": (
+            "table ShowParam\n\tcolumn ShowParam\n\t\tdataType: int64\n"
+            "\tmeasure 'ShowParam Value' = SELECTEDVALUE('ShowParam'[ShowParam], 1)\n"
+        ),
+        "definition/tables/SD.tmdl": (
+            "table SD\n\tcolumn CYFlag\n\t\tdataType: boolean\n\tcolumn CYQty\n\t\tdataType: int64\n"
+            "\tcolumn PYQty\n\t\tdataType: int64\n"
+        ),
+        "definition/tables/Date.tmdl": (
+            "table Date\n\tcolumn 'Month No'\n\t\tdataType: int64\n"
+            "\tcolumn Month\n\t\tdataType: string\n\t\tsortByColumn: 'Month No'\n"
+        ),
+    }
+    out_r, out_m, wraps = me._apply_row_predicate_wrapped_measures(
+        {vp_eff: json.dumps(nn_vis)}, m_base,
+        {"candidate_records": [{"worksheet": "Efficacy", "visual": "vis-eff"}]},
+        {"filter_bindings": {"DF": {
+            "status": "translated", "measure_name": "DF", "visuals": ["Efficacy"],
+            "row_filter": {"table": "SD", "predicate_dax": "'SD'[CYFlag]"},
+        }}})
+    assert len(wraps) == 1
+    rewritten_nn = json.loads(out_r[vp_eff])
+    nn_prop = rewritten_nn["filterConfig"]["filters"][0]["field"]["Measure"]["Property"]
+    assert nn_prop.endswith("(filtered)") and "Change" in nn_prop
+
+    # 2. Sheet-swap merger handles both KPI card (with extra boolean filter) and monthly Goal line
+    #    with CALCULATE-wrapped cumulative SUMX over Month sorted by Month No.
+    vp_kpi = "definition/pages/p1/visuals/vis-kpi/visual.json"
+    vp_bar = "definition/pages/p1/visuals/vis-bar/visual.json"
+    kpi_vis = {
+        "name": "vis-kpi",
+        "visual": {"visualType": "multiRowCard", "query": {"queryState": {"Values": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Diff PY%"}}, "nativeQueryRef": "Diff PY%"},
+        ]}}}},
+    }
+    bar_vis = {
+        "name": "vis-bar",
+        "visual": {"visualType": "clusteredColumnChart", "query": {"queryState": {
+            "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Date"}}, "Property": "Month"}}, "nativeQueryRef": "Month"}]},
+            "Y": {"projections": [
+                {"field": {"Aggregation": {"Expression": {"Column": {"Expression": {"SourceRef": {"Entity": "SD"}}, "Property": "PYQty"}}, "Function": 0}}, "nativeQueryRef": "PYQty"},
+                {"field": {"Aggregation": {"Expression": {"Column": {"Expression": {"SourceRef": {"Entity": "SD"}}, "Property": "CYQty"}}, "Function": 0}}, "nativeQueryRef": "CYQty"},
+            ]},
+        }}},
+    }
+    rebuilt = {"ir": {"dashboard_swap_pairs": [
+        {
+            "param_id": "Parameter 8", "param_caption": "ShowParam",
+            "active_ws": "Qty PY KPI", "collapsed_ws": "Qty Goal KPI",
+            "active_val": "1", "collapsed_val": "2",
+            "active_visuals": ["vis-kpi"], "collapsed_visual_type": "card",
+            "collapsed_state": {"Values": {"projections": [
+                {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Diff Goal%"}}, "nativeQueryRef": "Diff Goal%"},
+            ]}},
+            "collapsed_ref_lines": None, "collapsed_has_running_sum": False,
+            "collapsed_extra_filters": [{"entity": "SD", "property": "CYFlag", "value": "true", "datatype": "boolean"}],
+        },
+        {
+            "param_id": "Parameter 8", "param_caption": "ShowParam",
+            "active_ws": "Qty Month PY", "collapsed_ws": "Qty Month Goal",
+            "active_val": "1", "collapsed_val": "2",
+            "active_visuals": ["vis-bar"], "collapsed_visual_type": "column",
+            "collapsed_state": {}, "collapsed_has_running_sum": True,
+            "collapsed_extra_filters": [],
+            "collapsed_ref_lines": {"y1AxisReferenceLine": [{
+                "properties": {
+                    "show": {"expr": {"Literal": {"Value": "true"}}},
+                    "value": {"expr": {"Literal": {"Value": "500D"}}},
+                    "displayName": {"expr": {"Literal": {"Value": "'Goal'"}}},
+                },
+                "selector": {"id": "Ref0"},
+            }]},
+        },
+    ]}}
+    param_binding = {"values": {"[Parameter 8]": {"table": "ShowParam", "measure": "ShowParam Value", "caption": "ShowParam"}}}
+    sr, sm, merges = me._apply_parameter_sheet_swap_merges(
+        {vp_kpi: json.dumps(kpi_vis), vp_bar: json.dumps(bar_vis)}, out_m, rebuilt, param_binding)
+    assert len(merges) == 2
+    mt = sm["definition/tables/_Measures.tmdl"]
+    assert "CALCULATE([Diff Goal%], 'SD'[CYFlag] = TRUE())" in mt
+    assert "SUMX(FILTER(ALLSELECTED('Date'[Month], 'Date'[Month No]), 'Date'[Month No] <= MAX('Date'[Month No])), CALCULATE(SUM('SD'[CYQty])))" in mt
+    assert "SWITCH('ShowParam'[ShowParam Value], 2, 500, BLANK())" in mt
+    bar_out = json.loads(sr[vp_bar])
+    assert bar_out["visual"]["objects"]["y1AxisReferenceLine"][0]["properties"]["value"]["expr"]["Measure"]["Property"].endswith("(Swap)")
+
+
+

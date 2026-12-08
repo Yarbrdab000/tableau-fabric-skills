@@ -583,8 +583,22 @@ Cases that degrade to a warning instead of a visual/binding:
   the reason is disclosed rather than guessed.
 - **Aggregation/type mismatch**: `Sum`/`Avg`/`Median` on a non-numeric column, or `Min`/`Max`
   on a non-numeric/non-date column → field skipped.
-- **Date parts** (`Year`, `Month`, `Quarter`, …) → approximated as a plain date column; the
-  date grain is *not* applied (flagged so it can be set manually).
+- **Date parts & inactive `Month-Trunc`** (`Year`, `Month`, `Quarter`, …) → active business dates
+  rebind to the marked `Date` dimension; inactive/role-playing `Month-Trunc` (`tmn:`) axis columns
+  materialize a first-of-month `<col> (Month)` companion column (`DATE(YEAR(...), MONTH(...), 1)`,
+  `mmm yyyy`) on their own table and bind fail-closed from the shipped TMDL so monthly bars and
+  sparklines preserve monthly grain. Other unmapped date parts remain approximated and flagged.
+- **Side-by-side grouped series & non-null measure filters**: when a bar/column colour `Series`
+  dimension also sits on the category shelf (Tableau nested headers), the visual emits as
+  `clusteredBarChart`/`clusteredColumnChart` instead of stacked. Quantitative
+  `included-values='non-null'` filters on model-confirmed measures emit as PBIR `Advanced`
+  `Not(Equal(Measure, null))` visual filters (and inherit row-predicate / parameter-bucket measure
+  wrapping).
+- **Collapsed dashboard sheet-swap pairs (`w == 0` / `h == 0`)**: inactive sheet-swap partners
+  collapsed inside a dashboard layout container are paired with their visible partner rather than
+  leaking as orphaned standalone tabs; equal-slot KPI swaps and Goal-line chart swaps are merged
+  in-place via synthesized `SWITCH([<Param> Value], ...)` measures and conditional
+  `y1AxisReferenceLine` measures.
 - **Calculated field on an axis** (a measure where a category is required) → skipped.
 - **Empty worksheet**: a structurally bare sheet (no resolved fields and no raw pills on any
   shelf or encoding — a blank/text/image placeholder a dashboard uses for spacing or a title) is
