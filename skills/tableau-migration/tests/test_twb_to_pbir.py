@@ -11606,6 +11606,52 @@ def test_2406_fill_rule_literal_strategy_lint_refit_after_trim_and_param_single_
     assert float(fs.replace("pt", "")) < 12.0
 
 
+def test_2408_axis_promoted_series_restores_compact_top_legend_and_preserves_single_axis_hide():
+    from twb_to_pbir import _legend_objects, VT_BAR
+
+    # Two dimensions on rows; 2nd dimension also on Color and moved out of Category into Series ->
+    # with no dashboard legend zone, _legend_objects restores a compact top legend so the colored
+    # bars remain labeled.
+    ws_promoted = {
+        "name": "Service Efficacy",
+        "rows": [
+            {"kind": "category", "property": "Name", "caption": "Service Name"},
+            {"kind": "category", "property": "Goal Status", "caption": "Goal Status"},
+        ],
+        "cols": [{"kind": "value", "property": "Qty", "caption": "Qty"}],
+        "encodings": {"color": {"kind": "category", "binding": "column", "property": "Goal Status", "caption": "Goal Status"}},
+    }
+    state_promoted = {
+        "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Svc"}}, "Property": "Name"}}, "nativeQueryRef": "Name"}]},
+        "Series": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Goal"}}, "Property": "Goal Status"}}, "nativeQueryRef": "Goal Status"}]},
+        "Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Avg Qty"}}}]},
+    }
+    leg, fact = _legend_objects(ws_promoted, {"x": 0, "y": 0, "w": 400, "h": 200}, [], VT_BAR, state=state_promoted)
+    assert fact["status"] == "emitted_axis_series_legend"
+    props = leg[0]["properties"]
+    assert props["show"]["expr"]["Literal"]["Value"] == "true"
+    assert props["position"]["expr"]["Literal"]["Value"] == "'Top'"
+    assert props["showTitle"]["expr"]["Literal"]["Value"] == "false"
+
+    # Negative control: color dim NOT on rows/cols (e.g. stacked bar with separate Stage Legend
+    # strip) stays hidden when legend_zones is empty.
+    ws_color_only = {
+        "name": "Stage by Start Month",
+        "rows": [{"kind": "value", "property": "Count"}],
+        "cols": [{"kind": "category", "property": "Month", "caption": "Month"}],
+        "encodings": {"color": {"kind": "category", "binding": "column", "property": "Stage", "caption": "Stage"}},
+    }
+    state_color_only = {
+        "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Date"}}, "Property": "Month"}}, "nativeQueryRef": "Month"}]},
+        "Series": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Eng"}}, "Property": "Stage"}}, "nativeQueryRef": "Stage"}]},
+        "Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Count"}}}]},
+    }
+    leg2, fact2 = _legend_objects(ws_color_only, {"x": 0, "y": 0, "w": 400, "h": 200}, [], VT_BAR, state=state_color_only)
+    assert fact2["status"] == "hidden"
+    assert leg2[0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+
+
+
 
 
 

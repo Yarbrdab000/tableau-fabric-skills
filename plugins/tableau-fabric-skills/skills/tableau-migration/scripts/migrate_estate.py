@@ -2937,24 +2937,48 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
                 translated_by="deterministic (dynamic visual title)"))
             meas_by_key[key] = mname
         vcobjs = vis.setdefault("visualContainerObjects", {})
-        # Preserve existing title styling (fontSize/bold/alignment) when present; default to
-        # compact 11pt bold for multi-KPI card titles.
-        title_props = {
-            "show": {"expr": {"Literal": {"Value": "true"}}},
-            "text": {
-                "expr": {
-                    "Measure": {
-                        "Expression": {"SourceRef": {"Entity": "_Measures"}},
-                        "Property": mname,
-                    }
+        if b.get("target") == "data":
+            # Single-dimension dynamic label card (e.g. "Clients Receiving <[UOM]>" or
+            # "<[UOM]> per Client"): bind Data/Values directly to the synthesized DAX text
+            # measure and suppress the split static title so prefix/suffix stay in authored order.
+            qs = ((vis.get("query") or {}).get("queryState")) or {}
+            role_key = "Data" if "Data" in qs else ("Values" if "Values" in qs else None)
+            projs = (qs.get(role_key) or {}).get("projections") or [] if role_key else []
+            if not projs:
+                continue
+            projs[0]["field"] = {
+                "Measure": {
+                    "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                    "Property": mname,
                 }
-            },
-        }
-        if vis.get("visualType") == "cardVisual":
-            title_props["fontSize"] = {"expr": {"Literal": {"Value": "11D"}}}
-            title_props["bold"] = {"expr": {"Literal": {"Value": "true"}}}
-            title_props["alignment"] = {"expr": {"Literal": {"Value": "'center'"}}}
-        vcobjs["title"] = [{"properties": title_props}]
+            }
+            projs[0]["queryRef"] = f"_Measures.{mname}"
+            vcobjs["title"] = [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}]
+            vobjs = vis.setdefault("objects", {})
+            val_entries = vobjs.get("value")
+            if isinstance(val_entries, list) and val_entries and isinstance(val_entries[0], dict):
+                vprops = val_entries[0].setdefault("properties", {})
+                vprops["textWrap"] = {"expr": {"Literal": {"Value": "true"}}}
+                vprops["bold"] = {"expr": {"Literal": {"Value": "true"}}}
+        else:
+            # Preserve existing title styling (fontSize/bold/alignment) when present; default to
+            # compact 11pt bold for multi-KPI card titles.
+            title_props = {
+                "show": {"expr": {"Literal": {"Value": "true"}}},
+                "text": {
+                    "expr": {
+                        "Measure": {
+                            "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                            "Property": mname,
+                        }
+                    }
+                },
+            }
+            if vis.get("visualType") == "cardVisual":
+                title_props["fontSize"] = {"expr": {"Literal": {"Value": "11D"}}}
+                title_props["bold"] = {"expr": {"Literal": {"Value": "true"}}}
+                title_props["alignment"] = {"expr": {"Literal": {"Value": "'center'"}}}
+            vcobjs["title"] = [{"properties": title_props}]
         out_report[vpath] = json.dumps(j, indent=2)
         bound.append({"worksheet": b.get("worksheet"), "measure": mname})
         if b.get("worksheet"):
@@ -3155,6 +3179,209 @@ def _apply_matrix_column_sorts(report_parts, model_parts, rebuilt):
     except AttributeError:
         pass
     return out_report, out_model, applied
+
+
+def _wcag_srgb_luminance(rgb):
+    """WCAG 2.1 relative luminance for an ``(r, g, b)`` tuple in ``[0.0, 1.0]``."""
+    def _lin(c):
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+
+def _wcag_contrast_ratio(l1, l2):
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _hex_to_rgb01(hex_str):
+    if not isinstance(hex_str, str):
+        return None
+    s = hex_str.strip().strip("'\"").lstrip("#")
+    if len(s) != 6:
+        return None
+    try:
+        return (int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0)
+    except ValueError:
+        return None
+
+
+def _heatmap_contrast_crossover(min_hex, max_hex, *, dark_hex="#222222", light_hex="#FFFFFF"):
+    """Exact fractional crossover ``t* in (0, 1)`` along Power BI's linear sRGB ramp
+    ``C(t) = (1 - t) * min_hex + t * max_hex`` where ``light_hex`` achieves higher WCAG contrast
+    than ``dark_hex``. Returns ``None`` when ``min_hex`` and ``max_hex`` prefer the same foreground
+    or either hex is invalid (fail-closed)."""
+    c0, c1 = _hex_to_rgb01(min_hex), _hex_to_rgb01(max_hex)
+    cd, cl = _hex_to_rgb01(dark_hex), _hex_to_rgb01(light_hex)
+    if not (c0 and c1 and cd and cl):
+        return None
+    ld, ll = _wcag_srgb_luminance(cd), _wcag_srgb_luminance(cl)
+    l0, l1 = _wcag_srgb_luminance(c0), _wcag_srgb_luminance(c1)
+    # Require a light-to-dark ramp where min prefers dark text and max prefers light text.
+    if _wcag_contrast_ratio(l0, ld) <= _wcag_contrast_ratio(l0, ll):
+        return None
+    if _wcag_contrast_ratio(l1, ll) <= _wcag_contrast_ratio(l1, ld):
+        return None
+    lo, hi = 0.0, 1.0
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        cm = (c0[0] + (c1[0] - c0[0]) * mid,
+              c0[1] + (c1[1] - c0[1]) * mid,
+              c0[2] + (c1[2] - c0[2]) * mid)
+        lm = _wcag_srgb_luminance(cm)
+        if _wcag_contrast_ratio(lm, ll) >= _wcag_contrast_ratio(lm, ld):
+            hi = mid
+        else:
+            lo = mid
+    return round(0.5 * (lo + hi), 4)
+
+
+def _apply_heatmap_contrast_font_colors(report_parts, model_parts):
+    """Upgrade dark-fill sequential heatmap ``fontColor`` FillRules on ``pivotTable`` / ``tableEx``
+    visuals from continuous 3-stop gradients (which interpolate through low-contrast mid-gray on
+    mid-high cells) to crisp binary WCAG-threshold DAX Field-Value color measures (``#222222`` on
+    light fills, ``#FFFFFF`` on dark fills).
+
+    Runs after ``_apply_row_predicate_wrapped_measures`` and ``_apply_matrix_column_sorts`` so it
+    automatically inspects the live wrapped ``FillRule.Input`` expression and final sorted grouping
+    columns. Fail-closed: visuals with unsupported inputs, non-dark ramps, or no grouping columns
+    keep their existing ``fontColor`` untouched.
+    """
+    if not (isinstance(report_parts, dict) and isinstance(model_parts, dict)):
+        return report_parts, model_parts, []
+    measures_tmdl = model_parts.get("definition/tables/_Measures.tmdl")
+    if not isinstance(measures_tmdl, str):
+        return report_parts, model_parts, []
+    try:
+        from . import tmdl_generate as _tg
+    except ImportError:
+        import tmdl_generate as _tg
+
+    col_meta = _column_meta_from_model(model_parts)
+    existing_measures, _ = _model_object_names(model_parts)
+    reserved_lower = set(existing_measures or ())
+    out_report = dict(report_parts)
+    out_model = dict(model_parts)
+    measure_blocks = []
+    upgraded = []
+
+    for vpath, raw in list(out_report.items()):
+        pn = str(vpath).replace("\\", "/")
+        if not (pn.endswith("/visual.json") and "/visuals/" in pn and isinstance(raw, str)):
+            continue
+        if '"linearGradient2"' not in raw or '"backColor"' not in raw:
+            continue
+        try:
+            j = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        vis = j.get("visual") or {}
+        vtype = vis.get("visualType")
+        if vtype not in ("pivotTable", "tableEx"):
+            continue
+        vals_obj = (vis.get("objects") or {}).get("values")
+        if not isinstance(vals_obj, list):
+            continue
+        qs = ((vis.get("query") or {}).get("queryState")) or {}
+        # Collect grouping columns by table (preserving sortByColumn companions for ALLSELECTED).
+        group_by_tbl = {}
+        role_list = ("Rows", "Columns") if vtype == "pivotTable" else ("Values",)
+        for role in role_list:
+            for p in ((qs.get(role) or {}).get("projections") or []):
+                col_expr = (p.get("field") or {}).get("Column")
+                if not isinstance(col_expr, dict):
+                    continue
+                ent = ((col_expr.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
+                prop = col_expr.get("Property")
+                if not (ent and prop):
+                    continue
+                cols = group_by_tbl.setdefault(ent, [])
+                if prop not in cols:
+                    cols.append(prop)
+                sbc = (col_meta.get((ent.lower(), prop.lower())) or {}).get("sortByColumn")
+                if sbc and sbc not in cols:
+                    cols.append(sbc)
+        if not group_by_tbl:
+            continue
+
+        # Build ALLSELECTED / CROSSJOIN cell-scope table expression.
+        all_sel_parts = []
+        for ent, cols in group_by_tbl.items():
+            tref = _dax_table_ref(ent)
+            col_refs = ", ".join(f"{tref}[{c.replace(']', ']]')}]" for c in cols)
+            all_sel_parts.append(f"ALLSELECTED({col_refs})")
+        cells_base = all_sel_parts[0] if len(all_sel_parts) == 1 else f"CROSSJOIN({', '.join(all_sel_parts)})"
+
+        changed = False
+        for entry in vals_obj:
+            if not isinstance(entry, dict):
+                continue
+            props = entry.get("properties")
+            if not isinstance(props, dict):
+                continue
+            bc_fr = (((props.get("backColor") or {}).get("solid") or {}).get("color") or {}).get("expr")
+            fr = (bc_fr or {}).get("FillRule") if isinstance(bc_fr, dict) else None
+            if not isinstance(fr, dict):
+                continue
+            lg2 = (fr.get("FillRule") or {}).get("linearGradient2")
+            if not isinstance(lg2, dict):
+                continue
+            min_hex = (((lg2.get("min") or {}).get("color") or {}).get("Literal") or {}).get("Value")
+            max_hex = (((lg2.get("max") or {}).get("color") or {}).get("Literal") or {}).get("Value")
+            t_star = _heatmap_contrast_crossover(min_hex, max_hex)
+            if t_star is None:
+                continue
+            inp = fr.get("Input")
+            val_dax = _projection_base_dax(inp) if isinstance(inp, dict) else None
+            if not val_dax:
+                continue
+            # Wrap aggregations in CALCULATE inside iterators so row context transitions cleanly.
+            iter_dax = val_dax if val_dax.startswith("[") else f"CALCULATE({val_dax})"
+            null_strat = ((((lg2.get("nullColoringStrategy") or {}).get("strategy") or {})
+                           .get("Literal") or {}).get("Value") or "").strip("'\"")
+            lo_expr = (f"MIN(0, MINX(__cells, {iter_dax}))"
+                       if null_strat == "asZero" else f"MINX(__cells, {iter_dax})")
+            dax = (
+                f"VAR __v = {val_dax} "
+                f"VAR __cells = FILTER({cells_base}, NOT ISBLANK({iter_dax})) "
+                f"VAR __hi = MAXX(__cells, {iter_dax}) "
+                f"VAR __lo = {lo_expr} "
+                f"RETURN IF(ISBLANK(__v) || ISBLANK(__hi) || __hi <= __lo, \"#222222\", "
+                f"IF(DIVIDE(__v - __lo, __hi - __lo) >= {t_star}, \"#FFFFFF\", \"#222222\"))"
+            )
+            base_lbl = (j.get("name") or "Heatmap").strip()
+            mname = _unique_swap_measure_name(f"{base_lbl} Contrast Font", "", reserved_lower)
+            measure_blocks.append(_tg.generate_measure_tmdl(
+                mname,
+                f"WCAG threshold heatmap font contrast (t*={t_star}) for '{base_lbl}'",
+                dax,
+                translated_by="deterministic (WCAG heatmap font contrast)"))
+            props["fontColor"] = {
+                "solid": {
+                    "color": {
+                        "expr": {
+                            "Measure": {
+                                "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                "Property": mname,
+                            }
+                        }
+                    }
+                }
+            }
+            changed = True
+            upgraded.append({"visual": j.get("name"), "measure": mname, "threshold": t_star})
+
+        if changed:
+            out_report[vpath] = json.dumps(j, indent=2)
+
+    if not measure_blocks:
+        return report_parts, model_parts, []
+    out_model["definition/tables/_Measures.tmdl"] = _append_measure_blocks_to_measures_table(
+        measures_tmdl, measure_blocks)
+    try:
+        _tg.stabilize_lineage_tags(out_model)
+    except AttributeError:
+        pass
+    return out_report, out_model, upgraded
 
 
 def _date_binding_from_model(res_report):
@@ -5368,6 +5595,12 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                 if col_sorts:
                     res["parts"] = wrapped_model_parts
                     entry["matrix_column_sorts"] = col_sorts
+                    _recheck_openability_after_wrap(res_report, wrapped_model_parts)
+                report_parts, wrapped_model_parts, hm_fonts = _apply_heatmap_contrast_font_colors(
+                    report_parts, res.get("parts"))
+                if hm_fonts:
+                    res["parts"] = wrapped_model_parts
+                    entry["heatmap_contrast_fonts"] = hm_fonts
                     _recheck_openability_after_wrap(res_report, wrapped_model_parts)
                 if date_binding:
                     entry["date_rebind"] = {"date_table": date_binding["date_table"],

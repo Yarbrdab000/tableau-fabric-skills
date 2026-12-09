@@ -14,6 +14,26 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.407.0` -> `2.408.0`): WCAG threshold heatmap `fontColor` DAX measures, restored legends for axis-promoted `Series` dimensions, and single-token dynamic label cards.**
+  Replace continuous 3-stop `fontColor` FillRules on dark sequential `pivotTable` / `tableEx`
+  heatmaps (which interpolated mid-high values like `84` through low-contrast mid-gray on magenta)
+  with crisp binary WCAG-threshold DAX Field-Value color measures (`migrate_estate._apply_heatmap_contrast_font_colors`),
+  computing the exact sRGB relative-luminance crossover `t*` analytically from the ramp's `(min, max)`
+  stops and evaluating over `CROSSJOIN(ALLSELECTED(...))` (preserving `sortByColumn` companions and
+  `asZero` zero floors) so every cell renders in pure `#FFFFFF` or `#222222` dynamically under filters.
+  Restore a compact top legend (`show: true, position: 'Top', showTitle: false, fontSize: 9D`) in
+  `twb_to_pbir._legend_objects` when a secondary authored `rows`/`cols` dimension was promoted out
+  of `Category` into `Series` with no separate dashboard legend zone (e.g. `Assessments` `Service
+  Efficacy` displaying `Assessment Above or at Goal` vs `Assesment Below Goal`), while leaving
+  color-only charts with separate legend strips hidden. Bind single-dimension dynamic-text header
+  cards (`<customized-label>` wrapping one field token with prefix/suffix, e.g. `Clients Receiving
+  <[UOM]>` and `<[UOM]> per Client`) directly to synthesized DAX text measures with `title.show =
+  false`, `bold: true`, and `textWrap: true` (plus propagating `<customized-label>` bold styling
+  to single-token header cards) so column headers render in exact Tableau reading order (`Grocery
+  Bags | Clients Receiving Grocery Bags | Grocery Bags per Client`). Verified live in Power BI
+  Desktop, ADOMD DAX, `powerbi-report-author validate`, and across all 34 pinned corpus workbooks
+  (`0` openability or `pbir_lint` regressions).
+
 - **`tableau-migration` (skill `2.406.0` -> `2.407.0`): worksheet `text-format` fallback, native measure-bound dynamic PBIR titles, acyclic `pivotTable` column-header `sortByColumn` DAG, and `FillRule.Input` wrapper sync.**
   Fall back to unanimous worksheet `<format attr='text-format'>` strings when datasource-level
   `default-format` is absent, for both physical columns (`connection_to_m._worksheet_text_formats_by_physical`,

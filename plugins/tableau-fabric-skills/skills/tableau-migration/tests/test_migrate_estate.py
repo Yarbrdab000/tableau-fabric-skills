@@ -5660,5 +5660,108 @@ def test_row_predicate_wrapper_remaps_conditional_formatting_fill_rules():
     }
 
 
+def test_apply_heatmap_contrast_font_colors_replaces_gradient_with_wcag_threshold_measure():
+    # Dark sequential heatmap (light #f1f1f1 -> deep crimson #ac145a): replaces continuous
+    # fontColor FillRule with a crisp WCAG binary-threshold DAX measure using CROSSJOIN +
+    # ALLSELECTED (preserving sortByColumn companion) and fails closed on light-to-light ramps.
+    t_star = me._heatmap_contrast_crossover("#f1f1f1", "#ac145a")
+    assert t_star is not None and 0.55 < t_star < 0.72
+    assert me._heatmap_contrast_crossover("#f1f1f1", "#dcdcdc") is None  # light ramp -> no-op
+
+    model_parts = {
+        "definition/tables/_Measures.tmdl":
+            "table _Measures\n\tmeasure 'CountD Clients' = DISTINCTCOUNT('Eng'[ContactId])\n"
+            "\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/ProgramA.tmdl":
+            "table ProgramA\n\tcolumn Name\n\t\tdataType: string\n",
+        "definition/tables/ProgramB.tmdl":
+            "table ProgramB\n\tcolumn 'Name Sort'\n\t\tdataType: int64\n"
+            "\tcolumn 'Name (Sorted)' = 'ProgramB'[Name]\n\t\tdataType: string\n\t\tsortByColumn: 'Name Sort'\n",
+    }
+    vis = {
+        "name": "v-mix",
+        "visual": {
+            "visualType": "pivotTable",
+            "query": {"queryState": {
+                "Rows": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "ProgramA"}}, "Property": "Name"}}}]},
+                "Columns": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "ProgramB"}}, "Property": "Name (Sorted)"}}}]},
+                "Values": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CountD Clients"}}}]},
+            }},
+            "objects": {"values": [{"properties": {
+                "backColor": {"solid": {"color": {"expr": {"FillRule": {
+                    "Input": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CountD Clients"}},
+                    "FillRule": {"linearGradient2": {
+                        "min": {"color": {"Literal": {"Value": "'#f1f1f1'"}}},
+                        "max": {"color": {"Literal": {"Value": "'#ac145a'"}}},
+                        "nullColoringStrategy": {"strategy": {"Literal": {"Value": "'asZero'"}}},
+                    }},
+                }}}}},
+                "fontColor": {"solid": {"color": {"expr": {"FillRule": {
+                    "Input": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CountD Clients"}},
+                    "FillRule": {"linearGradient3": {
+                        "min": {"color": {"Literal": {"Value": "'#222222'"}}},
+                        "mid": {"color": {"Literal": {"Value": "'#222222'"}}},
+                        "max": {"color": {"Literal": {"Value": "'#FFFFFF'"}}},
+                        "nullColoringStrategy": {"strategy": {"Literal": {"Value": "'asZero'"}}},
+                    }},
+                }}}}},
+            }}]},
+        },
+    }
+    vp = "definition/pages/p1/visuals/v-mix/visual.json"
+    out_r, out_m, upgraded = me._apply_heatmap_contrast_font_colors({vp: json.dumps(vis)}, model_parts)
+    assert len(upgraded) == 1 and upgraded[0]["threshold"] == t_star
+    mname = upgraded[0]["measure"]
+    fc_expr = json.loads(out_r[vp])["visual"]["objects"]["values"][0]["properties"]["fontColor"]["solid"]["color"]["expr"]
+    assert fc_expr == {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": mname}}
+    mt = out_m["definition/tables/_Measures.tmdl"]
+    assert f"measure '{mname}' =" in mt
+    assert "CROSSJOIN(ALLSELECTED('ProgramA'[Name]), ALLSELECTED('ProgramB'[Name (Sorted)], 'ProgramB'[Name Sort]))" in mt
+    assert "MIN(0, MINX(__cells, [CountD Clients]))" in mt
+    assert f">= {t_star}, \"#FFFFFF\", \"#222222\"" in mt
+
+
+def test_apply_dynamic_title_measures_binds_single_token_data_label_card():
+    # Single-dimension dynamic label card ("<[UOM]> per Client"): rebinds Data directly to the
+    # synthesized DAX text measure, hides the split title, and enables bold + textWrap.
+    vp = "definition/pages/p1/visuals/v-hdr/visual.json"
+    vis = {
+        "name": "v-hdr",
+        "visual": {
+            "visualType": "cardVisual",
+            "query": {"queryState": {"Data": {"projections": [{
+                "field": {"Aggregation": {"Expression": {"Column": {"Expression": {"SourceRef": {"Entity": "Service"}}, "Property": "Unit"}}, "Function": 3}},
+                "queryRef": "Min(Service.Unit)",
+            }]}}},
+            "objects": {"value": [{"properties": {"fontSize": {"expr": {"Literal": {"Value": "10D"}}}}}]},
+            "visualContainerObjects": {"title": [{"properties": {"show": {"expr": {"Literal": {"Value": "true"}}}, "text": {"expr": {"Literal": {"Value": "'per Client'"}}}}}]},
+        },
+    }
+    model_parts = {
+        "definition/tables/_Measures.tmdl":
+            "table _Measures\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Service.tmdl":
+            "table Service\n\tcolumn Unit\n\t\tdataType: string\n",
+    }
+    rebuilt = {"ir": {"dynamic_title_bindings": [{
+        "visual_path": vp, "worksheet": "Quantity per Client Header", "target": "data",
+        "entity": "Service", "property": "Unit", "prefix": "", "suffix": " per Client",
+        "fallback": "per Client",
+    }]}}
+    out_r, out_m, bound = me._apply_dynamic_title_measures({vp: json.dumps(vis)}, model_parts, rebuilt)
+    assert len(bound) == 1
+    mname = bound[0]["measure"]
+    j = json.loads(out_r[vp])
+    assert j["visual"]["query"]["queryState"]["Data"]["projections"][0]["field"] == {
+        "Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": mname}
+    }
+    assert j["visual"]["visualContainerObjects"]["title"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+    vprops = j["visual"]["objects"]["value"][0]["properties"]
+    assert vprops["bold"]["expr"]["Literal"]["Value"] == "true"
+    assert vprops["textWrap"]["expr"]["Literal"]["Value"] == "true"
+    assert '__v & " per Client"' in out_m["definition/tables/_Measures.tmdl"]
+
+
+
 
 

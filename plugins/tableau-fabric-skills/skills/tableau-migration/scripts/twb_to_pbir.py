@@ -5508,13 +5508,26 @@ def _parse_customized_label_meta(all_panes):
                   and "<" not in txt and ">" not in txt):
                 if static_header is None:
                     static_header = txt
-        # Extract static prefix/suffix around a single field token (e.g. "Clients Receiving <[UOM]>").
+        # Extract static prefix/suffix around a single field token (e.g. "Clients Receiving <[UOM]>"
+        # or "<[UOM]> per Client") so single-dimension header cards can bind a live DAX text
+        # measure instead of splitting prefix/suffix into an inverted card title.
         static_template = None
+        single_token_template = None
         if len(tokens_in_order) == 1:
             stripped = _LABEL_TOKEN_REF_RE.sub("", full)
             cleaned = _strip_label_control(stripped)
             if cleaned:
                 static_template = cleaned
+            m_s = _LABEL_TOKEN_REF_RE.search(full)
+            if m_s is not None:
+                pref = re.sub(r"\s+", " ", _strip_label_control(full[:m_s.start()])).strip()
+                suff = re.sub(r"\s+", " ", _strip_label_control(full[m_s.end():])).strip()
+                if pref or suff:
+                    single_token_template = {
+                        "prefix": (pref + " ") if pref else "",
+                        "token": _split_token(m_s.group(1)),
+                        "suffix": (" " + suff) if suff else "",
+                    }
         # Extract dynamic single-token header from the line(s) preceding the first Æ break or
         # blank line (e.g. "<[UOM]> Delivered", "Clients Receiving <[UOM]>", "Avg. <[UOM]> per Client")
         # so multi-KPI cards can bind a live DAX title measure.
@@ -5534,13 +5547,17 @@ def _parse_customized_label_meta(all_panes):
                             "token": htok,
                             "suffix": (" " + suff) if suff else "",
                         }
+        is_bold_label = any((r.get("bold") or "").lower() == "true"
+                            for r in _findall_local(ft, "run"))
         return {
             "has_customized_label": True,
             "tokens_in_order": tokens_in_order,
             "headline_token": headline_token,
             "static_header": static_header,
             "static_template": static_template,
+            "single_token_template": single_token_template,
             "dynamic_header": dynamic_header,
+            "is_bold": is_bold_label,
         }
     return None
 
@@ -6512,10 +6529,29 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                  column_binding=column_binding)
             if _df and _df.get("kind") == "category" and _df.get("binding") == "column":
                 dynamic_title_spec = {
+                    "target": "title",
                     "prefix": _dh["prefix"],
                     "field": _df,
                     "suffix": _dh["suffix"],
                     "fallback": (_dh["prefix"] + _dh["suffix"]).strip() or name,
+                }
+    elif (visual_type == VT_CARD and header_label_card
+            and custom_label_meta and custom_label_meta.get("single_token_template")):
+        _st = custom_label_meta["single_token_template"]
+        _tds, _tfid = _st["token"]
+        if _tfid and (_tds or "").strip().lower() != "parameters":
+            _df = _resolve_field(_tds or ds_default, _tfid, base_cols, instances, index,
+                                 ds_caption, name, [], warn_special=False,
+                                 internal_fields=internal_fields, date_binding=date_binding,
+                                 row_count_binding=row_count_binding, measure_binding=measure_binding,
+                                 column_binding=column_binding)
+            if _df and _df.get("kind") == "category" and _df.get("binding") == "column":
+                dynamic_title_spec = {
+                    "target": "data",
+                    "prefix": _st["prefix"],
+                    "field": _df,
+                    "suffix": _st["suffix"],
+                    "fallback": (_st["prefix"] + _st["suffix"]).strip() or name,
                 }
     elif dynamic_title_raw and not dynamic_title_spec:
         _dt_toks = list(_LABEL_TOKEN_REF_RE.finditer(dynamic_title_raw))
@@ -6532,6 +6568,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                     _pref = re.sub(r"\s+", " ", _strip_label_control(dynamic_title_raw[:_m_dt.start()])).strip()
                     _suff = re.sub(r"\s+", " ", _strip_label_control(dynamic_title_raw[_m_dt.end():])).strip()
                     dynamic_title_spec = {
+                        "target": "title",
                         "prefix": (_pref + " ") if _pref else "",
                         "field": _df,
                         "suffix": (" " + _suff) if _suff else "",
@@ -12771,6 +12808,45 @@ def _legend_side(ws_zone, lz):
     return sides[0] if len(sides) == 1 else None
 
 
+def _axis_dim_promoted_to_series(ws, state):
+    """True when a chart's categorical Series field was ALSO authored on rows/cols and moved out
+    of Category into Power BI's Series well (e.g. Tableau nested bar-row headers colored by the
+    inner dimension). Hiding the legend in that case erases the member labels Tableau drew on the
+    axis, leaving colored bars unexplained."""
+    if not (isinstance(ws, dict) and isinstance(state, dict)):
+        return False
+    series_projs = (state.get("Series") or {}).get("projections") or []
+    if not series_projs:
+        return False
+    axis_dims = [f for f in (ws.get("rows") or []) + (ws.get("cols") or [])
+                 if isinstance(f, dict) and f.get("kind") == "category"]
+    if len(axis_dims) < 2:
+        return False
+
+    def _proj_keys(projs):
+        out = set()
+        for p in projs:
+            col = (p.get("field") or {}).get("Column") or {}
+            for k in (col.get("Property"), p.get("nativeQueryRef")):
+                if k:
+                    out.add(str(k).strip().lower())
+        return out
+
+    series_keys = _proj_keys(series_projs)
+    cat_keys = _proj_keys((state.get("Category") or {}).get("projections") or [])
+    if not (series_keys - cat_keys):
+        return False
+    color = (ws.get("encodings") or {}).get("color") or {}
+    color_keys = {str(color.get(k)).strip().lower()
+                  for k in ("property", "caption", "column", "name") if color.get(k)}
+    axis_keys = set()
+    for d in axis_dims:
+        for k in ("property", "caption", "column", "name"):
+            if d.get(k):
+                axis_keys.add(str(d[k]).strip().lower())
+    return bool(color_keys & axis_keys)
+
+
 def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     """Tableau dashboard colour legend -> (legend_objects, fact).
 
@@ -12784,7 +12860,9 @@ def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     legend position (``status`` ``position_deferred``). ``show:false`` is emitted when a dashboard
     worksheet carries a categorical colour Series OR >= 2 visible measures on ``Y`` (which makes
     Power BI draw a legend by default) yet has NO colour zone on this dashboard -- i.e. the author
-    hid per-chart legends (often using a single shared legend image instead).
+    hid per-chart legends (often using a single shared legend image instead) -- UNLESS a secondary
+    rows/cols dimension was promoted out of Category into Series, in which case a compact top
+    legend restores the axis member labels that would otherwise vanish.
     """
     y_projs = [p for p in (((state or {}).get("Y") or {}).get("projections") or [])
                if not p.get("hidden")]
@@ -12794,6 +12872,15 @@ def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     lz = next((z for z in (legend_zones or []) if z["worksheet"] == ws["name"]), None)
     fact = {"kind": "legend"}
     if lz is None:
+        if _has_color_series(ws) and _axis_dim_promoted_to_series(ws, state):
+            fact["status"] = "emitted_axis_series_legend"
+            fact["position"] = "Top"
+            return [{"properties": {
+                "show": {"expr": {"Literal": {"Value": "true"}}},
+                "position": {"expr": {"Literal": {"Value": "'Top'"}}},
+                "showTitle": {"expr": {"Literal": {"Value": "false"}}},
+                "fontSize": {"expr": {"Literal": {"Value": "9D"}}},
+            }}], fact
         fact["status"] = "hidden"
         return [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}], fact
     side = _legend_side(ws_zone, lz)
@@ -16506,6 +16593,12 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 card_label_objects = _card_label_objects(
                     {"card_label_colors": {"value_size": "10D", "value_color": "#333333"}},
                     vtype, hide_category=True)
+                if (ws.get("custom_label_meta") or {}).get("is_bold") and card_label_objects:
+                    _val_list = card_label_objects.get("value")
+                    if isinstance(_val_list, list) and _val_list and isinstance(_val_list[0], dict):
+                        _vp = _val_list[0].setdefault("properties", {})
+                        _vp["bold"] = _bool_literal(True)
+                        _vp["textWrap"] = _bool_literal(True)
             else:
                 card_label_objects = _card_label_objects(
                     ws, vtype,
@@ -16655,12 +16748,26 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 vertical_kpi=_vertical_kpi))
             ws_visual_names.setdefault(ws["name"], []).append(vname)
             _dts = ws.get("dynamic_title_spec")
-            if _dts and _dts.get("field") and not show_title:
+            if _dts and _dts.get("field") and _dts.get("target") == "data":
                 _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
                 if _dt_b == "column" and _dt_ent and _dt_prop:
                     dynamic_title_bindings.append({
                         "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
                         "worksheet": ws["name"],
+                        "target": "data",
+                        "entity": _dt_ent,
+                        "property": _dt_prop,
+                        "prefix": _dts.get("prefix") or "",
+                        "suffix": _dts.get("suffix") or "",
+                        "fallback": _dts.get("fallback") or ws["name"],
+                    })
+            elif _dts and _dts.get("field") and not show_title:
+                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+                if _dt_b == "column" and _dt_ent and _dt_prop:
+                    dynamic_title_bindings.append({
+                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                        "worksheet": ws["name"],
+                        "target": "title",
                         "entity": _dt_ent,
                         "property": _dt_prop,
                         "prefix": _dts.get("prefix") or "",
@@ -16673,6 +16780,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     dynamic_title_bindings.append({
                         "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
                         "worksheet": ws["name"],
+                        "target": "title",
                         "entity": _dt_ent,
                         "property": _dt_prop,
                         "prefix": _dts.get("prefix") or "",
