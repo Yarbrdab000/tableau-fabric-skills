@@ -3060,4 +3060,43 @@ def test_scalar_numeric_literal_agg_translates_constant_placeholder():
     assert dax == "CONVERT(1, DOUBLE)"
 
 
+def test_dateparse_fixed_width_formats_and_fail_closed():
+    fields = {"Dates": ("Sheet1", "Dates", "int64")}
+    d1, r1, t1, dt1 = translate_tableau_calc_to_column_dax_typed(
+        'DATEPARSE("yyyyMMdd", STR([Dates]))', fields.get)
+    assert r1 == "ok" and t1 == {"Sheet1"} and dt1 == "date"
+    assert d1 == "DATE(VALUE(MID(CONVERT('Sheet1'[Dates], STRING), 1, 4)), VALUE(MID(CONVERT('Sheet1'[Dates], STRING), 5, 2)), VALUE(MID(CONVERT('Sheet1'[Dates], STRING), 7, 2)))"
+    # Unsupported/partial DATEPARSE patterns fail closed with the DATEPARSE gap reason.
+    d_bad, r_bad, _, _ = translate_tableau_calc_to_column_dax_typed(
+        'DATEPARSE("yyyy-MM", STR([Dates]))', fields.get)
+    assert d_bad is None and "unsupported function DATEPARSE" in r_bad
+
+
+def test_unbracketed_field_and_attr_exclude_lod_and_1hop_related_fixed_countd():
+    fields = {
+        "Sales": ("Orders", "Sales", "double"),
+        "Order Date": ("Orders", "Order_Date", "dateTime"),
+        "Stage": ("PE", "Stage", "string"),
+        "Contact ID": ("Contact", "Id", "string"),
+        "Record ID": ("Assessment", "Id", "string"),
+    }
+    pres = lambda n: ("[Chosen Year Value]", "number") if "3" in (n or "") else None
+    dax, reason, _, _ = translate_tableau_calc_to_dax_typed(
+        "AVG(Sales) - ATTR({ EXCLUDE [Order Date] : AVG(IF YEAR([Order Date]) = [Parameters].[Parameter 3] THEN [Sales] END) })",
+        fields.get, param_resolver=pres)
+    assert reason == "ok" and "AVERAGE('Orders'[Sales])" in dax and "REMOVEFILTERS('Orders'[Order_Date])" in dax
+    cdax, creason, ctabs, _ = translate_tableau_calc_to_column_dax_typed(
+        'IF Stage = "Completed" THEN 1 ELSE 0 END', fields.get)
+    assert creason == "ok" and ctabs == {"PE"} and "EXACT('PE'[Stage], \"Completed\")" in cdax
+    # Direct 1-hop many-to-one AVG({FIXED [Contact ID]: COUNTD([Record ID])})
+    from calc_to_dax import related_fixed_lod_shape, translate_related_fixed_lod
+    shape = related_fixed_lod_shape("AVG({Fixed [Contact ID]: COUNTD([Record ID])})")
+    assert shape is not None
+    rels = [{"from_table": "Assessment", "from_col": "ClientId", "to_table": "Contact", "to_col": "Id", "cardinality": "many_to_one"}]
+    rdax, rrsn, rtabs, rdt = translate_related_fixed_lod(shape, fields.get, rels, context_fields=[])
+    assert rrsn == "ok" and rdt == "number" and rtabs == {"Contact", "Assessment"}
+    assert "DISTINCTCOUNTNOBLANK('Assessment'[Id])" in rdax and "TREATAS({__key}, 'Assessment'[ClientId])" in rdax
+
+
+
 

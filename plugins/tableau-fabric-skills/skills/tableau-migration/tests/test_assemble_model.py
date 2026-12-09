@@ -3762,6 +3762,32 @@ def test_month_trunc_columns_materialize_for_inactive_dates_only():
     assert "DATE(YEAR('PE (Intake)'[CreatedDate]), MONTH('PE (Intake)'[CreatedDate]), 1)" in blocks["PE (Intake)"]
 
 
+def test_bare_include_lod_and_param_disagg_row_measure_translate_in_measures_part():
+    # 1. Bare { INCLUDE [Order ID] : SUM([Sales]) } rescued via unambiguous calc_outer_aggs ('AVG').
+    # 2. Direct parameter-conditioned numeric row calc (`IF [Region] = [Parameters].[P] THEN [Sales] END`)
+    #    translates via default SUM -> SUMX('Orders', ...).
+    fields = {
+        "Order ID": ("Orders", "Order_ID", "string"),
+        "Region": ("Orders", "Region", "string"),
+        "Sales": ("Orders", "Sales", "double"),
+    }
+    pres = lambda n: ("[Region Param Value]", "text") if "p1" in (n or "").lower() else None
+    calcs = [
+        {"name": "Sales per Order", "internal_name": "Calculation_1", "formula": "{ INCLUDE [Order ID] : SUM([Sales]) }"},
+        {"name": "Region Sales", "internal_name": "Calculation_2", "formula": "IF [Region] = [Parameters].[P1] THEN [Sales] END"},
+    ]
+    _tmdl, rep, _ = am._measures_part(
+        calcs, fields.get, param_resolver=pres, known_tables={"Orders"},
+        calc_outer_aggs={"calculation_1": "AVG"},
+    )
+    by_name = {r["measure"]: r for r in rep}
+    assert by_name["Sales per Order"]["status"] == "translated"
+    assert "AVERAGEX(SUMMARIZE('Orders', 'Orders'[Order_ID]), CALCULATE(SUM('Orders'[Sales])))" == by_name["Sales per Order"]["dax"]
+    assert by_name["Region Sales"]["status"] == "translated"
+    assert "SUMX('Orders', IF(EXACT('Orders'[Region], [Region Param Value]), 'Orders'[Sales]))" == by_name["Region Sales"]["dax"]
+
+
+
 
 
 

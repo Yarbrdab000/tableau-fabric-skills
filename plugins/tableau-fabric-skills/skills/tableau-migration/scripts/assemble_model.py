@@ -1757,15 +1757,38 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         # slicer-reactive by construction. Fail-closed: only when the pill aggregation was captured
         # AND the body translates column-mode-with-param to one fact table (else byte-identical stub).
         agg_provenance = None
-        if not dax and param_resolver and calc_outer_aggs:
+        if not dax and calc_outer_aggs:
             _agg = calc_outer_aggs.get((name or "").strip().lower()) \
                 or calc_outer_aggs.get(_calc_id_key(calc))
             if _agg:
-                _adax, _areason, _ = translate_aggregated_param_row_calc(
-                    formula, _agg, _arc(calc), param_resolver=param_resolver,
-                    known_tables=known_tables, inline_calcs=inline_calcs)
-                if _adax:
-                    dax, reason, agg_provenance = _adax, "ok", _agg
+                if reason == "bare INCLUDE LOD requires an enclosing aggregation" and _agg in ("SUM", "AVG", "MIN", "MAX"):
+                    _idax, _ireason, _, _ = translate_tableau_calc_to_dax_typed(
+                        f"{_agg}({formula})", _arc(calc),
+                        param_resolver=param_resolver, measure_refs=measure_refs,
+                        scalar_measure_refs=scalar_measure_refs,
+                        known_tables=known_tables, related_tables=related_tables,
+                        conformed_hubs=conformed_hubs,
+                        inline_calcs=inline_calcs, nullable_columns=nullable_columns)
+                    if _idax:
+                        dax, reason, agg_provenance = _idax, "ok", _agg
+                if not dax and param_resolver:
+                    _adax, _areason, _ = translate_aggregated_param_row_calc(
+                        formula, _agg, _arc(calc), param_resolver=param_resolver,
+                        known_tables=known_tables, inline_calcs=inline_calcs)
+                    if _adax:
+                        dax, reason, agg_provenance = _adax, "ok", _agg
+        # Direct parameter-conditioned numeric row-level measure (e.g.
+        # ``IF [Region] = [Parameters].[Region Param] THEN [Sales] END``) with no explicit non-SUM
+        # shelf aggregation: Tableau's universal default rollup for unaggregated numeric measure
+        # calcs is SUM -> ``SUMX('T', <row_dax>)``. Fail-closed: requires numeric output on 1 table.
+        if (not dax and param_resolver
+                and "[parameters]" in (formula or "").lower()
+                and "bare row-level field" in (reason or "")):
+            _sdax, _sreason, _ = translate_aggregated_param_row_calc(
+                formula, "SUM", _arc(calc), param_resolver=param_resolver,
+                known_tables=known_tables, inline_calcs=inline_calcs)
+            if _sdax:
+                dax, reason, agg_provenance = _sdax, "ok", "SUM"
         # Shape 3 -- a row-level measure-role calc that reaches a parameter INDIRECTLY through a
         # date-filter boolean it references, e.g. ``IF <conds> AND [Date Filter] THEN {FIXED [key]:
         # MIN(DATEDIFF(...))} END``. There is no pill aggregation to read (a role=measure calc carries

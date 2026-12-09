@@ -244,7 +244,19 @@ _STRING_FNS = {
 _DATE_FNS = {
     "YEAR", "MONTH", "DAY", "TODAY", "NOW", "QUARTER", "WEEK",
     "DATEPART", "DATEADD", "DATEDIFF", "DATETRUNC", "DATE", "MAKEDATE",
-    "ISOWEEK", "ISOWEEKDAY", "ISOYEAR", "DATENAME", "DATETIME",
+    "ISOWEEK", "ISOWEEKDAY", "ISOYEAR", "DATENAME", "DATETIME", "DATEPARSE",
+}
+_DATEPARSE_FIXED_FORMATS = {
+    # Deterministic fixed-width format -> 1-based (year_pos, month_pos, day_pos) for MID().
+    "yyyymmdd": (1, 5, 7),
+    "yyyy-mm-dd": (1, 6, 9),
+    "yyyy/mm/dd": (1, 6, 9),
+    "yyyy.mm.dd": (1, 6, 9),
+    "mm/dd/yyyy": (7, 1, 4),
+    "mm-dd-yyyy": (7, 1, 4),
+    "dd/mm/yyyy": (7, 4, 1),
+    "dd-mm-yyyy": (7, 4, 1),
+    "dd.mm.yyyy": (7, 4, 1),
 }
 _CAST_FNS = {"INT", "FLOAT", "STR"}
 # Scalar ROW-LEVEL functions (string / date / numeric-cast). Available in BOTH measure and column
@@ -1038,6 +1050,19 @@ class _Parser:
                 return self._row_fn(u)
             if self.tablecalc is not None and u in _TABLE_CALCS:
                 return self._table_calc_head(u)
+            # Tableau permits unbracketed single-word field identifiers (e.g. `IF Stage = "Completed"`
+            # or `AVG(Sales)`) when not followed by `(`. Resolve fail-closed only when uniquely
+            # matched by the field resolver (column mode) or measure_refs (measure mode).
+            if self._peek_at(1) != ("op", "("):
+                if self.mode == "column":
+                    if self.resolver(v) is not None:
+                        return self._row_field()
+                else:
+                    ref = self.measure_refs.get((v or "").strip().lower())
+                    if ref is not None:
+                        self._next()
+                        ref_name, ref_dtype = ref
+                        return (f"[{ref_name.replace(']', ']]')}]", ref_dtype)
             raise _CalcError(f"unsupported function {v}")
         if k == "field":
             if self.mode == "column":
@@ -1315,11 +1340,16 @@ class _Parser:
             self._next()
             self._expect_op(")")
             return (v, "number")
-        # Fast path: AGG([field]) over a single bare field -> the scalar aggregate AGG('T'[Col]).
-        if k == "field" and self._peek_at(1) == ("op", ")"):
+        # Fast path: AGG([field]) or AGG(field) over a single bare field -> AGG('T'[Col]).
+        if (k == "field" or (k == "id" and self.resolver(v) is not None)) and self._peek_at(1) == ("op", ")"):
             self._next()
             self._expect_op(")")
             resolved = self.resolver(v)
+            if resolved is not None and resolved[0] == _INLINE_REF_SENTINEL:
+                # A row-invariant constant dim calc (e.g. `Number of Records = 1`) carries the
+                # inline sentinel for row-level splicing; inside an aggregate it is not a real
+                # physical table column, so clear it to let the COUNTROWS fallback run cleanly.
+                resolved = None
             if resolved is None:
                 # Tableau's stock row-count field [Number of Records] resolves to no real column;
                 # SUM/COUNT of it is the table's row count -> COUNTROWS('T'). Fail-safe: reached
@@ -1675,6 +1705,19 @@ class _Parser:
         self._next()  # ATTR
         self._expect_op("(")
         k, v = self._peek()
+        if k == "op" and v == "{":
+            # ATTR({ EXCLUDE ... }): an EXCLUDE LOD is strictly coarser than the view grain, so it
+            # is constant within every mark's group; Tableau wraps it in ATTR() solely to satisfy
+            # its aggregate-mixing rule (`AVG(Sales) - ATTR({ EXCLUDE ... })`). If the inner LOD
+            # cannot translate, preserve the standing ATTR refusal reason.
+            nxt = self._peek_at(1)
+            if nxt[0] == "id" and nxt[1].upper() == "EXCLUDE":
+                try:
+                    node = self._fixed_lod_bare()
+                    self._expect_op(")")
+                    return node
+                except _CalcError:
+                    raise _CalcError("ATTR supports only a single bare [field]")
         if k == "qfield":
             self._qualified_ref(v)  # specific "(unmodeled)" reason instead of the generic one
         if k != "field":
@@ -2074,6 +2117,24 @@ class _Parser:
             d = self._expect_number(self._expr())
             self._expect_op(")")
             return (f"DATE({y[0]}, {m[0]}, {d[0]})", "date")
+        if name == "DATEPARSE":
+            # Tableau DATEPARSE(format_literal, string_expr) for deterministic fixed-width
+            # patterns -> DAX DATE(VALUE(MID(s, y, 4)), VALUE(MID(s, m, 2)), VALUE(MID(s, d, 2))).
+            fk, fv = self._peek()
+            if fk != "str":
+                raise _CalcError("DATEPARSE format must be a string literal")
+            self._next()
+            offsets = _DATEPARSE_FIXED_FORMATS.get((fv or "").strip().lower())
+            if offsets is None:
+                raise _CalcError(f"unsupported function DATEPARSE (format {fv!r})")
+            self._expect_op(",")
+            s = self._expect_text(self._expr())
+            self._expect_op(")")
+            yp, mp, dp = offsets
+            return (
+                f"DATE(VALUE(MID({s[0]}, {yp}, 4)), VALUE(MID({s[0]}, {mp}, 2)), VALUE(MID({s[0]}, {dp}, 2)))",
+                "date",
+            )
         if name == "DATEPART":
             part = self._part_literal()
             self._expect_op(",")
@@ -3157,11 +3218,13 @@ def translate_aggregated_param_row_calc(formula, agg, resolver, param_resolver=N
         reaches_param = any(("[" + str(k).lower() + "]") in low for k in inline_calcs)
     if not param_resolver or not reaches_param:
         return None, "not a parameter-driven row calc", tables_used
-    inner, reason, tables = translate_tableau_calc_to_column_dax(
+    inner, reason, tables, dtype = translate_tableau_calc_to_column_dax_typed(
         formula, resolver, known_tables=known_tables, relationships=relationships,
         param_resolver=param_resolver, inline_calcs=inline_calcs)
     if inner is None:
         return None, reason, tables
+    if a in ("SUM", "AVG", "MEDIAN") and dtype != "number":
+        return None, f"{a}X requires a numeric expression, got {dtype}", tables
     if len(tables) != 1:
         return None, "aggregated param row calc must reference exactly one fact table", tables
     table = next(iter(tables))
@@ -4294,6 +4357,17 @@ def translate_related_fixed_lod(shape, resolve, relationships, *, context_fields
 
     if context_fields:
         return None, "related FIXED COUNTD cannot discard a context filter", set(), None
+    if len(edges) == 1:
+        # Direct 1-hop many-to-one (e.g. caseman__Assessment__c[Client] -> Contact[Id] for
+        # AVG({FIXED [Contact ID]: COUNTD([Record ID])})): the value table IS the detail table.
+        pk, fk = edges[0]
+        if gc != pk or not many_to_one(vt, fk, gt, pk):
+            return None, "related FIXED COUNTD grain must be the one-side relationship key", set(), None
+        fk_ref = _dax_table(vt) + _dax_col(fk)
+        dax = (f"AVERAGEX(FILTER(SUMMARIZE({_dax_table(vt)}, {g}), NOT ISBLANK({g})), VAR __key = {g} "
+               f"RETURN COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK({v}), REMOVEFILTERS(), "
+               f"TREATAS({{__key}}, {fk_ref})), 0))")
+        return dax, "ok", {gt, vt}, "number"
     if len(edges) != 2:
         return None, "related FIXED COUNTD needs one unambiguous shared detail table", set(), None
     detail = path[1]

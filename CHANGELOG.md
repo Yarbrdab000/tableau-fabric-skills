@@ -14,6 +14,21 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.400.0` -> `2.401.0`): calculation coverage push — `DATEPARSE`, `ATTR({EXCLUDE})`, 1-hop related FIXED `COUNTD`, bare `{INCLUDE}` outer-agg rescue, and `SUMX` parameter row measures.**
+  Add deterministic fixed-width `DATEPARSE(format, s)` (`yyyyMMdd`, `yyyy-MM-dd`, `MM/dd/yyyy`, etc.;
+  unsupported patterns fail closed with `dax_language_gap`), clearing `0071` `Date Fix (date parse)`.
+  Skip `_INLINE_REF_SENTINEL` constant dim calcs inside `_agg` so `SUM([Number of Records])` resolves
+  cleanly to `COUNTROWS` inside nested `{FIXED}` LODs (clearing `0075` `Above Avg LOD`). Support
+  unbracketed single-word field identifiers (`AVG(Sales)`, `IF Stage = "Completed"`) when not followed
+  by `(` and uniquely resolved, plus `ATTR({ EXCLUDE ... })` passthrough (clearing `0073` `Difference
+  from Selected LOD`). Extend `translate_related_fixed_lod` `COUNTD` to direct 1-hop many-to-one joins
+  (clearing `0088` `Assessments per Client` and cascading to `Select Metric Decimal`, activating
+  `Select Metric = 4` live on Salesforce `Assessments`). Rescue bare `{INCLUDE}` LODs when
+  `calc_outer_aggs` captures one unambiguous outer aggregation (clearing `0065` `1 -> 0`), and rescue
+  direct parameter-conditioned numeric row-level measures via `SUMX` with numeric type gating (clearing
+  `0136` `2 -> 0`). Across the 34-workbook pinned corpus, `needs_review_total` drops `49 -> 41` with
+  zero openability or PBIR lint regressions.
+
 - **`tableau-migration` (skill `2.399.0` -> `2.400.0`): FitToPage readability scale (`1.16x`), hero-sized white KPI cards, clean 1D dot plots, donut Category+Value labels, and unrounded trellis labels.**
   Dial uniform dense-dashboard canvas scaling from `1.34x` to `1.16x` (`1366x768 -> 1585x891`) so
   `FitToPage` keeps slicers, axes, and headers natural-sized without cramping; scale banner titles
