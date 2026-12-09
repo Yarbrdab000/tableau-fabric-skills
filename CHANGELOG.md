@@ -14,6 +14,17 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.414.0` -> `2.415.0`): table-only DAX lineage, non-contaminating approval overrides, and running-sum-only window detection.**
+  Extend `assemble_model._measures_part`'s `_tables_from_dax` to extract table-only DAX arguments
+  (`COUNTROWS('Fact1')`, `FILTER`/`ALL`/`SUMMARIZE`/`VALUES`/iterators, quoted or bare known table
+  names outside string literals) so approved/table-calc measures without column brackets still
+  propagate full source-table lineage. Replace (rather than merge into) pre-seeded `measure_tables`
+  when deterministic or flag-gated translation wins so stale unused `approved_calc_dax` entries
+  cannot contaminate valid window addressing. Narrow `migrate_estate._running_total_measure_names`
+  to cumulative **sum** semantics (`RUNNING_SUM(`, `SUMX(WINDOW(1, ABS, 0, REL, ...))`,
+  `SUMX(FILTER(ALLSELECTED(`) so running-max (`MAXX(WINDOW(...))`) measures are not skipped when
+  wrapped with a running-sum quick calc.
+
 - **`tableau-migration` (skill `2.413.0` -> `2.414.0`): final rubber-duck closure on approved-measure transitive lineage, exact `WINDOW(1, ABS, 0, REL)` running-total detection, collapsed-only card swap row filters, and unfiltered bucket keep-flags.**
   Compute `measure_tables` source-table lineage to a full transitive fix-point across deterministic,
   flag-gated, pass-1 table-calc, and pre-seeded `approved_calc_dax` measures in

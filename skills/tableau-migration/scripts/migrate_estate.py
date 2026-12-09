@@ -2755,12 +2755,10 @@ def _running_total_measure_names(model_parts):
         tby_upper = "\n".join(
             ln for ln in cur_lines[1:] if ln.upper().startswith("ANNOTATION TRANSLATEDBY")
         ).upper()
-        has_running_formula = any(
-            fn in tform_upper for fn in ("RUNNING_SUM(", "RUNNING_AVG(", "RUNNING_COUNT(", "RUNNING_MIN(", "RUNNING_MAX(")
-        )
+        has_running_formula = "RUNNING_SUM(" in tform_upper
         has_running_window_dax = (
             "SUMX(FILTER(ALLSELECTED(" in expr_upper
-            or bool(re.search(r"\bWINDOW\(\s*1\s*,\s*ABS\s*,\s*0\s*,\s*REL\b", expr_upper))
+            or bool(re.search(r"\bSUMX\s*\(\s*WINDOW\s*\(\s*1\s*,\s*ABS\s*,\s*0\s*,\s*REL\b", expr_upper))
         )
         has_running_tby = ("RUNNING TOTAL" in tby_upper or "RUNNING_SUM" in tby_upper)
         if has_running_formula or has_running_window_dax or has_running_tby:
