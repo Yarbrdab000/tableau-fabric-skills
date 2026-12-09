@@ -14,6 +14,25 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.404.0` -> `2.405.0`): vertical multi-KPI `cardVisual`, matrix grand-total & heatmap contrast fidelity, bounded `_deoverlap_captions`, lipstick per-series labels, narrow header auto-fit, and colored legend strips.**
+  Promote dimension-free Measure Names/Values `tableEx` stacks inside narrow/portrait dashboard KPI
+  zones (`w < 420` or `h >= 0.65w`) to vertical `cardVisual` (`orientation: '1'`, single-column
+  stack, pure transparent/white surface, zero scrollbar — fixing `Clients` `Client Enrollment KPIs`).
+  Explicitly emit `subTotals.rowSubtotals` and `subTotals.columnSubtotals` on `pivotTable` from
+  Tableau's `shelf_totals` (eliminating unauthored matrix Grand Totals) and pair dark sequential
+  heatmap `backColor` FillRules (sRGB luminance `< 0.28`) with a contrasting `fontColor` gradient
+  (dark on light cells, `#FFFFFF` on dark cells). Cap `_deoverlap_captions`'s fallback strip jump
+  to `<= max(140px, 2.5*h)` so floating labels inside a table/matrix never teleport across unrelated
+  charts and instead share the inserted band directly above their anchor (fixing `Clients`
+  `"Are also enrolled in these programs ->"`). On dual-axis `lipstick_overlap` charts, suppress
+  background-series data labels (`selector.metadata = y[0].queryRef -> show: false`) and place
+  foreground labels at `OutsideEnd` (eliminating dark-on-crimson inside-bar labels on `Service
+  Delivery Count` and `By Service Provider`). Auto-fit narrow single-line bold header textboxes
+  (`>= 9.5pt`) to prevent line-2 clipping (`Program Engagement Stage`), and rebuild legend-only
+  categorical worksheets (`Stage Legend`) as horizontal colored PBIR bullet-strip textboxes using
+  the authored `mark_colors` hex palette instead of leaving the zone empty. Verified across all 34
+  corpus workbooks with zero openability or `pbir_lint` regressions.
+
 - **`tableau-migration` (skill `2.403.0` -> `2.404.0`): ambiguous-date `Month-Trunc` companion columns, horizontal measure-trellis per-pane stacked `Series` + row-set sync + tie-break sort, and hidden viz-in-tooltip helper pages.**
   Pass island-scoped `ambiguous_date_cols` into `assemble_model.month_trunc_columns` so cross-table-
   ambiguous active date keys (such as `Case[CreatedDate]` when other tables in the same island also

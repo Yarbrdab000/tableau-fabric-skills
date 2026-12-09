@@ -11470,4 +11470,95 @@ def test_2404_trellis_pane_series_row_sync_and_hidden_tooltip_pages():
     assert pages["Popup Helper"].get("visibility") == "HiddenInViewMode"
 
 
+def test_2405_matrix_subtotals_contrast_lipstick_labels_deoverlap_and_legend_strip():
+    from twb_to_pbir import (
+        _grid_font_objects, _conditional_format, _deoverlap_captions,
+        _visual_json, _text_object_textbox_visual, _legend_only_textbox_visual,
+        _compact_card_chrome, VT_MATRIX, _Z_CAPTION,
+    )
+
+    # 1. pivotTable explicitly disables rowSubtotals/columnSubtotals when Tableau has none.
+    fo = _grid_font_objects({"visual_type": VT_MATRIX, "shelf_totals": {"rows": False, "cols": False}})
+    st = fo["subTotals"][0]["properties"]
+    assert st["rowSubtotals"]["expr"]["Literal"]["Value"] == "false"
+    assert st["columnSubtotals"]["expr"]["Literal"]["Value"] == "false"
+
+    # 2. Dark sequential heatmap pairs a contrasting white-at-max fontColor FillRule.
+    ws_hm = {
+        "name": "Program Mix", "visual_type": VT_MATRIX,
+        "color_gradient": {"palette_type": "ordered-sequential", "center": None, "colors": ["#f8f0f4", "#ac145a"], "is_table_calc": False},
+        "encodings": {
+            "color": {"entity": "T", "property": "C", "binding": "aggregation", "aggregation": "CountD", "kind": "value", "caption": "Clients"},
+            "label": None,
+        },
+    }
+    proj = {"field": {"Aggregation": {"Expression": {"Column": {"Expression": {"SourceRef": {"Entity": "T"}}, "Property": "C"}}, "Function": 2}},
+            "queryRef": "CountD(T.C)", "nativeQueryRef": "Clients"}
+    vo, fact = _conditional_format(ws_hm, {"Values": {"projections": [proj]}}, None, None, [])
+    assert fact["status"] == "emitted"
+    assert "fontColor" in vo[0]["properties"]
+
+    # 3. _deoverlap_captions never teleports a caption hundreds of pixels across unrelated charts.
+    top_chart = {"name": "top", "position": {"x": 200.0, "y": 220.0, "width": 300.0, "height": 240.0, "z": 0}}
+    bottom_mat = {"name": "mat", "position": {"x": 0.0, "y": 540.0, "width": 800.0, "height": 300.0, "z": 0}}
+    cap = {"name": "cap", "position": {"x": 240.0, "y": 580.0, "width": 220.0, "height": 35.0, "z": _Z_CAPTION}}
+    _deoverlap_captions([top_chart, bottom_mat, cap], 1000.0, 900.0)
+    assert cap["position"]["y"] >= 460.0  # stays near bottom_mat, never jumps above top_chart (y~178)
+
+    # 4. Lipstick dual-axis bars hide the background series' data label and put foreground OutsideEnd.
+    lip_state = {
+        "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "T"}}, "Property": "Name"}}, "queryRef": "T.Name", "nativeQueryRef": "Name"}]},
+        "Y": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "PY"}}, "queryRef": "_Measures.PY", "nativeQueryRef": "PY"},
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CY"}}, "queryRef": "_Measures.CY", "nativeQueryRef": "CY"},
+        ]},
+    }
+    v_lip = _visual_json(
+        "v-lip", "clusteredBarChart", {"x": 0, "y": 0, "width": 300, "height": 200, "z": 0},
+        lip_state, None,
+        label_objects=[{"properties": {"show": {"expr": {"Literal": {"Value": "true"}}}}}],
+        lipstick_overlap=True,
+    )
+    lbls = v_lip["visual"]["objects"]["labels"]
+    assert lbls[0]["properties"]["labelPosition"]["expr"]["Literal"]["Value"] == "'OutsideEnd'"
+    assert any(e.get("selector", {}).get("metadata") == "_Measures.PY"
+               and e["properties"]["show"]["expr"]["Literal"]["Value"] == "false" for e in lbls[1:])
+
+    # 5. Narrow single-line bold header auto-fits font size so it never clips line 2.
+    tb = _text_object_textbox_visual(
+        "hdr", {"x": 419.0, "y": 517.0, "width": 218.7, "height": 39.5, "z": 0},
+        {"text": "Program Engagement Stage\n", "font_size": 12, "bold": True},
+    )
+    fs = tb["visual"]["objects"]["general"][0]["properties"]["paragraphs"][0]["textRuns"][0]["textStyle"]["fontSize"]
+    assert float(fs.replace("pt", "")) < 12.0
+
+    # 6. Legend-only worksheet emits a horizontal colored bullet strip skipping %null%.
+    ws_leg = {
+        "name": "Stage Legend",
+        "mark_colors": {"members": [
+            {"value": "Active", "color": "#00b2a9"},
+            {"value": "Completed", "color": "#751b89"},
+            {"value": "%null%", "color": "#59a14f"},
+        ]},
+        "encodings": {"color": {"kind": "category"}, "label": {"kind": "category"}},
+    }
+    leg = _legend_only_textbox_visual(ws_leg, {"x": 0, "y": 90000, "w": 100000, "h": 5000}, 1000, 800, "v-leg")
+    assert leg is not None
+    runs = leg["visual"]["objects"]["general"][0]["properties"]["paragraphs"][0]["textRuns"]
+    txt = "".join(r["value"] for r in runs)
+    assert "Active" in txt and "Completed" in txt and "%null%" not in txt
+
+    # 7. Vertical multi-KPI cardVisual uses orientation '1' (Single Column).
+    v_card = {
+        "visualType": "cardVisual",
+        "query": {"queryState": {"Data": {"projections": [
+            {"nativeQueryRef": "Clients"}, {"nativeQueryRef": "Avg Programs"}, {"nativeQueryRef": "Avg Days"},
+        ]}}},
+        "objects": {}, "visualContainerObjects": {},
+    }
+    _compact_card_chrome(v_card, vertical_kpi=True)
+    assert v_card["objects"]["layout"][0]["properties"]["orientation"]["expr"]["Literal"]["Value"] == "'1'"
+
+
+
 

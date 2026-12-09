@@ -10500,11 +10500,35 @@ def _conditional_format(ws, state, model_table, field_map, warnings):
         fact["status"] = "deferred"
         fact["reason"] = reason
         return None, fact
+    stops = _gradient_color_stops(cg)
+    val_props = {
+        "backColor": {"solid": {"color": {"expr": {"FillRule": {
+            "Input": driver_expr,
+            "FillRule": stops}}}}}
+    }
+    # Contrasting heatmap text color: when the max stop of a sequential matrix/table heatmap is
+    # dark (sRGB relative luminance < 0.25, e.g. deep crimson #AC145A or navy), Power BI keeps
+    # default dark text on top of the dark fill unless fontColor is also styled. Pair a 3-stop
+    # fontColor gradient (dark on low/mid cells, crisp white on dark max cells).
+    _max_hex = (cg.get("colors") or [None])[-1]
+    if isinstance(_max_hex, str) and len(_max_hex.lstrip("#")) == 6:
+        _hx = _max_hex.lstrip("#")
+        try:
+            _r, _g, _b = int(_hx[0:2], 16) / 255.0, int(_hx[2:4], 16) / 255.0, int(_hx[4:6], 16) / 255.0
+            _lum = 0.2126 * _r + 0.7152 * _g + 0.0722 * _b
+            if _lum < 0.28 and "linearGradient2" in stops:
+                val_props["fontColor"] = {"solid": {"color": {"expr": {"FillRule": {
+                    "Input": driver_expr,
+                    "FillRule": {"linearGradient3": {
+                        "min": {"color": {"Literal": {"Value": "'#222222'"}}},
+                        "mid": {"color": {"Literal": {"Value": "'#222222'"}}},
+                        "max": {"color": {"Literal": {"Value": "'#FFFFFF'"}}},
+                        "nullColoringStrategy": {"strategy": "asZero"},
+                    }}}}}}}
+        except ValueError:
+            pass
     value_objects = [{
-        "properties": {
-            "backColor": {"solid": {"color": {"expr": {"FillRule": {
-                "Input": driver_expr,
-                "FillRule": _gradient_color_stops(cg)}}}}}},
+        "properties": val_props,
         "selector": {
             "data": [{"dataViewWildcard": {"matchingOption": 1}}],
             "metadata": target_proj["queryRef"]},
@@ -12514,7 +12538,7 @@ def _apply_card_display_units(visual, vtype):
     props.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
 
 
-def _compact_card_chrome(visual, *, header_card=False):
+def _compact_card_chrome(visual, *, header_card=False, vertical_kpi=False):
     """Avoid the modern card's extra padding and inner tile on compact Tableau KPI zones."""
     objects = visual["objects"]
     for name in ("outline", "fillCustom"):
@@ -12523,11 +12547,10 @@ def _compact_card_chrome(visual, *, header_card=False):
     data_projs = ((((visual.get("query") or {}).get("queryState") or {}).get("Data") or {}).get("projections") or [])
     layout_props = {"paddingUniform": inner_zero}
     if len(data_projs) >= 2:
-        # Force single-row horizontal arrangement for multi-metric KPI cards (orientation '0' =
-        # Single Row) with pure transparent/white tile fills (no grey boxes) so 2-3 callouts
-        # sit side by side seamlessly like single-value KPI cards.
+        # Force single-row ('0') or single-column ('1', for vertical KPI stacks) arrangement with
+        # pure transparent/white tile fills (no grey boxes) so 2-6 callouts sit seamlessly.
         layout_props.update({
-            "orientation": {"expr": {"Literal": {"Value": "'0'"}}},
+            "orientation": {"expr": {"Literal": {"Value": "'1'" if vertical_kpi else "'0'"}}},
             "maxTiles": {"expr": {"Literal": {"Value": f"{len(data_projs)}L"}}},
             "cellPadding": {"expr": {"Literal": {"Value": "4L"}}},
             "autoGrid": _bool_literal(True),
@@ -13441,7 +13464,7 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
                  show_title=None, container_fill=None, continuous_axis=False,
                  lipstick_overlap=False, lipstick_series_colors=None,
                  lipstick_series_transparency=None, categorical_axis_caption=None,
-                 header_label_card=False):
+                 header_label_card=False, vertical_kpi=False):
     # Power BI refuses a Legend alongside several measures and renders an error tile instead of a
     # chart. Enforced HERE so every emit path is covered by construction rather than by each
     # caller remembering.
@@ -13505,7 +13528,20 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
     if label_objects:
         _labels_key = _DATA_LABEL_OBJECT.get(vtype, "labels")
         if _labels_key:
-            visual.setdefault("objects", {})[_labels_key] = label_objects
+            _lbl_objs = copy.deepcopy(label_objects)
+            if (lipstick_overlap and _labels_key == "labels"
+                    and isinstance(_lbl_objs, list) and _lbl_objs
+                    and ((_lbl_objs[0].get("properties") or {}).get("show") or {})
+                        .get("expr", {}).get("Literal", {}).get("Value") == "true"):
+                _y_projs = (query_state.get("Y") or {}).get("projections") or []
+                if len(_y_projs) == 2 and _y_projs[0].get("queryRef"):
+                    _lbl_objs[0].setdefault("properties", {}).setdefault(
+                        "labelPosition", {"expr": {"Literal": {"Value": "'OutsideEnd'"}}})
+                    _lbl_objs.append({
+                        "properties": {"show": _bool_literal(False)},
+                        "selector": {"metadata": _y_projs[0]["queryRef"]},
+                    })
+            visual.setdefault("objects", {})[_labels_key] = _lbl_objs
     # Legend (Tableau dashboard colour-legend zone): the data-plane ``visual.objects.legend``
     # ``show`` / ``position`` toggle, applied uniformly (no selector). Per the Power BI formatting
     # reference, ``legend`` is a visual-wide object; only show/position are set here (legend title /
@@ -13605,7 +13641,7 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
             "subTitle": [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}],
         }
     if vtype == _SINGLE_VALUE_CARD:
-        _compact_card_chrome(visual, header_card=header_label_card)
+        _compact_card_chrome(visual, header_card=header_label_card, vertical_kpi=vertical_kpi)
     # The worksheet's own canvas colour -> this container's background. Merged with ``setdefault``
     # AFTER the title block above, which assigns ``visualContainerObjects`` wholesale, so it composes
     # instead of being clobbered by whichever title branch ran.
@@ -13787,6 +13823,12 @@ def _grid_font_objects(ws):
     if ws.get("visual_type") == VT_MATRIX:
         _put("rowHeaders", gs.get("header"), gs.get("header_fill"))
         _put("subTotals", gs.get("total"), gs.get("subtotal_fill"))
+        # Matrix grand-total VISIBILITY, mirroring the tableEx rule below: Power BI's pivotTable
+        # defaults BOTH rowSubtotals and columnSubtotals ON even when Tableau authored neither.
+        st = ws.get("shelf_totals") or {}
+        fo.setdefault("subTotals", [{"properties": {}}])
+        fo["subTotals"][0]["properties"]["rowSubtotals"] = _bool_literal(bool(st.get("rows")))
+        fo["subTotals"][0]["properties"]["columnSubtotals"] = _bool_literal(bool(st.get("cols")))
     else:
         _put("total", gs.get("total"), gs.get("subtotal_fill"))
         # Grand-total VISIBILITY, emitted in both directions because Power BI's table defaults it ON.
@@ -14979,14 +15021,24 @@ def _text_object_textbox_visual(name, position, tob):
     a smaller body font and honouring the optional fill / transparency / weight the zone declared."""
     color = tob.get("text_color") or "#000000"
     size = tob.get("font_size")
+    lines = _scrub_sentinels(tob["text"]).split("\n")
+    _nonempty_lines = [ln for ln in lines if ln.strip()]
+    # Narrow single-line header auto-fit: when a single-line bold/regular header textbox is too
+    # narrow for its authored font size AND too short for two wrapped lines, step down the font
+    # gently (floor 9.5pt) so Power BI keeps it on one unclipped line instead of shearing line 2.
+    if len(_nonempty_lines) == 1 and position and tob.get("bold"):
+        _pw = float(position.get("width") or 0.0)
+        _ph = float(position.get("height") or 0.0)
+        _eff_pt = float(size) if size else 10.0
+        _char_k = 0.80
+        if _pw > 40 and _ph > 0 and _ph < 2 * _textbox_text_height(_eff_pt) + 4:
+            _est_w = len(_nonempty_lines[0].strip()) * _eff_pt * _char_k
+            if _est_w > _pw - 16.0 and _eff_pt > 10.0:
+                size = max(9.5, round((_pw - 16.0) / (len(_nonempty_lines[0].strip()) * _char_k) * 2.0) / 2.0)
     font_size = ("%gpt" % size) if size else _TEXT_OBJECT_FONT_SIZE
     style = {"fontSize": font_size, "color": color}
     if tob.get("bold"):
         style["fontWeight"] = "bold"
-    # A hard line break (Tableau's Æ-sentinel newline, e.g. a two-line column header) becomes its own
-    # paragraph so the break renders in Power BI; single-line text stays one paragraph (unchanged). The
-    # sentinel itself is scrubbed at the break so no literal "Æ" ends a line (v2-5).
-    lines = _scrub_sentinels(tob["text"]).split("\n")
     paragraphs = [{"textRuns": [{"value": ln, "textStyle": style}],
                    "horizontalTextAlignment": "left"} for ln in lines]
     fill = tob.get("fill")
@@ -15077,6 +15129,53 @@ def _caption_only_textbox_visual(ws, zone, ref_w, ref_h, name, tab=0):
         return None
     x, y, w, h = _scale_zone(zone, ref_w, ref_h, min_w=_TEXTBOX_MIN_W, min_h=_TEXTBOX_MIN_H)
     return _text_object_textbox_visual(name, _position(x, y, w, h, tab=tab), {"text": text})
+
+
+def _legend_only_textbox_visual(ws, zone, ref_w, ref_h, name, tab=0):
+    """Rebuild a legend-only worksheet (an unsupported Shape/Circle/Square colour-key sheet whose
+    categorical Colour dimension has a discrete ``mark_colors`` palette and no numeric measure,
+    e.g. ``Stage Legend``) as a clean horizontal coloured PBIR textbox at its authored dashboard
+    zone instead of leaving the strip empty."""
+    mc = ws.get("mark_colors") or {}
+    raw_members = mc.get("members") or []
+    color_enc = (ws.get("encodings") or {}).get("color")
+    if not color_enc or color_enc.get("kind") != "category" or len(raw_members) < 2:
+        return None
+    label_enc = (ws.get("encodings") or {}).get("label")
+    if label_enc and label_enc.get("kind") != "category":
+        return None
+    items = sorted(
+        (str(m.get("value")), str(m.get("color")))
+        for m in raw_members
+        if isinstance(m, dict)
+        and m.get("value") and str(m.get("value")).strip().lower() not in ("%null%", "null")
+        and isinstance(m.get("color"), str) and str(m.get("color")).startswith("#")
+    )
+    if len(items) < 2:
+        return None
+    x, y, w, h = _scale_zone(zone, ref_w, ref_h, min_w=_TEXTBOX_MIN_W, min_h=_TEXTBOX_MIN_H)
+    runs = []
+    for idx, (member, hex_col) in enumerate(items):
+        if idx > 0:
+            runs.append({"value": "      ", "textStyle": {"fontSize": "10pt", "color": "#333333"}})
+        runs.append({"value": "\u25cf ", "textStyle": {"fontSize": "11pt", "color": hex_col}})
+        runs.append({"value": member, "textStyle": {"fontSize": "10pt", "color": "#333333"}})
+    pos = _position(x, y, w, h, tab=tab)
+    visual = {
+        "visualType": "textbox",
+        "objects": {
+            "general": [{"properties": {"paragraphs": [
+                {"textRuns": runs, "horizontalTextAlignment": "center"}
+            ]}}]
+        },
+        "visualContainerObjects": {
+            "background": [{"properties": {"show": _bool_literal(False)}}],
+            "title": [{"properties": {"show": _bool_literal(False)}}],
+        },
+        "drillFilterOtherVisuals": True,
+    }
+    _fit_textbox_padding(visual, pos, 11.0)
+    return {"$schema": SCHEMA_VISUAL, "name": name, "position": pos, "visual": visual}
 
 
 def _resource_basename(ref):
@@ -16126,6 +16225,13 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                             v["name"] for v in kvis if isinstance(v, dict) and v.get("name"))
                         placed.add(ws["name"])
                         continue
+                leg = _legend_only_textbox_visual(
+                    ws, zone, ref_w, ref_h,
+                    _sanitize(f"v-{page_name}-leg-{i}-{ws['name']}"), tab=i)
+                if leg is not None:
+                    visuals.append(leg)
+                    placed.add(ws["name"])
+                    continue
                 # v2-3: a caption-only worksheet (a thin status / refresh / filter-breadcrumb bar
                 # whose only content is its -- often dynamic -- title, no plottable mark) is rebuilt
                 # as a textbox at its authored zone instead of vanishing, so the dashboard band is
@@ -16201,6 +16307,17 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     ws, state, vc_index, model_table, field_map, warnings)
             if vc_fact is None and fchain_fact is not None:
                 vc_fact = fchain_fact   # preserve a nested-chain route-to-review disclosure
+            _vertical_kpi = False
+            if vtype == "tableEx" and set(state.keys()) == {"Values"}:
+                _vprojs = (state.get("Values") or {}).get("projections") or []
+                if (2 <= len(_vprojs) <= 6
+                        and all("Column" not in (p.get("field") or {}) for p in _vprojs)
+                        and (w < 420.0 or h >= w * 0.65)):
+                    # Dimension-free Measure Names/Values stack inside a portrait/narrow dashboard
+                    # KPI zone: tableEx renders horizontal columns that clip behind a scrollbar,
+                    # whereas a vertical cardVisual stacks all 2-6 callouts cleanly with zero scroll.
+                    vtype = _SINGLE_VALUE_CARD
+                    _vertical_kpi = True
             pos = _position(x, y, w, h, tab=i)
             # The Visual Calculation owns the cell colour whenever it emitted a backColor FillRule --
             # a colour-role table always (the hidden calc drives the fill), and a value-role table when
@@ -16402,13 +16519,14 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 label_objects=label_objects, legend_objects=legend_objects,
                 shape_objects=shape_objects, card_label_objects=card_label_objects,
                 analytics_objects=analytics_objects,
-                font_objects=_grid_font_objects(ws),
+                font_objects=(None if _vertical_kpi else _grid_font_objects(ws)),
                 extra_objects=_merge_extra_objects(lollipop_objects, azure_objects, _dash_extra),
                 lipstick_overlap=ws.get("lipstick_overlap"),
                 lipstick_series_colors=ws.get("lipstick_series_colors"),
                 lipstick_series_transparency=ws.get("lipstick_series_transparency"),
                 container_fill=ws.get("canvas_fill"),
-                header_label_card=bool(ws.get("header_label_card"))))
+                header_label_card=bool(ws.get("header_label_card")),
+                vertical_kpi=_vertical_kpi))
             ws_visual_names.setdefault(ws["name"], []).append(vname)
             rec = _candidate_record(page_name, vname, ws, vtype, state, pos,
                                     page_display=db["name"] or page_name,
@@ -17602,7 +17720,11 @@ def _deoverlap_captions(visuals, page_w, page_h, *, gap=8.0, tol=1.0, min_frac=0
         yb = tr[1] + tr[3] + gap
         candidates.append(min(yb, page_h - h))
         strips = [0.0] + [_r(a)[1] + _r(a)[3] + gap for a in anchors]
-        strips = [s for s in strips if -tol <= s <= page_h - h + tol]
+        # Never teleport a floating caption hundreds of pixels away across unrelated visuals; if no
+        # clear strip sits near the anchor it labels, leave it for the v2-8 band-insertion pass so
+        # it opens a clean strip directly above its own anchor.
+        max_jump = max(140.0, 2.5 * h)
+        strips = [s for s in strips if -tol <= s <= page_h - h + tol and abs(s - cr[1]) <= max_jump]
         strips.sort(key=lambda s: abs(s - cr[1]))
         candidates.extend(strips)
         for y in candidates:

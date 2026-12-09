@@ -217,10 +217,17 @@ def test_salesforce_proof_workbook_banner_and_brand_end_to_end():
     # every dashboard still contributes exactly one rebuilt title banner...
     n_banners = sum(1 for db in ir["dashboards"] if db["title_banner"])
     assert n_banners == len(ir["dashboards"]) == 5
-    # ...and §12 dashboard text objects (caption bars / instruction lines) now ALSO rebuild as their
-    # own textboxes, so the total textbox count is additively banners + every captured text object.
+    # ...and §12 dashboard text objects (caption bars / instruction lines) plus rebuilt legend-only
+    # worksheets (e.g. Staff Capacity's Stage Legend strip) now ALSO rebuild as their own textboxes.
     n_text_objects = sum(len(db["text_objects"]) for db in ir["dashboards"])
-    assert len(textboxes) == n_banners + n_text_objects
+    n_legend_strips = sum(
+        1 for v in textboxes
+        if any(r.get("value") == "\u25cf "
+               for p in v["visual"]["objects"]["general"][0]["properties"]["paragraphs"]
+               for r in p.get("textRuns", []))
+    )
+    assert n_legend_strips == 1
+    assert len(textboxes) == n_banners + n_text_objects + n_legend_strips
     for b in textboxes:
         assert b["$schema"] == SCHEMA_VISUAL
         run = b["visual"]["objects"]["general"][0]["properties"]["paragraphs"][0]["textRuns"][0]
