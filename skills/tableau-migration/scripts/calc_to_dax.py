@@ -546,12 +546,14 @@ class _Parser:
     def __init__(self, toks, resolver, tables_used, mode="measure", param_resolver=None,
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
                  conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=(),
-                 scalar_measure_refs=None, null_safe_comparisons=False, nullable_columns=()):
+                 scalar_measure_refs=None, null_safe_comparisons=False, nullable_columns=(),
+                 filter_graph=None, measure_tables=None):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
         self.tables_used = tables_used
         self.cols_used = set()
+        self.measure_ref_tables = set()
         self.non_idempotent_agg = False
         self.mode = mode          # "measure" (default) or "column" (row-level)
         self.null_safe_comparisons = bool(null_safe_comparisons)
@@ -601,16 +603,14 @@ class _Parser:
         # the join keys instead of stubbing on the single-table guard. Empty -> the prior
         # single-table-only behaviour (byte-identical when no graph is supplied).
         self.related_tables = related_tables or {}
-        # conformed_hubs: table display names that are CONFORMED / degenerate hub dimensions (e.g. the
-        # migrator's auto-generated ``Date`` calendar, which every fact joins its date columns into via a
-        # shared ``Date[Date]`` key). Such a table connects ANY two facts through same-calendar-date
-        # CO-OCCURRENCE, not entity FK membership, so in a cross-table COUNTD(IF cond THEN [F.field] END)
-        # it manufactures spurious join paths (SD -> Date -> PE -> Contact) that drown the single faithful
-        # FK path and force ``_unique_countd_path`` to stub on false ambiguity. A hub is therefore excluded
-        # as a TRANSIT (intermediate) node in the path search. C and F in a COUNTD-IF are always ENTITY
-        # tables (never a conformed hub), so a hub only ever appears as an intermediate hop -- skipping it
-        # can never remove a genuine FK path, only the spurious co-occurrence ones (fail-closed: a pair
-        # with no real FK path still correctly stubs). Empty -> the prior behaviour (byte-identical).
+        # filter_graph: DIRECTED active filter-propagation graph ``{src_table: set(dst_tables)}``
+        # built by ``build_filter_propagation_graph``. An edge ``src -> dst`` holds iff filter
+        # context on ``src`` actively propagates to ``dst`` in Tabular DAX (to->from always;
+        # from->to iff cross_filter='both'). Required by 2-table MIN/MAX GENERATE and star-schema
+        # WINDOW addressing so two fact tables sharing a one-directional dimension can never
+        # silently form a Cartesian domain or unfiltered window.
+        self.filter_graph = filter_graph or {}
+        self.measure_tables = measure_tables or {}
         self.conformed_hubs = set(conformed_hubs) if conformed_hubs else set()
         # related_wrap: {foreign_table_display: (foreign_pk_col, home_table_display, home_fk_col)} --
         # in COLUMN (row-level) mode, a resolved field whose table is a KEY here is a foreign reference
@@ -1065,6 +1065,9 @@ class _Parser:
                         self._next()
                         self.non_idempotent_agg = True
                         ref_name, ref_dtype = ref
+                        mt = self.measure_tables.get(ref_name.lower())
+                        if mt:
+                            self.measure_ref_tables.update(mt)
                         return (f"[{ref_name.replace(']', ']]')}]", ref_dtype)
             raise _CalcError(f"unsupported function {v}")
         if k == "field":
@@ -1079,6 +1082,9 @@ class _Parser:
                 # referenced measure's real dtype so the enclosing expression's type checks
                 # stay fail-closed (e.g. a text measure used in arithmetic still raises).
                 ref_name, ref_dtype = ref
+                mt = self.measure_tables.get(ref_name.lower())
+                if mt:
+                    self.measure_ref_tables.update(mt)
                 return (f"[{ref_name.replace(']', ']]')}]", ref_dtype)
             raise _CalcError("bare row-level field [..] not valid in a measure")
         if k == "qfield":
@@ -1437,18 +1443,20 @@ class _Parser:
         self._last_row_cols = inner_cols
         return node, inner_tables
 
-    def _tables_connected(self, t1, t2):
-        """True when ``t1`` and ``t2`` lie in the same undirected connected component of
-        ``self.related_tables`` (excluding conformed hubs only as transit nodes when a direct entity
-        path exists; fail-closed when ``related_tables`` is empty)."""
-        if not self.related_tables or t1 == t2:
-            return bool(t1 == t2)
-        seen = {t1}
-        queue = [t1]
+    def _can_filter(self, src_t, dst_t):
+        """True iff filter context on ``src_t`` actively propagates to ``dst_t`` through
+        ``self.filter_graph`` (directed BFS, excluding ``conformed_hubs`` as transit nodes).
+        Fail-closed when ``self.filter_graph`` is empty."""
+        if src_t == dst_t:
+            return True
+        if not self.filter_graph:
+            return False
+        seen = {src_t}
+        queue = [src_t]
         while queue:
             cur = queue.pop(0)
-            for nb, _c1, _c2 in (self.related_tables.get(cur) or ()):
-                if nb == t2:
+            for nb in (self.filter_graph.get(cur) or ()):
+                if nb == dst_t:
                     return True
                 if nb not in seen and nb not in self.conformed_hubs:
                     seen.add(nb)
@@ -1473,10 +1481,20 @@ class _Parser:
         if name in ("MIN", "MAX") and inner[1] not in ("number", "date", "text"):
             raise _CalcError(f"{name}(expr) requires a numeric/date/text expression")
         if len(inner_tables) == 2 and name in ("MIN", "MAX"):
-            t1, t2 = sorted(inner_tables)
-            if self._tables_connected(t1, t2):
-                c1 = sorted({c for t, c in inner_cols if t == t1})
-                c2 = sorted({c for t, c in inner_cols if t == t2})
+            a, b = sorted(inner_tables)
+            # Pick outer -> inner strictly along an ACTIVE directed filter-propagation path so
+            # ``CALCULATETABLE(VALUES(inner))`` receives context transition from ``outer``. If
+            # neither table can filter the other (e.g. two facts joined via a one-directional
+            # dimension), fail closed rather than silently emitting a Cartesian domain.
+            if self._can_filter(a, b):
+                outer_t, inner_t = a, b
+            elif self._can_filter(b, a):
+                outer_t, inner_t = b, a
+            else:
+                outer_t, inner_t = None, None
+            if outer_t is not None:
+                c1 = sorted({c for t, c in inner_cols if t == outer_t})
+                c2 = sorted({c for t, c in inner_cols if t == inner_t})
                 if c1 and c2:
                     def _dom(tbl, cols):
                         tq = _dax_table(tbl)
@@ -1484,7 +1502,7 @@ class _Parser:
                             return f"VALUES({tq}{_dax_col(cols[0])})"
                         col_args = ", ".join(f"{tq}{_dax_col(c)}" for c in cols)
                         return f"SUMMARIZE({tq}, {col_args})"
-                    gen = f"GENERATE({_dom(t1, c1)}, CALCULATETABLE({_dom(t2, c2)}))"
+                    gen = f"GENERATE({_dom(outer_t, c1)}, CALCULATETABLE({_dom(inner_t, c2)}))"
                     return (f"{_AGG_X[name]}({gen}, {inner[0]})", inner[1])
         if len(inner_tables) != 1:
             raise _CalcError(f"{name}(expr) must reference exactly one table")
@@ -2166,20 +2184,39 @@ class _Parser:
             return (f"DATE({y[0]}, {m[0]}, {d[0]})", "date")
         if name == "DATEPARSE":
             # Tableau DATEPARSE(format_literal, string_expr) for deterministic fixed-width
-            # patterns -> DAX DATE(VALUE(MID(s, y, 4)), VALUE(MID(s, m, 2)), VALUE(MID(s, d, 2))).
+            # patterns -> validated DAX date parse returning BLANK() on malformed strings,
+            # non-numeric components, wrong delimiters, or calendar rollovers (e.g. Feb 31).
             fk, fv = self._peek()
             if fk != "str":
                 raise _CalcError("DATEPARSE format must be a string literal")
             self._next()
-            offsets = _DATEPARSE_FIXED_FORMATS.get((fv or "").strip().lower())
+            fmt_norm = (fv or "").strip().lower()
+            offsets = _DATEPARSE_FIXED_FORMATS.get(fmt_norm)
             if offsets is None:
                 raise _CalcError(f"unsupported function DATEPARSE (format {fv!r})")
             self._expect_op(",")
             s = self._expect_text(self._expr())
             self._expect_op(")")
             yp, mp, dp = offsets
+            exp_len = len(fmt_norm)
+            sep_checks = [
+                f'MID(__s, {idx + 1}, 1) = "{ch}"'
+                for idx, ch in enumerate(fmt_norm)
+                if ch not in ("y", "m", "d")
+            ]
+            cond_parts = [f"LEN(__s) = {exp_len}"] + sep_checks + [
+                "__y >= 1", "__y = INT(__y)",
+                "__m >= 1", "__m <= 12", "__m = INT(__m)",
+                "__d >= 1", "__d <= 31", "__d = INT(__d)",
+            ]
+            cond_expr = " && ".join(cond_parts)
             return (
-                f"DATE(VALUE(MID({s[0]}, {yp}, 4)), VALUE(MID({s[0]}, {mp}, 2)), VALUE(MID({s[0]}, {dp}, 2)))",
+                f"VAR __s = {s[0]} "
+                f"VAR __y = IFERROR(VALUE(MID(__s, {yp}, 4)), -1) "
+                f"VAR __m = IFERROR(VALUE(MID(__s, {mp}, 2)), -1) "
+                f"VAR __d = IFERROR(VALUE(MID(__s, {dp}, 2)), -1) "
+                f"VAR __dt = IF({cond_expr}, DATE(__y, __m, __d), BLANK()) "
+                f"RETURN IF(NOT ISBLANK(__dt) && YEAR(__dt) = __y && MONTH(__dt) = __m && DAY(__dt) = __d, __dt, BLANK())",
                 "date",
             )
         if name == "DATEPART":
@@ -2726,6 +2763,31 @@ def build_table_adjacency(relationships):
     return adj
 
 
+def build_filter_propagation_graph(relationships):
+    """Build a DIRECTED active filter-propagation graph ``{src_table: set(dst_tables)}``.
+
+    An edge ``src -> dst`` holds iff filter context on ``src`` actively propagates to ``dst`` in
+    Tabular DAX:
+      * Inactive relationships (``is_active is False``) are skipped.
+      * Every active relationship ``from_table -> to_table`` propagates ``to_table -> from_table``
+        (one-side filters many-side).
+      * When ``cross_filter`` / ``crossFilteringBehavior`` is ``"both"`` / ``"bothDirections"``,
+        filters also propagate ``from_table -> to_table``.
+    """
+    graph = {}
+    for rel in relationships or ():
+        if not isinstance(rel, dict) or rel.get("is_active") is False:
+            continue
+        ft, tt = rel.get("from_table"), rel.get("to_table")
+        if not (ft and tt) or ft == tt:
+            continue
+        graph.setdefault(tt, set()).add(ft)
+        cf = str(rel.get("cross_filter") or rel.get("crossFilteringBehavior") or "").strip().lower()
+        if cf in ("both", "bothdirections"):
+            graph.setdefault(ft, set()).add(tt)
+    return graph
+
+
 def _pk_base(table):
     # The casefolded, separator-stripped base ENTITY name of a table: a trailing island/role suffix
     # `` (…)`` (Tableau's object-copy disambiguator, e.g. ``Contact (Intake)``) is removed first, so a
@@ -2859,7 +2921,8 @@ def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measur
 def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, measure_refs=None,
                                         known_tables=None, inline_calcs=None, related_tables=None,
                                         conformed_hubs=None, nullable_measures=(),
-                                        scalar_measure_refs=None, nullable_columns=()):
+                                        scalar_measure_refs=None, nullable_columns=(),
+                                        filter_graph=None, measure_tables=None):
     """Like ``translate_tableau_calc_to_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -2880,13 +2943,15 @@ def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, 
         known_tables=known_tables, inline_calcs=inline_calcs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
         nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs,
-        nullable_columns=nullable_columns)
+        nullable_columns=nullable_columns, filter_graph=filter_graph,
+        measure_tables=measure_tables)
 
 
 def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=None,
                             known_tables=None, inline_calcs=None, related_tables=None,
                             conformed_hubs=None, nullable_measures=(),
-                            scalar_measure_refs=None, nullable_columns=()):
+                            scalar_measure_refs=None, nullable_columns=(),
+                            filter_graph=None, measure_tables=None):
     """Measure-mode parse + the shared post-parse guards, over an ALREADY-tokenized formula.
 
     Lifted verbatim out of ``translate_tableau_calc_to_dax_typed`` (which now delegates here, so
@@ -2905,16 +2970,18 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
             inline_calcs=inline_calcs, related_tables=related_tables,
             conformed_hubs=conformed_hubs, nullable_measures=nullable_measures,
             scalar_measure_refs=scalar_measure_refs,
-            nullable_columns=nullable_columns)
+            nullable_columns=nullable_columns, filter_graph=filter_graph,
+            measure_tables=measure_tables)
         dax, dtype = parser.parse()
         # Single-table only for multiplicity-sensitive aggregations (SUM/AVG/COUNT/COUNTD/LOD).
-        # Pure idempotent MIN/MAX measures spanning connected model tables (via related_tables)
-        # are mathematically invariant to join fan-out and evaluate faithfully in DAX.
+        # Pure idempotent MIN/MAX measures spanning >1 table are allowed strictly when every pair
+        # has an active directional filter-propagation path in ``filter_graph`` (fail-closed when
+        # ``filter_graph`` is absent or tables are unrelated / disconnected one-directional facts).
         if len(tables_used) > 1:
             if not (
                 not parser.non_idempotent_agg
-                and related_tables
-                and all(parser._tables_connected(a, b)
+                and filter_graph
+                and all(parser._can_filter(a, b) or parser._can_filter(b, a)
                         for a in tables_used for b in tables_used if a < b)
             ):
                 return None, "cross-table terms (fields span multiple tables)", tables_used, None
@@ -3068,10 +3135,13 @@ def extract_literal_string_buckets(formula):
                 i = _parse_leaf(i + 1, labels)
                 if i < 0:
                     return -1
-            if _kw(i, "ELSE"):
-                i = _parse_leaf(i + 1, labels)
-                if i < 0:
-                    return -1
+            if not _kw(i, "ELSE"):
+                # Fail closed on missing ELSE: unmatched rows evaluate to BLANK(), which would
+                # silently drop null marks against a literal-only disconnected bucket DATATABLE.
+                return -1
+            i = _parse_leaf(i + 1, labels)
+            if i < 0:
+                return -1
             if not _kw(i, "END"):
                 return -1
             return i + 1
@@ -3105,10 +3175,11 @@ def extract_literal_string_buckets(formula):
                     return -1
             if whens == 0:
                 return -1
-            if _kw(i, "ELSE"):
-                i = _parse_leaf(i + 1, labels)
-                if i < 0:
-                    return -1
+            if not _kw(i, "ELSE"):
+                return -1
+            i = _parse_leaf(i + 1, labels)
+            if i < 0:
+                return -1
             if not _kw(i, "END"):
                 return -1
             return i + 1
@@ -3140,6 +3211,10 @@ def extract_literal_string_buckets(formula):
     if pos != len(toks):
         return None
     deduped = list(dict.fromkeys(raw_labels))
+    # Reject case-colliding labels (e.g. "A" and "a"): default Analysis Services collation is
+    # case-insensitive, so distinct sort keys on case-equal values fail sortByColumn validation.
+    if len({lbl.casefold() for lbl in deduped}) != len(deduped):
+        return None
     return deduped if len(deduped) >= 2 else None
 
 
@@ -3901,7 +3976,8 @@ def translate_tableau_table_calc_to_dax(formula, resolver, partition_by=(), orde
                                         known_tables=None, order_resolver=None,
                                         param_resolver=None, measure_refs=None,
                                         related_tables=None, conformed_hubs=None,
-                                        inline_calcs=None):
+                                        inline_calcs=None, filter_graph=None,
+                                        measure_tables=None):
     """Translate a Tableau TABLE CALCULATION to a modern-DAX window-function measure.
 
     Same (dax|None, reason, tables_used) shape as the other entry points, plus the explicit
@@ -3996,36 +4072,29 @@ def translate_tableau_table_calc_to_dax(formula, resolver, partition_by=(), orde
         p = _Parser(toks, resolver, tables_used, mode="measure", known_tables=known_tables,
                     param_resolver=param_resolver, measure_refs=measure_refs,
                     related_tables=related_tables, conformed_hubs=conformed_hubs,
-                    inline_calcs=inline_calcs,
+                    inline_calcs=inline_calcs, filter_graph=filter_graph,
+                    measure_tables=measure_tables,
                     tablecalc={"spec": _spec, "rank_refs": _rank_refs})
         result = p._expr()
         if p.pos != len(toks):
             raise _CalcError("unexpected trailing tokens after table calculation")
         if p.tablecalc_heads == 0:  # defensive: the structural pre-check said there was one
             return None, "not a table calculation", tables_used
-        inner_tables = set(tables_used)
+        inner_tables = set(tables_used) | set(p.measure_ref_tables)
         tables_used |= addr_tables
+        all_involved = tables_used | p.measure_ref_tables
         dax = result[0]
-        if len(tables_used) > 1:
-            # Allow star-schema addressing: all ORDERBY/PARTITIONBY columns on ONE table AND all
-            # inner aggregate columns on ONE table, connected within the model's relationship graph
-            # (e.g. WINDOW_MAX(AVG(fact_expr)) over a related dimension table). Unrelated tables or
-            # multi-table addressing still fail closed.
+        if len(all_involved) > 1:
+            # Allow star-schema addressing strictly when all ORDERBY/PARTITIONBY columns sit on
+            # ONE table ``src_t`` AND an ACTIVE directed filter-propagation path ``src_t -> dst_t``
+            # exists in ``filter_graph`` for every table in ``inner_tables`` (excluding conformed
+            # hubs as transit nodes). Two facts sharing a one-directional dimension cannot filter
+            # each other and therefore fail closed.
             _star_ok = False
-            if (related_tables and len(addr_tables) == 1 and len(inner_tables) == 1
+            if (filter_graph and len(addr_tables) == 1 and inner_tables
                     and not required_facts):
                 src_t = next(iter(addr_tables))
-                dst_t = next(iter(inner_tables))
-                seen_t, q_t = {src_t}, [src_t]
-                while q_t:
-                    cur = q_t.pop(0)
-                    if cur == dst_t:
-                        _star_ok = True
-                        break
-                    for nb, _c1, _c2 in (related_tables.get(cur) or ()):
-                        if nb not in seen_t:
-                            seen_t.add(nb)
-                            q_t.append(nb)
+                _star_ok = all(p._can_filter(src_t, dst_t) for dst_t in inner_tables)
             if not _star_ok:
                 return None, "cross-table terms (fields span multiple tables)", tables_used
         guard = _addressing_fact_guard(tables_used, required_facts)

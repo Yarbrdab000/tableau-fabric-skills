@@ -65,6 +65,7 @@ try:  # package or scripts-on-path
         field_references,
         date_attribute_binding,
         build_table_adjacency,
+        build_filter_propagation_graph,
         _INLINE_REF_SENTINEL,
     )
     from .translation_router import classify_fallback
@@ -75,6 +76,7 @@ try:  # package or scripts-on-path
         emit_value_parameters,
         param_bucket_table_tmdl,
         field_locator_from_resolver,
+        _safe_filename as _safe_param_tmdl_filename,
     )
     from .table_calc_to_dax import (
         translate_table_calc_usage,
@@ -121,6 +123,7 @@ except ImportError:
         field_references,
         date_attribute_binding,
         build_table_adjacency,
+        build_filter_propagation_graph,
         _INLINE_REF_SENTINEL,
     )
     from translation_router import classify_fallback
@@ -131,6 +134,7 @@ except ImportError:
         emit_value_parameters,
         param_bucket_table_tmdl,
         field_locator_from_resolver,
+        _safe_filename as _safe_param_tmdl_filename,
     )
     from table_calc_to_dax import (
         translate_table_calc_usage,
@@ -539,7 +543,7 @@ def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_for
                          order_resolver=None, param_resolver=None, resolve_for=None,
                          calc_ds_by_key=None, measure_refs=None, related_tables=None,
                          conformed_hubs=None, inline_calcs=None, skip_keys=None,
-                         field_param_specs=None):
+                         field_param_specs=None, filter_graph=None, measure_tables=None):
     """Translate workbook table-calc *usages* into named ``_Measures`` measure rows.
 
     A table calc carries the addressing (Compute-Using partition + order) the plain measure path
@@ -591,7 +595,9 @@ def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_for
                                        related_tables=related_tables,
                                        conformed_hubs=conformed_hubs,
                                        inline_calcs=inline_calcs,
-                                       field_param_specs=field_param_specs)
+                                       field_param_specs=field_param_specs,
+                                       filter_graph=filter_graph,
+                                       measure_tables=measure_tables)
         if t.status != "translated":
             continue
         seen.add(key)
@@ -1539,6 +1545,10 @@ def _param_sheet_selector_flags(calcs, param_resolver, *, reserved_names=None, s
             "aggregate": True,
             "pure_param_bool": True,
         }
+        if calc.get("datasource"):
+            filter_bindings[name]["source_datasource"] = calc["datasource"]
+            if calc.get("base_name"):
+                filter_bindings[name]["source_caption"] = calc["base_name"]
     return flag_measures, filter_bindings
 
 
@@ -1598,7 +1608,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                    related_tables=None, conformed_hubs=None, calc_outer_aggs=None,
                    row_scalar_table=None, colour_palettes=None, semantic_colours=False,
                    row_count_tables=None, relationships=None, related_fixed_lod=None,
-                   nullable_columns=(), field_param_specs=None):
+                   nullable_columns=(), field_param_specs=None, filter_graph=None):
     """Translate ``calcs`` and render the ``_Measures`` table TMDL + a per-measure report.
 
     ``calcs`` is an iterable of ``{"name": str, "formula": str}``. Calcs whose name is in
@@ -1786,7 +1796,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         param_resolver=param_resolver, resolve_for=resolve_for,
         calc_ds_by_key=calc_ds_by_key, related_tables=related_tables,
         conformed_hubs=conformed_hubs, inline_calcs=inline_calcs,
-        field_param_specs=field_param_specs)
+        field_param_specs=field_param_specs, filter_graph=filter_graph)
     # Force-translate UNPLACED percent-difference calcs (referenced only inside a colour rule /
     # tooltip) by inheriting a window from their placed consumer. These are emitted alongside the
     # addressed table-calc measures and likewise SUPERSEDE their addressing-less plain stub. Inert
@@ -1855,6 +1865,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                and not _superseded_by_table_calc(c, superseded)]
     nullable_measures = set()
     scalar_measure_refs = {}
+    measure_tables = {}
     _PURE_PARAM_CALC_RE = re.compile(r"^\s*\[Parameters?\]\.\[[^\]]+\]\s*$", re.IGNORECASE)
 
     def _is_table_scoped_lod_formula(formula):
@@ -1894,7 +1905,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             measure_refs=measure_refs, known_tables=known_tables, inline_calcs=inline_calcs,
             related_tables=related_tables, conformed_hubs=conformed_hubs,
             nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs,
-            nullable_columns=nullable_columns)
+            nullable_columns=nullable_columns, filter_graph=filter_graph,
+            measure_tables=measure_tables)
         if dax is None and related_fixed_lod and calc.get("related_fixed_lod_usage") is not None:
             match = related_fixed_lod(calc)
             if match is not None:
@@ -1911,6 +1923,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if cdax:
                 # The reference must name the measure as EMITTED, not as Tableau captioned it.
                 entry = (dax_safe_measure_name(cname), cdtype or "number")
+                if _t:
+                    measure_tables[entry[0].lower()] = set(_t)
                 if cdtype == "number" and (is_related_fixed or (
                         nullable_measures and any(
                             measure_refs.get(f["caption"].strip().lower(), (None,))[0] in nullable_measures
@@ -1968,7 +1982,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             calc_ds_by_key=calc_ds_by_key, measure_refs=measure_refs,
             related_tables=related_tables, conformed_hubs=conformed_hubs,
             inline_calcs=inline_calcs, skip_keys=superseded,
-            field_param_specs=field_param_specs)
+            field_param_specs=field_param_specs, filter_graph=filter_graph,
+            measure_tables=measure_tables)
         if tc_rows2:
             for r in tc_rows2:
                 if not r.get("datatype"):
@@ -3834,7 +3849,7 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
                     continue
                 seen.add(key)
                 tref = T._dax_table_ref(disp)
-                col_ref = "%s[%s]" % (tref, mname)
+                col_ref = "%s[%s]" % (tref, mname.replace("]", "]]"))
                 dax = "IF(ISBLANK(%s), BLANK(), DATE(YEAR(%s), MONTH(%s), 1))" % (
                     col_ref, col_ref, col_ref)
                 blocks.setdefault(disp, []).append(T.generate_calc_column_tmdl(
@@ -4536,8 +4551,16 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
     consumed_lower = consumed_lower or set()
     column_refs = dict(seed or {})
     scoped_refs = {ds: dict(m) for ds, m in (scoped_seed or {}).items()}
+    # Track which seed keys are truly island-agnostic (not belonging to another island in scoped_seed).
+    scoped_owned_keys = {k for m in scoped_refs.values() for k in m}
+    shared_seed = {
+        k: v for k, v in (seed or {}).items()
+        if k not in scoped_owned_keys or (isinstance(v, tuple) and len(v) == 3 and v[0] == _INLINE_REF_SENTINEL)
+    }
     pending = [c for c in (calcs or [])
                if (c.get("name") or "").lower() not in consumed_lower]
+    islands_seen = {c.get("datasource") for c in pending if c.get("datasource")} | set(scoped_refs)
+    multi_island = len(islands_seen) > 1
     changed = True
     while changed and pending:
         changed = False
@@ -4545,10 +4568,22 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
         for calc in pending:
             cname = calc["name"]
             ds = calc.get("datasource")
-            eff_refs = column_refs
-            if ds and ds in scoped_refs:
+            if ds and multi_island:
+                # Strictly isolate physical-table calc columns per datasource island so an
+                # unresolved dependency in island B stays pending rather than binding to island A's
+                # already-compiled column of the same name/id. Row-invariant inline foundations
+                # (like ``TODAY()``) and unowned global seeds remain visible across islands.
+                eff_refs = dict(shared_seed)
+                for _k, _v in column_refs.items():
+                    if isinstance(_v, tuple) and len(_v) == 3 and _v[0] == _INLINE_REF_SENTINEL:
+                        eff_refs[_k] = _v
+                if ds in scoped_refs:
+                    eff_refs.update(scoped_refs[ds])
+            elif ds and ds in scoped_refs:
                 eff_refs = dict(column_refs)
                 eff_refs.update(scoped_refs[ds])
+            else:
+                eff_refs = column_refs
             cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
                 calc.get("formula", ""), rc(calc), known_tables=known_tables,
                 column_refs=eff_refs, relationships=relationships,
@@ -4584,7 +4619,8 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
 
 def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_tables,
                                   relationships=None, resolve_for=None,
-                                  param_resolver=None, synthetic_refs=None):
+                                  param_resolver=None, synthetic_refs=None,
+                                  existing_cols_by_table=None):
     """Materialize hidden row-level helper columns for ``{FIXED}`` measure calcs referenced by dim calcs.
 
     A Tableau calc like ``Age = {FIXED [Contact ID]: MIN(DATEDIFF('year', [Birthdate], TODAY()))}``
@@ -4625,6 +4661,10 @@ def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_ta
     seed_refs = {}
     scoped_seed = {}
     nullable_cols = set()
+    used_cols_by_table = {
+        t: {str(c).strip().lower() for c in cols}
+        for t, cols in (existing_cols_by_table or {}).items()
+    }
     for mc in measure_calcs:
         formula = (mc.get("formula") or "").strip()
         if "{" not in formula:
@@ -4640,7 +4680,14 @@ def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_ta
         if not (cdax and len(ctabs) == 1 and cdt):
             continue
         target = next(iter(ctabs))
-        col_name = f"{dax_safe_measure_name(cname)} (Row Value)"
+        used_on_target = used_cols_by_table.setdefault(target, set())
+        base_col = f"{dax_safe_measure_name(cname)} (Row Value)"
+        col_name = base_col
+        c_idx = 2
+        while col_name.lower() in used_on_target:
+            col_name = f"{base_col} {c_idx}"
+            c_idx += 1
+        used_on_target.add(col_name.lower())
         tmdl_type = _DTYPE_TO_TMDL.get(cdt, "double")
         by_table[target] = by_table.get(target, "") + T.generate_calc_column_tmdl(
             col_name, formula, cdax, tmdl_type=tmdl_type, is_hidden=True,
@@ -4661,7 +4708,8 @@ def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_ta
 def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
                                   known_tables, used_table_names, consumed_lower=None,
                                   relationships=None, resolve_for=None,
-                                  const_param_resolver=None, synthetic_refs=None):
+                                  const_param_resolver=None, synthetic_refs=None,
+                                  scoped_seed=None, used_filenames=None):
     """Promote parameter-dependent categorical bucket calcs into disconnected bucket tables.
 
     A Tableau dimension calc such as::
@@ -4715,12 +4763,15 @@ def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
         return resolve
 
     _arc = _anchoring_rc(_rc)
-    column_refs = _build_column_refs(
+    column_refs, scoped_refs = _build_column_refs(
         dim_calcs, _arc, known_tables, consumed_lower=consumed_l,
         relationships=relationships, param_resolver=const_param_resolver,
-        seed=synthetic_refs)
+        seed=synthetic_refs, scoped_seed=scoped_seed, return_scoped=True)
+    islands_seen = {c.get("datasource") for c in dim_calcs if (c or {}).get("datasource")} | set(scoped_refs)
+    multi_island = len(islands_seen) > 1
 
     used_lower = {(n or "").lower() for n in (used_table_names or set())} | {"_measures", "measures"}
+    used_files = {(f or "").lower() for f in (used_filenames or set())}
     parts_out = []
     table_names_out = []
     specs_out = []
@@ -4730,9 +4781,22 @@ def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
     for calc, labels in candidates:
         name = calc["name"]
         formula = calc.get("formula", "")
+        ds = calc.get("datasource")
+        if ds and multi_island:
+            eff_refs = {
+                k: v for k, v in column_refs.items()
+                if isinstance(v, tuple) and len(v) == 3 and v[0] == _INLINE_REF_SENTINEL
+            }
+            if ds in scoped_refs:
+                eff_refs.update(scoped_refs[ds])
+        elif ds and ds in scoped_refs:
+            eff_refs = dict(column_refs)
+            eff_refs.update(scoped_refs[ds])
+        else:
+            eff_refs = column_refs
         dax, _reason, tables_used, dtype = translate_tableau_calc_to_column_dax_typed(
             formula, _arc(calc), known_tables=known_tables,
-            column_refs=column_refs, relationships=relationships,
+            column_refs=eff_refs, relationships=relationships,
             param_resolver=param_resolver, null_safe_comparisons=True)
         if not dax or dtype != "text" or len(tables_used) != 1:
             continue
@@ -4747,7 +4811,14 @@ def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
         used_lower.add(tbl_name.lower())
 
         tmdl = param_bucket_table_tmdl(tbl_name, col_name, labels)
-        parts_out.append((f"{tbl_name}.tmdl", tmdl))
+        fn = _safe_param_tmdl_filename(tbl_name)
+        fbase, fext = (fn[:-5], ".tmdl") if fn.endswith(".tmdl") else (fn, "")
+        cand_fn, f_idx = fn, 2
+        while cand_fn.lower() in used_files:
+            cand_fn = f"{fbase}_{f_idx}{fext}"
+            f_idx += 1
+        used_files.add(cand_fn.lower())
+        parts_out.append((cand_fn, tmdl))
         table_names_out.append(tbl_name)
         raw_cid = str(calc.get("internal_name") or "").strip().strip("[]").strip()
         specs_out.append({
@@ -5952,16 +6023,26 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # each calc is emitted through exactly one mode (the pre-router above has already decided which).
     _const_param_resolver = build_parameter_constant_resolver(parameters)
     _dim_consumed = (set(consumed) | flag_source_names) if flag_source_names else set(consumed)
+    _existing_cols_by_table = {
+        _table_display(r): {c.get("model_name") for c in (r.get("columns") or []) if c.get("model_name")}
+        for r in tables if _table_display(r)
+    }
     _fixed_ref_cols_by_table, _fixed_seed_refs, _fixed_scoped_seed, _fixed_nullable = (
         _dim_referenced_fixed_columns(
             calcs, dim_calcs, resolve, known_tables=set(table_names),
             relationships=all_rels, resolve_for=_raw_scoped_resolver,
-            param_resolver=_const_param_resolver, synthetic_refs=synthetic_refs)
+            param_resolver=_const_param_resolver, synthetic_refs=synthetic_refs,
+            existing_cols_by_table=_existing_cols_by_table)
     )
     _combined_seed = dict(synthetic_refs or {})
     for _fk, _fv in _fixed_seed_refs.items():
         _combined_seed.setdefault(_fk, _fv)
 
+    _used_table_files = (
+        {p.split("/")[-1] for p in parts if p.startswith("definition/tables/")}
+        | {fn for fn, _ in (fp.get("parts") or [])}
+        | {fn for fn, _ in (vp.get("parts") or [])}
+    )
     pbuckets = _emit_param_bucket_dimensions(
         dim_calcs, resolve, param_resolver,
         known_tables=set(table_names),
@@ -5969,7 +6050,9 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         consumed_lower=_dim_consumed,
         relationships=all_rels, resolve_for=_raw_scoped_resolver,
         const_param_resolver=_const_param_resolver,
-        synthetic_refs=_combined_seed)
+        synthetic_refs=_combined_seed,
+        scoped_seed=_fixed_scoped_seed,
+        used_filenames=_used_table_files)
     if pbuckets["consumed"]:
         _dim_consumed = _dim_consumed | pbuckets["consumed"]
 
@@ -6152,6 +6235,7 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # guard when the IF-condition table and the counted-field table are directly related, emitting a
     # direction-independent TREATAS on the join keys. Connector-agnostic (pure DAX from rel keys).
     related_tables = build_table_adjacency(all_rels)
+    filter_graph = build_filter_propagation_graph(all_rels)
     # Conformed-hub exclusion: the auto-generated Date calendar is a degenerate hub -- every fact joins
     # its date columns into the shared Date[Date] key, so ANY two facts appear "connected" through
     # same-calendar-date co-occurrence. That manufactures spurious cross-table COUNTD-IF join paths
@@ -6204,7 +6288,7 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
         calc_outer_aggs=calc_outer_aggs, related_fixed_lod=related_fixed_lod,
         nullable_columns=nullable_calc_columns,
-        field_param_specs=fp.get("specs"))
+        field_param_specs=fp.get("specs"), filter_graph=filter_graph)
     parts["definition/tables/_Measures.tmdl"] = measures_table
     table_names.append("_Measures")
 

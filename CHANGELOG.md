@@ -14,6 +14,25 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.410.0` -> `2.411.0`): rubber-duck hardening of model/DAX island isolation, directional filter propagation, safe `DATEPARSE`, bucket guards, and escaping.**
+  Isolate multi-island column refs in `assemble_model._build_column_refs` and
+  `_emit_param_bucket_dimensions` so an unresolved dependency in Island B stays pending rather than
+  binding to Island A's already-compiled column; carry `source_datasource` on
+  `_param_sheet_selector_flags`; refuse cross-island fallback in
+  `table_calc_to_dax._match_field_param_spec` when a usage names its datasource island. Add
+  `calc_to_dax.build_filter_propagation_graph` (active directional propagation: `to -> from` always,
+  `from -> to` iff `cross_filter='both'`) and require proven directional propagation for both
+  2-table `MIN`/`MAX` `GENERATE` (choosing `outer -> inner` along the filter path and refusing
+  Cartesian one-directional sibling facts) and star-schema `WINDOW` addressing (including tables
+  referenced via named `measure_refs`). Make fixed-width `DATEPARSE` validate exact length,
+  delimiters, integer numeric parsing (`IFERROR(VALUE(...), -1)`), and calendar round-trip
+  (`YEAR/MONTH/DAY` equality) so malformed or rollover inputs return `BLANK()`. Require an explicit
+  `ELSE` branch and reject case-colliding labels in `extract_literal_string_buckets` and
+  `param_bucket_table_tmdl`; sanitize dynamic bucket `.tmdl` filenames via `_safe_filename`; avoid
+  column-name collisions on `_dim_referenced_fixed_columns` (`(Row Value)`); and escape `]` in
+  `month_trunc_columns`. Verified across all 34 pinned corpus workbooks (`298/306`, `8` stubs, `89`
+  warned visuals, `0` regressions).
+
 - **`tableau-migration` (skill `2.409.0` -> `2.410.0`): prune verified stale pre-pass warnings (`visuals_warned` `113 -> 89`, `visuals_rebuilt` `68 -> 92`, zero PBIR byte diffs).**
   Extend `twb_to_pbir._drop_resolved_flag_warnings` to also clear stale
   `"field '<token>' bound by caption fallback"` warnings on the exact `(worksheet, token)` pairs

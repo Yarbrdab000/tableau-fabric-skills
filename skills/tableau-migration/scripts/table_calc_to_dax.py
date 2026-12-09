@@ -567,7 +567,12 @@ def _match_field_param_spec(col_name, usage_ds, field_param_specs):
     if len(island_hits) == 1:
         return island_hits[0]
     if not island_hits and len(global_hits) == 1:
-        return global_hits[0]
+        # When the usage carries an explicit datasource island, NEVER fall back to a field
+        # parameter belonging to a DIFFERENT known datasource island. Only allow an unscoped
+        # spec (datasource is None) or an unscoped usage (ds_low is None).
+        g_ds = str(global_hits[0].get("datasource") or "").strip().lower() or None
+        if not ds_low or g_ds is None:
+            return global_hits[0]
     return None
 
 
@@ -1037,7 +1042,8 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
                                param_resolver=None, measure_refs=None,
                                related_tables=None, conformed_hubs=None,
                                inline_calcs=None,
-                               field_param_specs=None) -> TableCalcTranslation:
+                               field_param_specs=None, filter_graph=None,
+                               measure_tables=None) -> TableCalcTranslation:
     """Map one :class:`TableCalcUsage` to faithful DAX or a structured Tier-1 handoff.
 
     ``resolver(caption) -> (table, column, type) | None`` is the same field resolver the rest of
@@ -1188,7 +1194,8 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
                     known_tables=known_tables, order_resolver=order_resolver,
                     param_resolver=param_resolver, measure_refs=measure_refs,
                     related_tables=related_tables, conformed_hubs=conformed_hubs,
-                    inline_calcs=inline_calcs)
+                    inline_calcs=inline_calcs, filter_graph=filter_graph,
+                    measure_tables=measure_tables)
                 if b_dax is None:
                     return _handoff(
                         usage, intent,
@@ -1211,7 +1218,8 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
         known_tables=known_tables, order_resolver=order_resolver,
         param_resolver=param_resolver, measure_refs=measure_refs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
-        inline_calcs=inline_calcs)
+        inline_calcs=inline_calcs, filter_graph=filter_graph,
+        measure_tables=measure_tables)
     if dax is None:
         return _handoff(usage, intent, f"window seam fallback: {seam_reason}")
     return TableCalcTranslation(

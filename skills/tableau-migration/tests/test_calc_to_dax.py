@@ -3065,7 +3065,14 @@ def test_dateparse_fixed_width_formats_and_fail_closed():
     d1, r1, t1, dt1 = translate_tableau_calc_to_column_dax_typed(
         'DATEPARSE("yyyyMMdd", STR([Dates]))', fields.get)
     assert r1 == "ok" and t1 == {"Sheet1"} and dt1 == "date"
-    assert d1 == "DATE(VALUE(MID(CONVERT('Sheet1'[Dates], STRING), 1, 4)), VALUE(MID(CONVERT('Sheet1'[Dates], STRING), 5, 2)), VALUE(MID(CONVERT('Sheet1'[Dates], STRING), 7, 2)))"
+    assert "VAR __s = CONVERT('Sheet1'[Dates], STRING)" in d1
+    assert "IFERROR(VALUE(MID(__s, 1, 4)), -1)" in d1
+    assert "LEN(__s) = 8" in d1
+    assert "YEAR(__dt) = __y && MONTH(__dt) = __m && DAY(__dt) = __d" in d1
+    # Delimiter-checked format validates literal separators as well.
+    d_sep, r_sep, _, _ = translate_tableau_calc_to_column_dax_typed(
+        'DATEPARSE("yyyy-MM-dd", STR([Dates]))', fields.get)
+    assert r_sep == "ok" and 'MID(__s, 5, 1) = "-"' in d_sep and 'MID(__s, 8, 1) = "-"' in d_sep
     # Unsupported/partial DATEPARSE patterns fail closed with the DATEPARSE gap reason.
     d_bad, r_bad, _, _ = translate_tableau_calc_to_column_dax_typed(
         'DATEPARSE("yyyy-MM", STR([Dates]))', fields.get)
@@ -3099,6 +3106,8 @@ def test_unbracketed_field_and_attr_exclude_lod_and_1hop_related_fixed_countd():
 
 
 def test_2409_min_max_text_and_two_table_connected_generate_with_fail_closed_guards():
+    from calc_to_dax import build_filter_propagation_graph, extract_literal_string_buckets
+
     fields = {
         "First": ("Contact", "FirstName", "string"),
         "Last": ("Contact", "LastName", "string"),
@@ -3106,39 +3115,54 @@ def test_2409_min_max_text_and_two_table_connected_generate_with_fail_closed_gua
         "Program B": ("ProgramB", "Name", "string"),
         "Amount A": ("ProgramA", "Amount", "double"),
         "Amount B": ("ProgramB", "Amount", "double"),
+        "Fact1 Val": ("Fact1", "Val", "double"),
+        "Fact2 Val": ("Fact2", "Val", "double"),
     }
-    connected = {
-        "ProgramA": [("Bridge", "Id", "ProgAId")],
-        "Bridge": [("ProgramA", "ProgAId", "Id"), ("ProgramB", "ProgBId", "Id")],
-        "ProgramB": [("Bridge", "Id", "ProgBId")],
-    }
+    fg_bidi = build_filter_propagation_graph([
+        {"from_table": "Bridge", "from_col": "ProgAId", "to_table": "ProgramA", "to_col": "Id", "cross_filter": "both"},
+        {"from_table": "Bridge", "from_col": "ProgBId", "to_table": "ProgramB", "to_col": "Id", "cross_filter": "both"},
+    ])
+    # One-directional star: Fact1 -> SharedDim <- Fact2 (neither Fact1 nor Fact2 filters the other!)
+    fg_two_facts = build_filter_propagation_graph([
+        {"from_table": "Fact1", "from_col": "DimId", "to_table": "SharedDim", "to_col": "Id"},
+        {"from_table": "Fact2", "from_col": "DimId", "to_table": "SharedDim", "to_col": "Id"},
+    ])
     # 1. Single-table MIN(text expr) succeeds via MINX.
     d1, r1, _, dt1 = translate_tableau_calc_to_dax_typed(
         'MIN([First] + " " + [Last])', fields.get)
     assert r1 == "ok" and dt1 == "text" and d1.startswith("MINX('Contact', ")
 
-    # 2. Connected 2-table idempotent MIN/MAX measure (Tooltip for Client Mix shape).
+    # 2. Directionally connected 2-table idempotent MIN/MAX measure (Tooltip for Client Mix shape).
     formula = (
         'IF MIN([Program A]) = MIN([Program B]) THEN " enrolled in " + MIN([Program A]) '
         'ELSE " enrolled in " + MIN([Program A] + " and " + [Program B]) END'
     )
     d2, r2, t2, dt2 = translate_tableau_calc_to_dax_typed(
-        formula, fields.get, related_tables=connected)
+        formula, fields.get, filter_graph=fg_bidi)
     assert r2 == "ok" and dt2 == "text" and t2 == {"ProgramA", "ProgramB"}
     assert "MINX(GENERATE(VALUES('ProgramA'[Name]), CALCULATETABLE(VALUES('ProgramB'[Name])))," in d2
 
     # 3. Fail-closed negative controls:
-    #    (a) Disconnected tables -> refused even for MIN.
-    d_disc, r_disc, _, _ = translate_tableau_calc_to_dax_typed(formula, fields.get, related_tables={})
+    #    (a) Two facts joined through a 1-directional shared dim -> MUST refuse (would be Cartesian!).
+    d_cart, r_cart, _, _ = translate_tableau_calc_to_dax_typed(
+        "MIN([Fact1 Val] + [Fact2 Val])", fields.get, filter_graph=fg_two_facts)
+    assert d_cart is None and "exactly one table" in r_cart
+    #    (b) Disconnected / missing filter_graph -> refused even for MIN.
+    d_disc, r_disc, _, _ = translate_tableau_calc_to_dax_typed(formula, fields.get, filter_graph={})
     assert d_disc is None and "exactly one table" in r_disc
-    #    (b) Non-idempotent SUM across 2 connected tables -> still refused.
+    #    (c) Non-idempotent SUM across 2 connected tables -> still refused.
     d_sum, r_sum, _, _ = translate_tableau_calc_to_dax_typed(
-        "SUM([Amount A] + [Amount B])", fields.get, related_tables=connected)
+        "SUM([Amount A] + [Amount B])", fields.get, filter_graph=fg_bidi)
     assert d_sum is None and "exactly one table" in r_sum
-    #    (c) Mixed SUM(T1) + MIN(T2) across 2 connected tables -> still refused.
+    #    (d) Mixed SUM(T1) + MIN(T2) across 2 connected tables -> still refused.
     d_mix, r_mix, _, _ = translate_tableau_calc_to_dax_typed(
-        "SUM([Amount A]) + MIN([Amount B])", fields.get, related_tables=connected)
+        "SUM([Amount A]) + MIN([Amount B])", fields.get, filter_graph=fg_bidi)
     assert d_mix is None and "cross-table terms" in r_mix
+
+    # 4. Bucket label extraction fail-closed guards (2.411.0): missing ELSE & case-colliding labels.
+    assert extract_literal_string_buckets('IF [x] > [Parameters].[P] THEN "High" ELSEIF [x] > 0 THEN "Low" END') is None
+    assert extract_literal_string_buckets('IF [x] > [Parameters].[P] THEN "High" ELSE "high" END') is None
+    assert extract_literal_string_buckets('IF [x] > [Parameters].[P] THEN "High" ELSE "Low" END') == ["High", "Low"]
 
 
 

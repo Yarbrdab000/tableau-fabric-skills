@@ -1400,41 +1400,77 @@ def test_field_parameter_addressed_table_calc_emits_switch_and_respects_island()
 def test_star_schema_table_calc_allows_related_dim_and_blocks_unrelated():
     """Single-table ORDERBY on a related dimension + single-table fact aggregate succeeds when
     related_tables connects them, while unrelated tables and related_tables=None still fail closed."""
-    from calc_to_dax import translate_tableau_table_calc_to_dax, build_table_adjacency
+    from calc_to_dax import translate_tableau_table_calc_to_dax, build_filter_propagation_graph
 
     def star_resolver(col):
         return {
             "program name": ("Program", "Name", "string"),
             "days": ("Case", "Days", "double"),
+            "other fact": ("Fact2", "Val", "double"),
             "orphan": ("Orphan", "Name", "string"),
         }.get(col.lower())
 
-    adj = build_table_adjacency([
+    fg = build_filter_propagation_graph([
         {"from_table": "Case", "from_col": "ProgramId", "to_table": "Program", "to_col": "Id"},
+        {"from_table": "Fact2", "from_col": "ProgramId", "to_table": "Program", "to_col": "Id"},
     ])
-    # Without related_tables -> historic fail-closed cross-table refusal.
+    # Without filter_graph -> historic fail-closed cross-table refusal.
     dax_no_rel, reason_no_rel, _ = translate_tableau_table_calc_to_dax(
         "WINDOW_MAX(AVG([Days])) * 1.2", star_resolver,
         order_by=[("Program Name", "ASC")], partition_by=(),
     )
     assert dax_no_rel is None and "cross-table" in reason_no_rel
 
-    # With related_tables connecting Program <-> Case -> clean star-schema WINDOW DAX.
+    # With active directed propagation Program -> Case -> clean star-schema WINDOW DAX.
     dax_ok, reason_ok, _ = translate_tableau_table_calc_to_dax(
         "WINDOW_MAX(AVG([Days])) * 1.2", star_resolver,
         order_by=[("Program Name", "ASC")], partition_by=(),
-        related_tables=adj,
+        filter_graph=fg,
     )
     assert reason_ok == "ok"
     assert dax_ok == "MAXX(WINDOW(1, ABS, -1, ABS, ORDERBY('Program'[Name], ASC)), CALCULATE(AVERAGE('Case'[Days]))) * 1.2"
 
-    # Unrelated table in related_tables -> still fails closed.
+    # Backwards / sibling-fact direction (Fact2 cannot filter Case through 1-directional Program) ->
+    # MUST fail closed (including when Case is referenced through a named measure!).
+    dax_back, reason_back, _ = translate_tableau_table_calc_to_dax(
+        "WINDOW_MAX(AVG([Days]))", star_resolver,
+        order_by=[("Other Fact", "ASC")], partition_by=(),
+        filter_graph=fg,
+    )
+    assert dax_back is None and "cross-table" in reason_back
+    dax_meas_back, reason_mb, _ = translate_tableau_table_calc_to_dax(
+        "WINDOW_MAX([Avg Days])", star_resolver,
+        order_by=[("Other Fact", "ASC")], partition_by=(),
+        measure_refs={"avg days": ("Avg Days", "number")},
+        measure_tables={"avg days": {"Case"}},
+        filter_graph=fg,
+    )
+    assert dax_meas_back is None and "cross-table" in reason_mb
+
+    # Unrelated table in filter_graph -> still fails closed.
     dax_unrel, reason_unrel, _ = translate_tableau_table_calc_to_dax(
         "WINDOW_MAX(AVG([Days])) * 1.2", star_resolver,
         order_by=[("Orphan", "ASC")], partition_by=(),
-        related_tables=adj,
+        filter_graph=fg,
     )
     assert dax_unrel is None and "cross-table" in reason_unrel
+
+
+def test_2411_field_parameter_match_never_crosses_datasource_islands():
+    from table_calc_to_dax import _match_field_param_spec
+    specs = [{
+        "calc_name": "Show by Dimension",
+        "internal_name": "Calculation_1",
+        "datasource": "Island A",
+        "role": "dimension",
+        "entries": [
+            {"table": "T1", "column": "C1", "is_measure": False, "order": 0},
+            {"table": "T1", "column": "C2", "is_measure": False, "order": 1},
+        ],
+    }]
+    assert _match_field_param_spec("Show by Dimension", "Island A", specs) is specs[0]
+    assert _match_field_param_spec("Show by Dimension", "Island B", specs) is None
+    assert _match_field_param_spec("Show by Dimension", None, specs) is specs[0]
 
 
 def test_emit_field_parameters_records_order_col_internal_name_and_datasource():

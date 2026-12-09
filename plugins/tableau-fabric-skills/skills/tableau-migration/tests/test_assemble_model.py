@@ -3840,6 +3840,63 @@ def test_2409_pure_param_boolean_selector_emits_1_0_flag_measure():
     assert "row_filter" not in fbs["Show Chart Type"]
 
 
+def test_2411_island_isolation_escaping_helper_collision_and_bucket_filename_sanitization():
+    # 1. _build_column_refs never leaks Island A's physical calc column into Island B when Island B's
+    #    own dependency appears later in the list.
+    calcs = [
+        {"name": "Step1", "internal_name": "C_1", "datasource": "Island A", "formula": "[ValA] + 1"},
+        {"name": "Step2 (B)", "internal_name": "C_2", "datasource": "Island B", "formula": "[C_1] * 2"},
+        {"name": "Step1 (B)", "internal_name": "C_1", "datasource": "Island B", "formula": "[ValB] + 10"},
+    ]
+    def rc(c):
+        if c.get("datasource") == "Island A":
+            return lambda k: ("TblA", "ValA", "double") if k == "ValA" else None
+        return lambda k: ("TblB", "ValB", "double") if k == "ValB" else None
+    _glob, scoped = am._build_column_refs(calcs, rc, {"TblA", "TblB"}, return_scoped=True)
+    # Step2 (B) MUST resolve onto TblB (waiting for Step1 (B)), never leaking onto TblA!
+    assert scoped["Island B"]["step2 (b)"][0] == "TblB"
+    assert scoped["Island A"]["step1"][0] == "TblA"
+
+    # 2. _dim_referenced_fixed_columns avoids colliding with an existing '<Name> (Row Value)' column.
+    mcalcs = [{"name": "Metric", "internal_name": "C_m", "formula": "{FIXED [Id]: MAX([Amt])}"}]
+    dcalcs = [{"name": "Bucket", "formula": 'IF [Metric] > 10 THEN "Hi" ELSE "Lo" END'}]
+    r = lambda k: {"Id": ("Fact", "Id", "string"), "Amt": ("Fact", "Amt", "double")}.get(k)
+    by_tbl, seed, _, _ = am._dim_referenced_fixed_columns(
+        mcalcs, dcalcs, r, known_tables={"Fact"},
+        existing_cols_by_table={"Fact": {"Id", "Amt", "Metric (Row Value)"}},
+    )
+    assert "column 'Metric (Row Value) 2' =" in by_tbl["Fact"]
+    assert seed["metric"][1] == "Metric (Row Value) 2"
+
+    # 3. _emit_param_bucket_dimensions sanitizes unsafe filesystem characters in .tmdl filenames.
+    pres = lambda n: ("[Goal Value]", "number") if "p" in (n or "").lower() else None
+    pb = am._emit_param_bucket_dimensions(
+        [{"name": "Score: Above/Below Goal", "internal_name": "C_b",
+          "formula": 'IF [Amt] >= [Parameters].[P] THEN "Above" ELSE "Below" END'}],
+        r, pres, known_tables={"Fact"}, used_table_names={"Fact"},
+    )
+    assert len(pb["parts"]) == 1
+    fname = pb["parts"][0][0]
+    assert "/" not in fname and ":" not in fname and fname.endswith(".tmdl")
+
+    # 4. month_trunc_columns escapes ']' in column names (`Order]Date` -> `Order]]Date`).
+    mt_blocks, _ = am.month_trunc_columns(
+        [{"name": "Orders", "columns": [{"model_name": "Order]Date", "tmdl_type": "dateTime"}]}],
+        [{"entity": "Orders", "property": "Order]Date"}],
+    )
+    assert "'Orders'[Order]]Date]" in mt_blocks["Orders"]
+
+    # 5. _param_sheet_selector_flags preserves source_datasource on filter_bindings.
+    p_text = lambda n: ("[View Value]", "text")
+    _, fbs = am._param_sheet_selector_flags(
+        [{"name": "Is Map", "internal_name": "C_s", "datasource": "Sales",
+          "formula": '[Parameters].[P] = "Map"'}],
+        p_text,
+    )
+    assert fbs["Is Map"]["source_datasource"] == "Sales"
+
+
+
 
 
 

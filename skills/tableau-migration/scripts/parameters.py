@@ -394,6 +394,10 @@ def param_bucket_table_tmdl(table_name, column_name, labels):
     cq = q(column_name)
     order_col = "Bucket Order" if column_name.lower() != "bucket order" else "Bucket Sort Order"
     oq = q(order_col)
+    # Fail loudly if a direct caller passes case-colliding labels (default Analysis Services
+    # collation is case-insensitive, so distinct sort keys on case-equal values break refresh).
+    if len({str(lbl).casefold() for lbl in labels}) != len(labels):
+        raise ValueError("param_bucket_table_tmdl: case-colliding bucket labels cannot use sortByColumn")
     rows = ", ".join(f"{{{_dax_string(lbl)}, {i}}}" for i, lbl in enumerate(labels))
     source_expr = f'DATATABLE("Value", STRING, "Order", INTEGER, {{{rows}}})'
     return (
