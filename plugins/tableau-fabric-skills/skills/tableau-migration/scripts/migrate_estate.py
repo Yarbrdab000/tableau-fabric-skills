@@ -2426,10 +2426,23 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                     fname = f"{base_fname} {fidx}"
                     fidx += 1
                 reserved_lower.add(fname.lower())
-                checks = " && ".join(
-                    f"COUNTROWS(FILTER({_dax_table_ref(rf['table'])}, {rf['predicate_dax']})) > 0"
-                    for rf in row_filters
-                )
+                specs_tables = {s["table"] for s in (specs or []) if s.get("table")}
+                buckets_by_src = {}
+                for b in active_buckets:
+                    bref = f"{_dax_table_ref(b['table'])}[{b['column'].replace(']', ']]')}]"
+                    buckets_by_src.setdefault(b["source_table"], []).append(bref)
+                check_terms = []
+                for rf in row_filters:
+                    cnt = f"COUNTROWS(FILTER({_dax_table_ref(rf['table'])}, {rf['predicate_dax']})) > 0"
+                    brefs = buckets_by_src.get(rf["table"]) or []
+                    if rf["table"] not in specs_tables and brefs:
+                        # When no bucket slicer is selected, bypass the fact-existence check so
+                        # dimension members with zero fact rows stay visible on unfiltered views.
+                        unfilt = " && ".join(f"NOT ISFILTERED({br})" for br in dict.fromkeys(brefs))
+                        check_terms.append(f"({unfilt} || {cnt})")
+                    else:
+                        check_terms.append(cnt)
+                checks = " && ".join(check_terms)
                 fdax = f"IF({checks}, 1)"
                 fblock = _tg.generate_measure_tmdl(
                     fname,
@@ -2732,15 +2745,25 @@ def _running_total_measure_names(model_parts):
     def _flush():
         if not cur_name:
             return
-        body = "\n".join(cur_lines)
-        upper = body.upper()
-        if ("SUMX(FILTER(ALLSELECTED" in upper
-                or "<= MAX(" in upper
-                or "<= _CUR" in upper
-                or "<= __" in upper
-                or "RUNNING_SUM(" in upper
-                or "TRANSLATEDBY = DETERMINISTIC (TABLE CALC" in upper
-                or "TRANSLATEDBY = DETERMINISTIC (RUNNING" in upper):
+        expr_upper = "\n".join(
+            ln for ln in cur_lines
+            if not ln.upper().startswith(("ANNOTATION ", "FORMATSTRING:", "LINEAGETAG:", "DISPLAYFOLDER:"))
+        ).upper()
+        tform_upper = "\n".join(
+            ln for ln in cur_lines[1:] if ln.upper().startswith("ANNOTATION TABLEAUFORMULA")
+        ).upper()
+        tby_upper = "\n".join(
+            ln for ln in cur_lines[1:] if ln.upper().startswith("ANNOTATION TRANSLATEDBY")
+        ).upper()
+        has_running_formula = any(
+            fn in tform_upper for fn in ("RUNNING_SUM(", "RUNNING_AVG(", "RUNNING_COUNT(", "RUNNING_MIN(", "RUNNING_MAX(")
+        )
+        has_running_window_dax = (
+            "SUMX(FILTER(ALLSELECTED(" in expr_upper
+            or bool(re.search(r"\bWINDOW\(\s*1\s*,\s*ABS\s*,\s*0\s*,\s*REL\b", expr_upper))
+        )
+        has_running_tby = ("RUNNING TOTAL" in tby_upper or "RUNNING_SUM" in tby_upper)
+        if has_running_formula or has_running_window_dax or has_running_tby:
             out.add(cur_name.lower())
 
     for ln in tmdl.splitlines():
@@ -3072,7 +3095,7 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             calc_args = list(ef_args) + list(rf_args)
                             if calc_args:
                                 c_dax = f"CALCULATE({c_dax}, {', '.join(calc_args)})"
-                            if json.dumps(cf, sort_keys=True) != af_key or ef_args:
+                            if json.dumps(cf, sort_keys=True) != af_key or ef_args or rf_args:
                                 any_diff = True
                             if fmt is None:
                                 fmt = _inherited_format_string(cf, format_index)

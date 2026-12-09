@@ -14,6 +14,19 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.413.0` -> `2.414.0`): final rubber-duck closure on approved-measure transitive lineage, exact `WINDOW(1, ABS, 0, REL)` running-total detection, collapsed-only card swap row filters, and unfiltered bucket keep-flags.**
+  Compute `measure_tables` source-table lineage to a full transitive fix-point across deterministic,
+  flag-gated, pass-1 table-calc, and pre-seeded `approved_calc_dax` measures in
+  `assemble_model._measures_part` so declaration/approval ordering can never let a `WINDOW_*` table
+  calc slip past the directed filter-propagation guard (verified with real `TableCalcUsage` positive
+  and negative controls). Tighten `migrate_estate._running_total_measure_names` to match explicit
+  `RUNNING_*(` formulas, `WINDOW(1, ABS, 0, REL)` / `SUMX(FILTER(ALLSELECTED(` cumulative frames,
+  and explicit running-total annotations instead of broad `<= MAX(` heuristics. Include collapsed
+  row-predicate `rf_args` in identical-measure card-swap difference checks so a collapsed-only row
+  filter still emits a live `SWITCH`. Guard dimension-only bucket keep-flags with an outer
+  `NOT ISFILTERED(...) || COUNTROWS(FILTER(...)) > 0` bypass so dimension members with zero fact
+  rows stay visible when no bucket slicer is selected.
+
 - **`tableau-migration` (skill `2.412.0` -> `2.413.0`): second-pass rubber-duck hardening of 3-way chart swaps, non-doubled running totals, bucket-filtered swaps & dimension-only visuals, multi-island final column emission, transitive window lineage, numeric dynamic titles, and `filter_graph` forwarding.**
   Emit explicit `SWITCH` branches for every collapsed state in 3-way+ cartesian chart swaps in
   `migrate_estate._apply_parameter_sheet_swap_merges`, detect already-accumulated running-total

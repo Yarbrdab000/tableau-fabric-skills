@@ -1821,12 +1821,36 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if _k and _k in base_datatype_lookup:
                 r["datatype"] = base_datatype_lookup[_k]
                 break
+    measure_tables = {}
+    lineage_sources = {}  # {measure_name_lower: (tableau_formula, dax_str)}
+    _known_t_lower = {str(t).lower(): t for t in (known_tables or ())}
+    _UNQUOTED_TBL_COL_RE = re.compile(r"(?<![A-Za-z0-9_'])\b([A-Za-z_][A-Za-z0-9_]*)\[")
+    _BARE_DAX_MEAS_RE = re.compile(r"(?<![A-Za-z0-9_'\])])\[([^\]]+)\]")
+
+    def _tables_from_dax(dax_str):
+        if not isinstance(dax_str, str) or not dax_str:
+            return set()
+        found = {
+            (m.group(1) or m.group(2)).replace("''", "'")
+            for m in _DIRECT_TABLE_REF_RE.finditer(dax_str)
+        }
+        if _known_t_lower:
+            for m in _UNQUOTED_TBL_COL_RE.finditer(dax_str):
+                hit = _known_t_lower.get(m.group(1).lower())
+                if hit:
+                    found.add(hit)
+        return found
+
     for r in tablecalc_rows:
         entry = (r["measure"], _tableau_dtype(r.get("datatype")))
         measure_refs[r["measure"].strip().lower()] = entry
         cid = (r["source"].get("calc_id") or "").strip().lower()
         if cid:
             measure_refs[cid] = entry
+        _td = _tables_from_dax(r.get("dax"))
+        if _td:
+            measure_tables[entry[0].lower()] = set(_td)
+        lineage_sources[entry[0].lower()] = (r.get("tableau_formula") or "", r.get("dax") or "")
     # Seed measure_refs with HUMAN-APPROVED / second-compiler keystones (``approved_calc_dax``)
     # BEFORE the deterministic fix-point below, so authoring an IRREDUCIBLE base -- e.g. a
     # WINDOW_/RUNNING_ table calc the deterministic tier cannot render at datasource scope --
@@ -1861,12 +1885,20 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         measure_refs[_anm.lower()] = _aentry
         if _atid:
             measure_refs[_atid.lower()] = _aentry
+        _atabs = _tables_from_dax(_adax)
+        for _fr in field_references(_ac.get("formula") or ""):
+            if not _fr["qualified"]:
+                _r = _arc(_ac)(_fr["caption"])
+                if _r and _r[0]:
+                    _atabs.add(_r[0])
+        if _atabs:
+            measure_tables[_aentry[0].lower()] = _atabs
+        lineage_sources[_aentry[0].lower()] = (_ac.get("formula") or "", _adax)
     pending = [c for c in (calcs or [])
                if (c.get("name") or "").lower() not in consumed_lower
                and not _superseded_by_table_calc(c, superseded)]
     nullable_measures = set()
     scalar_measure_refs = {}
-    measure_tables = {}
     _PURE_PARAM_CALC_RE = re.compile(r"^\s*\[Parameters?\]\.\[[^\]]+\]\s*$", re.IGNORECASE)
 
     def _is_table_scoped_lod_formula(formula):
@@ -1939,9 +1971,10 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if cdax:
                 # The reference must name the measure as EMITTED, not as Tableau captioned it.
                 entry = (dax_safe_measure_name(cname), cdtype or "number")
-                t_lineage = _transitive_measure_tables(calc.get("formula", ""), _t)
+                t_lineage = _transitive_measure_tables(calc.get("formula", ""), _t) | _tables_from_dax(cdax)
                 if t_lineage:
-                    measure_tables[entry[0].lower()] = t_lineage
+                    measure_tables.setdefault(entry[0].lower(), set()).update(t_lineage)
+                lineage_sources[entry[0].lower()] = (calc.get("formula", ""), cdax)
                 if cdtype == "number" and (is_related_fixed or (
                         nullable_measures and any(
                             measure_refs.get(f["caption"].strip().lower(), (None,))[0] in nullable_measures
@@ -1982,13 +2015,37 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if _fdax:
                 entry = (dax_safe_measure_name(cname), _tableau_dtype(calc.get("datatype")))
                 f_lineage = _transitive_measure_tables(
-                    calc.get("formula", ""), calc_resolver=_arc(calc))
+                    calc.get("formula", ""), calc_resolver=_arc(calc)) | _tables_from_dax(_fdax)
                 if f_lineage:
-                    measure_tables[entry[0].lower()] = f_lineage
+                    measure_tables.setdefault(entry[0].lower(), set()).update(f_lineage)
+                lineage_sources[entry[0].lower()] = (calc.get("formula", ""), _fdax)
                 measure_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
                 if tid:
                     measure_refs[str(tid).strip().lower()] = entry
+    # Propagate measure source-table lineage to a full transitive fix-point across all
+    # deterministic, flag-gated, pass-1 table-calc, and pre-seeded approved_calc_dax measures so
+    # declaration/approval ordering can never leave a dependent measure missing its ancestor tables.
+    if lineage_sources:
+        _lin_changed = True
+        while _lin_changed:
+            _lin_changed = False
+            for _mlow, (_mform, _mdax) in lineage_sources.items():
+                _cur = measure_tables.setdefault(_mlow, set())
+                _before = len(_cur)
+                for _fr in field_references(_mform or ""):
+                    if not _fr["qualified"]:
+                        _re = measure_refs.get(_fr["caption"].strip().lower())
+                        if _re:
+                            _cur |= measure_tables.get(_re[0].lower(), set())
+                for _dm in _BARE_DAX_MEAS_RE.finditer(_mdax or ""):
+                    _dk = _dm.group(1).replace("]]", "]").strip().lower()
+                    _cur |= measure_tables.get(_dk, set())
+                    _re = measure_refs.get(_dk)
+                    if _re:
+                        _cur |= measure_tables.get(_re[0].lower(), set())
+                if len(_cur) > _before:
+                    _lin_changed = True
     # Pass 2 of table-calc translation: now that plain measures (including cross-table COUNTD-IF,
     # FIXED LODs, flag-gated measures, and earlier table calcs) are registered in ``measure_refs``,
     # retry any remaining table-calc usages so expressions like ``TOTAL([Inbound Referrals])``,

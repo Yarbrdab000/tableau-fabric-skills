@@ -3931,33 +3931,49 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     assert by_name["Bad A Ref Const"]["status"] == "stub"
     assert "'FactB'" not in (by_tbl.get("FactA") or "")
 
-    # 2. Transitive measure lineage blocks WINDOW_SUM over Dependent addressed by unrelated Fact2.
+    # 2. Transitive measure lineage (including pre-seeded approved_calc_dax) tested with REAL
+    #    TableCalcUsage objects: rejects unrelated Fact2 addressing (negative control) while
+    #    accepting connected Dim addressing that filters Fact1 (positive control).
+    from workbook_table_calcs import TableCalcUsage, Pill
+
     fg = build_filter_propagation_graph([
         {"from_table": "Fact1", "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
         {"from_table": "Fact2", "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
     ])
     f_res = lambda k: {
         "Value": ("Fact1", "Value", "double"),
+        "DimName": ("Dim", "DimName", "string"),
         "OtherKey": ("Fact2", "OtherKey", "string"),
     }.get(k)
     m_calcs = [
-        {"name": "Base", "internal_name": "C_base", "formula": "SUM([Value])"},
-        {"name": "Dependent", "internal_name": "C_dep", "formula": "[Base] * 2"},
-        {"name": "WinBad", "internal_name": "C_win", "formula": "WINDOW_SUM([Dependent])"},
+        {"name": "ApprovedBase", "internal_name": "C_app", "formula": "UNKNOWN_FN([Value])"},
+        {"name": "Dependent", "internal_name": "C_dep", "formula": "[ApprovedBase] * 2"},
+        {"name": "WinBad", "internal_name": "C_win_bad", "formula": "WINDOW_SUM([Dependent])"},
+        {"name": "WinGood", "internal_name": "C_win_good", "formula": "WINDOW_SUM([Dependent])"},
     ]
-    tc_usages = [{
-        "calc_type": "window_sum", "calc_id": "C_win", "field_caption": "WinBad",
-        "formula": "WINDOW_SUM([Dependent])",
-        "addressing": ["OtherKey"], "partitioning": [],
-        "worksheet": "Sheet1", "calc_instance_token": "usr:C_win:qk",
-    }]
+    tc_usages = [
+        TableCalcUsage(
+            worksheet="S1", instance="usr:C_win_bad:qk", column="C_win_bad", caption="WinBad",
+            kind="field", formula="WINDOW_SUM([Dependent])", ordering_type="Field",
+            ordering_fields=("OtherKey",), rows=(Pill("none:OtherKey:nk", "OtherKey", "None"),),
+            cols=(),
+        ),
+        TableCalcUsage(
+            worksheet="S2", instance="usr:C_win_good:qk", column="C_win_good", caption="WinGood",
+            kind="field", formula="WINDOW_SUM([Dependent])", ordering_type="Field",
+            ordering_fields=("DimName",), rows=(Pill("none:DimName:nk", "DimName", "None"),),
+            cols=(),
+        ),
+    ]
     _tmdl, mrep, _ = am._measures_part(
         m_calcs, f_res, known_tables={"Fact1", "Fact2", "Dim"},
+        approved_calc_dax={"ApprovedBase": "SUM('Fact1'[Value])"},
         table_calc_usages=tc_usages, filter_graph=fg,
     )
     m_by_name = {r["measure"]: r for r in mrep}
-    assert m_by_name["Base"]["status"] == "translated"
+    assert m_by_name["ApprovedBase"]["status"] == "assisted-approved"
     assert m_by_name["Dependent"]["status"] == "translated"
+    assert m_by_name["WinGood"]["status"] == "translated"
     assert m_by_name["WinBad"]["status"] == "stub"
 
     # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.

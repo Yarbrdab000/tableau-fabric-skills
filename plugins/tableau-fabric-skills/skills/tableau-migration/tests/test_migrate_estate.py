@@ -6003,7 +6003,7 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
     )
     dim_after = json.loads(rp1[vp_dim])
     assert any(f.get("name", "").startswith("parambucket-flag-") for f in (dim_after.get("filterConfig") or {}).get("filters") or [])
-    assert "COUNTROWS(FILTER('Fact'," in mp1["definition/tables/_Measures.tmdl"]
+    assert "(NOT ISFILTERED('GoalBucket'[GoalBucket]) || COUNTROWS(FILTER('Fact'," in mp1["definition/tables/_Measures.tmdl"]
 
     rp2, mp2, _ = me._apply_parameter_sheet_swap_merges(
         rp1, mp1, rebuilt_bd,
@@ -6029,6 +6029,48 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
     mt_yr = out_m_yr["definition/tables/_Measures.tmdl"]
     assert 'VAR __v = IF(ISBLANK(__raw), "", "" & __raw)' in mt_yr
     assert 'ISBLANK(__v) || __v = ""' not in mt_yr
+
+    # 6. Running-total detection (2.414.0): detects SUMX(WINDOW(1, ABS, 0, REL, ...)) without
+    #    misclassifying ordinary <= MAX(...) date measures.
+    rt_names = me._running_total_measure_names({
+        "definition/tables/_Measures.tmdl": (
+            "table _Measures\n"
+            "\tmeasure 'WinRun' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
+            "\tmeasure 'OrdMax' = CALCULATE(SUM('F'[Amt]), 'F'[Dt] <= MAX('F'[Dt]))\n"
+        )
+    })
+    assert "winrun" in rt_names and "ordmax" not in rt_names
+
+    # 7. Identical-measure card swap emits SWITCH when ONLY collapsed_ws has a row-predicate filter.
+    vp_id = "definition/pages/p1/visuals/idcard/visual.json"
+    id_card = {"name": "idcard", "visual": {"visualType": "multiRowCard", "query": {"queryState": {
+        "Values": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}}, "nativeQueryRef": "Sales"}]}
+    }}}}
+    m_id = {
+        "definition/tables/_Measures.tmdl": "table _Measures\n\tmeasure Sales = SUM('Fact'[Amt])\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/ViewParam.tmdl": "table ViewParam\n\tcolumn ViewParam\n\t\tdataType: string\n",
+    }
+    reb_id = {"ir": {
+        "visual_flags": {"CardB": [{"field": {"Measure": {"Property": "CurYearFlag"}}}]},
+        "dashboard_swap_pairs": [{
+            "param_id": "P", "param_caption": "View", "active_ws": "CardA", "collapsed_ws": "CardB",
+            "active_val": "All", "collapsed_val": "CY", "active_visuals": ["idcard"],
+            "collapsed_visual_type": "card", "collapsed_has_running_sum": False,
+            "collapsed_state": {"Values": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}}}]}},
+            "collapsed_ref_lines": {}, "collapsed_extra_filters": [],
+        }],
+    }}
+    rep_id = {"filter_bindings": {"cy_tok": {
+        "measure_name": "CurYearFlag",
+        "row_filter": {"table": "Fact", "predicate_dax": "'Fact'[IsCY] = TRUE()"},
+    }}}
+    _rid, mid_out, merged_id = me._apply_parameter_sheet_swap_merges(
+        {vp_id: json.dumps(id_card)}, m_id, reb_id,
+        {"values": {"P": {"table": "ViewParam", "measure": "ViewParam Value", "caption": "View"}}},
+        res_report=rep_id,
+    )
+    assert len(merged_id) == 1
+    assert "CALCULATE([Sales], FILTER('Fact', 'Fact'[IsCY] = TRUE()))" in mid_out["definition/tables/_Measures.tmdl"]
 
 
 
