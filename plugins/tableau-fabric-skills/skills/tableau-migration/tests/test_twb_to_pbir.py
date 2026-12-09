@@ -11257,17 +11257,37 @@ def test_collapsed_zero_width_swap_partner_is_paired_not_leaked_as_standalone_ta
         ],
     }]
     ws_by_name = {
-        "Qty vs PY KPI": {"name": "Qty vs PY KPI", "visual_type": "card", "rows": [], "cols": [], "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None, "label_fields": []}, "filters": []},
-        "Qty vs Goal KPI": {"name": "Qty vs Goal KPI", "visual_type": "card", "rows": [], "cols": [], "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None, "label_fields": []}, "filters": []},
+        "Qty vs PY KPI": {
+            "name": "Qty vs PY KPI", "visual_type": "card", "rows": [], "cols": [],
+            "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None,
+                          "label_fields": [{"caption": "CY", "entity": "_Measures", "property": "CY", "binding": "measure", "aggregation": None, "kind": "value"}]},
+            "filters": [],
+        },
+        "Qty vs Goal KPI": {
+            "name": "Qty vs Goal KPI", "visual_type": "card", "rows": [], "cols": [],
+            "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None,
+                          "label_fields": [{"caption": "Goal", "entity": "_Measures", "property": "Goal", "binding": "measure", "aggregation": None, "kind": "value"}]},
+            "filters": [],
+        },
     }
+    # Without param_values -> collapsed sheet is NOT silently discarded (remains unplaced).
+    placed_unbound = {"Qty vs PY KPI"}
+    assert _collect_dashboard_swap_pairs(
+        db, "page-sd", swaps, ws_by_name, {"Qty vs PY KPI": ["v-kpi"]},
+        placed_unbound, set(), None, None, None) == []
+    assert "Qty vs Goal KPI" not in placed_unbound
+
+    # With bound param_values and matching equal-slot card shape -> paired and placed.
     placed = {"Qty vs PY KPI"}
     pairs = _collect_dashboard_swap_pairs(
         db, "page-sd", swaps, ws_by_name, {"Qty vs PY KPI": ["v-kpi"]},
-        placed, set(), None, None, None)
+        placed, set(), None, None, None,
+        param_values={"parameter 8": {"table": "Show", "measure": "Show Value"}})
     assert len(pairs) == 1
     assert pairs[0]["active_ws"] == "Qty vs PY KPI"
     assert pairs[0]["collapsed_ws"] == "Qty vs Goal KPI"
     assert pairs[0]["active_val"] == "1" and pairs[0]["collapsed_val"] == "2"
+    assert pairs[0]["active_label"] == "PY" and pairs[0]["collapsed_label"] == "Goal"
     assert "Qty vs Goal KPI" in placed
 
 
@@ -11697,6 +11717,35 @@ def test_2410_prune_stale_resolved_flag_and_model_measure_table_calc_warnings():
     assert handled_s is False
     assert fact_s["status"] == "review"
     assert len(w_stub) == 1 and "nested formula table calc routed to review" in w_stub[0]["reason"]
+
+
+def test_2412_customized_kpi_preserves_real_text_measure_and_filters_only_glyph_arrows():
+    from twb_to_pbir import _build_query_state, VT_CARD
+    ws = {
+        "name": "Status KPI", "visual_type": VT_CARD, "rows": [], "cols": [],
+        "custom_label_meta": {
+            "has_customized_label": True,
+            "tokens_in_order": ["CY", "ArrowUp", "Status"],
+            "headline_token": "CY",
+        },
+        "encodings": {
+            "color": None, "label": None, "detail": None, "size": None, "tooltip": None,
+            "label_fields": [
+                {"caption": "CY", "entity": "_Measures", "property": "CY", "binding": "measure",
+                 "aggregation": None, "kind": "value", "datatype": "real", "label_token": "CY"},
+                {"caption": "ArrowUp", "entity": "_Measures", "property": "ArrowUp", "binding": "measure",
+                 "aggregation": None, "kind": "value", "datatype": "string", "label_token": "ArrowUp",
+                 "formula": 'IF [CY] > 0 THEN "\u25b2" ELSE "" END'},
+                {"caption": "Status", "entity": "_Measures", "property": "Status", "binding": "measure",
+                 "aggregation": None, "kind": "value", "datatype": "string", "label_token": "Status",
+                 "formula": 'IF [CY] > 0 THEN "On Track" ELSE "Behind" END'},
+            ],
+        },
+    }
+    st = _build_query_state(ws, None, None, [])
+    names = [p["nativeQueryRef"] for p in st["Values"]["projections"]]
+    assert "CY" in names and "Status" in names and "ArrowUp" not in names
+
 
 
 

@@ -14,6 +14,24 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.411.0` -> `2.412.0`): rubber-duck hardening of PBIR sheet-swap merges, page bucket slicers, KPI label filtering, dynamic titles, matrix sort keys, and warning verification.**
+  Propagate disconnected `param_buckets` slicers to sibling data visuals on the same report page in
+  `migrate_estate._apply_row_predicate_wrapped_measures`. Group dashboard sheet-swap pairs by
+  `(visual, param_id)` in `_apply_parameter_sheet_swap_merges` so 3-way+ swaps emit a single flat
+  `SWITCH` (no nested 2-way blanking), wrap identical-field slots when collapsed extra filters
+  differ, escape `]` in all parameter/filter/category/sort column references, read collapsed-chart
+  `Y` projections instead of blindly assuming `y_projs[1]`, and remove workbook-specific `"vs PY /
+  Goal"` / `"PY / Goal"` display-name hardcoding. Guard `twb_to_pbir._collect_dashboard_swap_pairs`
+  so collapsed sheets are marked placed only after proving the swap parameter is bound in
+  `param_values` and the pair matches a mergeable card/chart shape. Replace `COALESCE(SELECTEDVALUE,
+  MIN)` with `SELECTEDVALUE` + explicit empty-string fallback in `_apply_dynamic_title_measures` so
+  unfiltered/multi-value views never fabricate a single member label. Exclude nulls in `COUNT`
+  matrix column sort keys (`NOT ISBLANK`), preserve `double` dataType for decimal `SUM` sort keys,
+  and tag applied sorts with `static_refresh_sort: True`. Filter only single-glyph arrow indicators
+  (preserving real text KPI measures) and disclose any >6 KPI overflow in `twb_to_pbir`, and verify
+  actual `Measure` projection binding before suppressing `nested formula table calc routed to
+  review`. Verified across all 34 pinned corpus workbooks and full pytest suite.
+
 - **`tableau-migration` (skill `2.410.0` -> `2.411.0`): rubber-duck hardening of model/DAX island isolation, directional filter propagation, safe `DATEPARSE`, bucket guards, and escaping.**
   Isolate multi-island column refs in `assemble_model._build_column_refs` and
   `_emit_param_bucket_dimensions` so an unresolved dependency in Island B stays pending rather than

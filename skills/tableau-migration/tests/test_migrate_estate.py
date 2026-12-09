@@ -5540,7 +5540,8 @@ def test_apply_dynamic_title_measures_binds_measure_and_prunes_warning():
     mname = bound[0]["measure"]
     mt = out_m["definition/tables/_Measures.tmdl"]
     assert f"measure '{mname}' =" in mt
-    assert "COALESCE(SELECTEDVALUE('Service'[UnitOfMeasurement]), MIN('Service'[UnitOfMeasurement]))" in mt
+    assert "VAR __v = SELECTEDVALUE('Service'[UnitOfMeasurement])" in mt
+    assert "MIN(" not in mt
     assert '" by State"' in mt
     j_ok = json.loads(out_r[vp_ok])
     t_props = j_ok["visual"]["visualContainerObjects"]["title"][0]["properties"]
@@ -5803,6 +5804,103 @@ def test_2409_pure_param_bool_scopes_true_to_1_and_except_true_to_0():
     map_lit = by_ws["Map"][0]["filter"]["Where"][0]["Condition"]["Comparison"]["Right"]["Literal"]["Value"]
     ch_lit = by_ws["Challenge"][0]["filter"]["Where"][0]["Condition"]["Comparison"]["Right"]["Literal"]["Value"]
     assert map_lit == "1L" and ch_lit == "0L"
+
+
+def test_2412_three_way_swap_escaping_page_bucket_slicer_and_matrix_sort_types():
+    # 1. Three-way card swap emits ONE flat SWITCH (no nested 2-way blanking), wraps identical-field
+    #    extra filters with escaped ']', and never stamps hardcoded "vs PY / Goal" labels.
+    vp_kpi = "definition/pages/p1/visuals/v-kpi/visual.json"
+    kpi = {"name": "v-kpi", "visual": {"visualType": "cardVisual", "query": {"queryState": {
+        "Data": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}},
+             "nativeQueryRef": "Difference vs Prior"},
+        ]},
+    }}}}
+    m_parts = {
+        "definition/tables/_Measures.tmdl": "table _Measures\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Mode.tmdl": "table Mode\n\tcolumn Mode\n\t\tdataType: int64\n",
+        "definition/tables/Fact.tmdl": "table Fact\n\tcolumn 'Status]Code'\n\t\tdataType: string\n",
+    }
+    same_field = {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}}
+    rebuilt = {"ir": {"dashboard_swap_pairs": [
+        {
+            "param_id": "P1", "param_caption": "Mode", "active_ws": "A", "collapsed_ws": "B",
+            "active_val": "1", "collapsed_val": "2", "active_visuals": ["v-kpi"],
+            "collapsed_visual_type": "card",
+            "collapsed_state": {"Data": {"projections": [{"field": dict(same_field)}]}},
+            "collapsed_extra_filters": [{"entity": "Fact", "property": "Status]Code", "value": "Open", "datatype": "string"}],
+        },
+        {
+            "param_id": "P1", "param_caption": "Mode", "active_ws": "A", "collapsed_ws": "C",
+            "active_val": "1", "collapsed_val": "3", "active_visuals": ["v-kpi"],
+            "collapsed_visual_type": "card",
+            "collapsed_state": {"Data": {"projections": [
+                {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Target"}}}
+            ]}},
+            "collapsed_extra_filters": [],
+        },
+    ]}}
+    pb = {"values": {"P1": {"table": "Mode", "measure": "Mode Value", "caption": "Mode"}}}
+    out_r, out_m, merges = me._apply_parameter_sheet_swap_merges({vp_kpi: json.dumps(kpi)}, m_parts, rebuilt, pb)
+    assert len(merges) == 2
+    mt = out_m["definition/tables/_Measures.tmdl"]
+    assert 'SWITCH(\'Mode\'[Mode Value], 1, [Sales], 2, CALCULATE([Sales], \'Fact\'[Status]]Code] = "Open"), 3, [Target])' in mt
+    j_kpi = json.loads(out_r[vp_kpi])
+    assert j_kpi["visual"]["query"]["queryState"]["Data"]["projections"][0].get("displayName") is None
+
+    # 2. Disconnected page-level param_bucket slicer wraps a sibling data visual on the same page.
+    vp_sl = "definition/pages/p1/visuals/slicer1/visual.json"
+    vp_ch = "definition/pages/p1/visuals/chart1/visual.json"
+    sl_j = {"name": "slicer1", "visual": {"visualType": "slicer", "query": {"queryState": {
+        "Values": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "GoalBucket"}}, "Property": "GoalBucket"}}}]}
+    }}}}
+    ch_j = {"name": "chart1", "visual": {"visualType": "barChart", "query": {"queryState": {
+        "Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}},
+                               "queryRef": "_Measures.Sales", "nativeQueryRef": "Sales"}]}
+    }}}}
+    m_b = {
+        "definition/tables/_Measures.tmdl": "table _Measures\n\tmeasure Sales = SUM('Fact'[Amt])\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Fact.tmdl": "table Fact\n\tcolumn Amt\n\t\tdataType: double\n",
+    }
+    res_rep = {"param_buckets": [{
+        "calc_name": "GoalBucket", "table": "GoalBucket", "column": "GoalBucket",
+        "source_table": "Fact", "bucket_dax": 'IF(\'Fact\'[Amt] >= 10, "Above", "Below")',
+    }]}
+    out_br, out_bm, wrapped = me._apply_row_predicate_wrapped_measures(
+        {vp_sl: json.dumps(sl_j), vp_ch: json.dumps(ch_j)}, m_b,
+        {"candidate_records": [{"visual": "chart1", "worksheet": "Chart"}]}, res_rep)
+    assert any(w["visual"] == "chart1" for w in wrapped)
+    assert "IN VALUES('GoalBucket'[GoalBucket])" in out_bm["definition/tables/_Measures.tmdl"]
+
+    # 3. Matrix column sorts: COUNT filters NOT ISBLANK, decimal SUM preserves dataType: double,
+    #    and report entry discloses static_refresh_sort: True.
+    vp_m1 = "definition/pages/p1/visuals/m1/visual.json"
+    vp_m2 = "definition/pages/p1/visuals/m2/visual.json"
+    mat_tmpl = lambda ent: {"name": ent, "visual": {"visualType": "pivotTable", "query": {"queryState": {
+        "Columns": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": ent}}, "Property": "Name"}},
+                                     "queryRef": f"{ent}.Name"}]}
+    }}}}
+    ms_model = {
+        "definition/tables/DimCnt.tmdl": "table DimCnt\n\tcolumn Id\n\t\tdataType: string\n\tcolumn Name\n\t\tdataType: string\n\tpartition DimCnt = m\n\t\tmode: import\n",
+        "definition/tables/DimSum.tmdl": "table DimSum\n\tcolumn Id\n\t\tdataType: string\n\tcolumn Name\n\t\tdataType: string\n\tpartition DimSum = m\n\t\tmode: import\n",
+        "definition/tables/F.tmdl": "table F\n\tcolumn CntId\n\t\tdataType: string\n\tcolumn SumId\n\t\tdataType: string\n\tcolumn Score\n\t\tdataType: double\n",
+        "definition/relationships.tmdl": (
+            "relationship r1\n\tfromColumn: F.CntId\n\ttoColumn: DimCnt.Id\n\n"
+            "relationship r2\n\tfromColumn: F.SumId\n\ttoColumn: DimSum.Id\n"
+        ),
+    }
+    ms_rebuilt = {"ir": {"matrix_column_sorts": [
+        {"visual_path": vp_m1, "worksheet": "W1", "dim_entity": "DimCnt", "dim_property": "Name",
+         "using_entity": "F", "using_property": "Score", "using_aggregation": "count", "direction": "Descending"},
+        {"visual_path": vp_m2, "worksheet": "W2", "dim_entity": "DimSum", "dim_property": "Name",
+         "using_entity": "F", "using_property": "Score", "using_aggregation": "sum", "direction": "Descending"},
+    ]}}
+    _mr, mm, applied = me._apply_matrix_column_sorts(
+        {vp_m1: json.dumps(mat_tmpl("DimCnt")), vp_m2: json.dumps(mat_tmpl("DimSum"))}, ms_model, ms_rebuilt)
+    assert len(applied) == 2 and all(a.get("static_refresh_sort") is True for a in applied)
+    assert "NOT ISBLANK('F'[Score])" in mm["definition/tables/DimCnt.tmdl"]
+    assert "dataType: double" in mm["definition/tables/DimSum.tmdl"].split("column 'Name Sort'")[1]
+
 
 
 

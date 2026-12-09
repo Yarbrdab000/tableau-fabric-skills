@@ -2297,6 +2297,29 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                 seen_vis.add(vis_name)
                 work_items.append((None, vis_name, visual_paths[vis_name]))
 
+    # Collect disconnected param_bucket slicers per report page so sibling data visuals on the same
+    # page inherit the bucket's ``NOT ISFILTERED(B) || (<bucket_dax>) IN VALUES(B)`` filter even
+    # when they do not project the bucket column on their own axis/series.
+    page_slicer_buckets = {}
+    if bucket_by_col:
+        for _vname, _vpath in visual_paths.items():
+            _parts = _vpath.replace("\\", "/").split("/")
+            _pkey = _parts[2] if len(_parts) >= 5 and _parts[1] == "pages" else None
+            if not _pkey:
+                continue
+            try:
+                _vj = json.loads(out_report[_vpath])
+            except (TypeError, ValueError):
+                continue
+            _vtype = ((_vj.get("visual") or {}).get("visualType") or "")
+            if _vtype not in ("slicer", "listSlicer"):
+                continue
+            for _bspec in _visual_param_buckets(_vj, bucket_by_col):
+                _lst = page_slicer_buckets.setdefault(_pkey, [])
+                if not any(x["table"].lower() == _bspec["table"].lower()
+                           and x["column"].lower() == _bspec["column"].lower() for x in _lst):
+                    _lst.append(_bspec)
+
     for ws_name, vis_name, path in work_items:
         specs = ws_bindings.get(ws_name) if ws_name else None
         if not specs and not bucket_by_col:
@@ -2305,10 +2328,21 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
             j = json.loads(out_report[path])
         except (TypeError, ValueError):
             continue
+        vis = j.get("visual") or {}
+        _vt = vis.get("visualType") or ""
         active_buckets = _visual_param_buckets(j, bucket_by_col) if bucket_by_col else []
+        if bucket_by_col and _vt not in ("slicer", "listSlicer", "textbox", "image", ""):
+            _pp = path.replace("\\", "/").split("/")
+            _pk = _pp[2] if len(_pp) >= 5 and _pp[1] == "pages" else None
+            if _pk and _pk in page_slicer_buckets:
+                _seen_b = {(b["table"].lower(), b["column"].lower()) for b in active_buckets}
+                for _pb in page_slicer_buckets[_pk]:
+                    _bk = (_pb["table"].lower(), _pb["column"].lower())
+                    if _bk not in _seen_b:
+                        _seen_b.add(_bk)
+                        active_buckets.append(_pb)
         if not specs and not active_buckets:
             continue
-        vis = j.get("visual") or {}
         qs = ((vis.get("query") or {}).get("queryState")) or {}
         if not qs or any(isinstance(role, dict) and role.get("fieldParameters")
                          for role in qs.values()):
@@ -2650,6 +2684,25 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
     measure_blocks = []
     merged = []
 
+    def _dax_col_ref(col_name):
+        return "[" + str(col_name).replace("]", "]]") + "]"
+
+    def _extra_filters_dax(pair_obj):
+        args = []
+        for ef in (pair_obj.get("collapsed_extra_filters") or []):
+            ee, ep, ev = ef.get("entity"), ef.get("property"), ef.get("value")
+            if not (ee and ep):
+                continue
+            em = col_meta.get((ee.lower(), ep.lower())) or {}
+            edt = em.get("dataType") or ef.get("datatype")
+            elit = _dax_param_literal(ev, edt)
+            args.append(f"{_dax_table_ref(ee)}{_dax_col_ref(ep)} = {elit}")
+        return args
+
+    # Group swap pairs by (active visual, param_id) so 3-way+ swaps emit ONE flat SWITCH per slot
+    # instead of nesting 2-way SWITCH measures that blank out intermediate states.
+    grouped_pairs = {}
+    group_order = []
     for pair in pairs:
         pid = str(pair.get("param_id") or "").strip()
         pcap = str(pair.get("param_caption") or "").strip()
@@ -2657,69 +2710,94 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                 or pvals_ci.get(pcap.lower()))
         if not (isinstance(pval, dict) and pval.get("table") and pval.get("measure")):
             continue
+        for vis_name in (pair.get("active_visuals") or []):
+            if vis_name not in visual_paths:
+                continue
+            gkey = (vis_name, pid or pcap)
+            if gkey not in grouped_pairs:
+                grouped_pairs[gkey] = (pval, [])
+                group_order.append(gkey)
+            grouped_pairs[gkey][1].append(pair)
+
+    for gkey in group_order:
+        vis_name, _gk_pid = gkey
+        pval, vpairs = grouped_pairs[gkey]
+        vpath = visual_paths[vis_name]
         p_table, p_meas = pval["table"], pval["measure"]
-        p_ref = f"{_dax_table_ref(p_table)}[{p_meas}]"
-        # Detect parameter value column dataType from its TMDL table.
+        p_ref = f"{_dax_table_ref(p_table)}{_dax_col_ref(p_meas)}"
         p_dtype = None
         for (tl, _cl), m in col_meta.items():
             if tl == p_table.lower() and not _cl.endswith(" label"):
                 p_dtype = m.get("dataType")
                 break
-        active_lit = _dax_param_literal(pair.get("active_val"), p_dtype)
-        collapsed_lit = _dax_param_literal(pair.get("collapsed_val"), p_dtype)
+        try:
+            j = json.loads(out_report[vpath])
+        except (TypeError, ValueError):
+            continue
+        vis = j.get("visual") or {}
+        vtype = vis.get("visualType")
+        qs = ((vis.get("query") or {}).get("queryState")) or {}
+        changed = False
+        first_pair = vpairs[0]
+        active_lit = _dax_param_literal(first_pair.get("active_val"), p_dtype)
 
-        extra_filter_args = []
-        for ef in (pair.get("collapsed_extra_filters") or []):
-            ee, ep, ev = ef.get("entity"), ef.get("property"), ef.get("value")
-            if not (ee and ep):
-                continue
-            em = col_meta.get((ee.lower(), ep.lower())) or {}
-            edt = em.get("dataType") or ef.get("datatype")
-            elit = _dax_param_literal(ev, edt)
-            extra_filter_args.append(f"{_dax_table_ref(ee)}[{ep}] = {elit}")
-
-        cstate = pair.get("collapsed_state") or {}
-        cref_lines = pair.get("collapsed_ref_lines") or {}
-
-        for vis_name in (pair.get("active_visuals") or []):
-            vpath = visual_paths.get(vis_name)
-            if not vpath:
-                continue
-            try:
-                j = json.loads(out_report[vpath])
-            except (TypeError, ValueError):
-                continue
-            vis = j.get("visual") or {}
-            vtype = vis.get("visualType")
-            qs = ((vis.get("query") or {}).get("queryState")) or {}
-            changed = False
-
-            # Case 1: equal-slot KPI card swap (multiRowCard / cardVisual)
-            if vtype in ("multiRowCard", "cardVisual") and pair.get("collapsed_visual_type") == "card":
-                role = "Values" if "Values" in qs else ("Data" if "Data" in qs else None)
-                a_projs = (qs.get(role) or {}).get("projections") or [] if role else []
-                c_projs = ((cstate.get("Values") or cstate.get("Data") or {}).get("projections") or [])
-                if role and len(a_projs) == len(c_projs) >= 1:
-                    for ap, cp in zip(a_projs, c_projs):
-                        af, cf = ap.get("field"), cp.get("field")
-                        if not (isinstance(af, dict) and isinstance(cf, dict)):
-                            continue
-                        if json.dumps(af, sort_keys=True) == json.dumps(cf, sort_keys=True):
+        # Case 1: equal-slot KPI card swap (multiRowCard / cardVisual) — supports 2-way and N-way swaps
+        card_pairs = [p for p in vpairs if p.get("collapsed_visual_type") == "card"]
+        if vtype in ("multiRowCard", "cardVisual") and card_pairs:
+            role = "Values" if "Values" in qs else ("Data" if "Data" in qs else None)
+            a_projs = (qs.get(role) or {}).get("projections") or [] if role else []
+            if role and a_projs:
+                valid_states = []
+                for cp_pair in card_pairs:
+                    c_projs = (((cp_pair.get("collapsed_state") or {}).get("Values")
+                                or (cp_pair.get("collapsed_state") or {}).get("Data")
+                                or {}).get("projections") or [])
+                    if len(c_projs) == len(a_projs):
+                        valid_states.append((
+                            _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype),
+                            c_projs,
+                            _extra_filters_dax(cp_pair),
+                            cp_pair,
+                        ))
+                if valid_states:
+                    for slot_i, ap in enumerate(a_projs):
+                        af = ap.get("field")
+                        if not isinstance(af, dict):
                             continue
                         a_dax = _projection_base_dax(af)
-                        c_dax = _projection_base_dax(cf)
-                        if not (a_dax and c_dax):
+                        if not a_dax:
                             continue
-                        if extra_filter_args:
-                            c_dax = f"CALCULATE({c_dax}, {', '.join(extra_filter_args)})"
-                        sw_dax = f"SWITCH({p_ref}, {active_lit}, {a_dax}, {collapsed_lit}, {c_dax})"
-                        fmt = (_inherited_format_string(af, format_index)
-                               or _inherited_format_string(cf, format_index))
+                        af_key = json.dumps(af, sort_keys=True)
+                        state_branches = []
+                        any_diff = False
+                        fmt = _inherited_format_string(af, format_index)
+                        for clit, c_projs, ef_args, _cp in valid_states:
+                            cf = c_projs[slot_i].get("field")
+                            if not isinstance(cf, dict):
+                                state_branches = []
+                                break
+                            c_dax = _projection_base_dax(cf)
+                            if not c_dax:
+                                state_branches = []
+                                break
+                            if ef_args:
+                                c_dax = f"CALCULATE({c_dax}, {', '.join(ef_args)})"
+                            if json.dumps(cf, sort_keys=True) != af_key or ef_args:
+                                any_diff = True
+                            if fmt is None:
+                                fmt = _inherited_format_string(cf, format_index)
+                            state_branches.append((clit, c_dax))
+                        if not (state_branches and any_diff):
+                            continue
+                        sw_args = [f"{active_lit}, {a_dax}"] + [f"{cl}, {cd}" for cl, cd in state_branches]
+                        sw_dax = f"SWITCH({p_ref}, {', '.join(sw_args)})"
+                        ws_desc = " <-> ".join([str(first_pair.get("active_ws") or "")]
+                                               + [str(st[3].get("collapsed_ws") or "") for st in valid_states])
                         mname = _unique_swap_measure_name(
                             ap.get("nativeQueryRef") or "KPI", "(Swap)", reserved_lower)
                         measure_blocks.append(_tg.generate_measure_tmdl(
                             mname,
-                            f"sheet swap '{pair.get('active_ws')}' <-> '{pair.get('collapsed_ws')}'",
+                            f"sheet swap {ws_desc}",
                             sw_dax,
                             translated_by="deterministic (parameter sheet-swap merge)",
                             format_string=fmt))
@@ -2729,17 +2807,12 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                                 "Property": mname,
                             }
                         }
-                        if vtype == "cardVisual":
-                            _low_lbl = (ap.get("nativeQueryRef") or "").lower()
-                            if "difference" in _low_lbl or "vs previous" in _low_lbl or "vs py" in _low_lbl:
-                                ap["displayName"] = "vs PY / Goal"
-                            elif "previous year" in _low_lbl:
-                                ap["displayName"] = "PY / Goal"
                         changed = True
 
-            # Case 2: cartesian chart swap with a conditional reference line (e.g. vs PY <-> vs Goal)
-            elif (vtype in ("clusteredColumnChart", "clusteredBarChart", "columnChart", "barChart", "lineChart")
-                  and cref_lines.get("y1AxisReferenceLine")):
+        # Case 2: cartesian chart swap with a conditional reference line (e.g. comparison <-> target)
+        elif vtype in ("clusteredColumnChart", "clusteredBarChart", "columnChart", "barChart", "lineChart"):
+            chart_pairs = [p for p in vpairs if (p.get("collapsed_ref_lines") or {}).get("y1AxisReferenceLine")]
+            if chart_pairs:
                 y_projs = (qs.get("Y") or {}).get("projections") or []
                 cat_projs = (qs.get("Category") or {}).get("projections") or []
                 if len(y_projs) == 2:
@@ -2751,7 +2824,7 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             y_projs[0].get("nativeQueryRef") or "Baseline", "(Swap)", reserved_lower)
                         measure_blocks.append(_tg.generate_measure_tmdl(
                             m0,
-                            f"sheet swap '{pair.get('active_ws')}' <-> '{pair.get('collapsed_ws')}'",
+                            f"sheet swap '{first_pair.get('active_ws')}' <-> '{chart_pairs[0].get('collapsed_ws')}'",
                             sw0_dax,
                             translated_by="deterministic (parameter sheet-swap merge)",
                             format_string=_inherited_format_string(y_projs[0].get("field"), format_index)))
@@ -2762,28 +2835,43 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             }
                         }
                         changed = True
-                    if y1_dax and pair.get("collapsed_has_running_sum") and cat_projs:
-                        ccol = ((cat_projs[0].get("field") or {}).get("Column")) or {}
-                        cat_ent = ((ccol.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
-                        cat_prop = ccol.get("Property")
-                        if cat_ent and cat_prop:
-                            cmeta = col_meta.get((cat_ent.lower(), cat_prop.lower())) or {}
-                            sort_col = cmeta.get("sortByColumn") or cat_prop
-                            ctref = _dax_table_ref(cat_ent)
-                            if sort_col != cat_prop:
-                                allsel = f"ALLSELECTED({ctref}[{cat_prop}], {ctref}[{sort_col}])"
-                            else:
-                                allsel = f"ALLSELECTED({ctref}[{cat_prop}])"
-                            cum_dax = (
-                                f"IF(NOT ISBLANK({y1_dax}), "
-                                f"SUMX(FILTER({allsel}, {ctref}[{sort_col}] <= MAX({ctref}[{sort_col}])), CALCULATE({y1_dax})))"
-                            )
-                            sw1_dax = f"SWITCH({p_ref}, {active_lit}, {y1_dax}, {collapsed_lit}, {cum_dax})"
+                    if y1_dax:
+                        y1_branches = []
+                        for cp_pair in chart_pairs:
+                            clit = _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype)
+                            ef_args = _extra_filters_dax(cp_pair)
+                            cy_projs = (((cp_pair.get("collapsed_state") or {}).get("Y") or {}).get("projections") or [])
+                            cy_base = _projection_base_dax(cy_projs[0].get("field")) if len(cy_projs) == 1 else None
+                            src_dax = cy_base or y1_dax
+                            if ef_args:
+                                src_dax = f"CALCULATE({src_dax}, {', '.join(ef_args)})"
+                            if cp_pair.get("collapsed_has_running_sum") and cat_projs:
+                                ccol = ((cat_projs[0].get("field") or {}).get("Column")) or {}
+                                cat_ent = ((ccol.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
+                                cat_prop = ccol.get("Property")
+                                if cat_ent and cat_prop:
+                                    cmeta = col_meta.get((cat_ent.lower(), cat_prop.lower())) or {}
+                                    sort_col = cmeta.get("sortByColumn") or cat_prop
+                                    ctref = _dax_table_ref(cat_ent)
+                                    c_ref = f"{ctref}{_dax_col_ref(cat_prop)}"
+                                    s_ref = f"{ctref}{_dax_col_ref(sort_col)}"
+                                    allsel = (f"ALLSELECTED({c_ref}, {s_ref})"
+                                              if sort_col != cat_prop else f"ALLSELECTED({c_ref})")
+                                    cum_dax = (
+                                        f"IF(NOT ISBLANK({src_dax}), "
+                                        f"SUMX(FILTER({allsel}, {s_ref} <= MAX({s_ref})), CALCULATE({src_dax})))"
+                                    )
+                                    y1_branches.append((clit, cum_dax))
+                            elif src_dax != y1_dax:
+                                y1_branches.append((clit, src_dax))
+                        if y1_branches:
+                            sw1_args = [f"{active_lit}, {y1_dax}"] + [f"{cl}, {cd}" for cl, cd in y1_branches]
+                            sw1_dax = f"SWITCH({p_ref}, {', '.join(sw1_args)})"
                             m1 = _unique_swap_measure_name(
                                 y_projs[1].get("nativeQueryRef") or "Current", "(Swap)", reserved_lower)
                             measure_blocks.append(_tg.generate_measure_tmdl(
                                 m1,
-                                f"sheet swap '{pair.get('active_ws')}' <-> '{pair.get('collapsed_ws')}'",
+                                f"sheet swap '{first_pair.get('active_ws')}' <-> '{chart_pairs[0].get('collapsed_ws')}'",
                                 sw1_dax,
                                 translated_by="deterministic (parameter sheet-swap merge)",
                                 format_string=_inherited_format_string(y_projs[1].get("field"), format_index)))
@@ -2796,50 +2884,54 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             changed = True
 
                 new_rls = []
-                for idx_rl, rl in enumerate(cref_lines.get("y1AxisReferenceLine") or []):
-                    props = rl.get("properties") if isinstance(rl, dict) else None
-                    val_expr = ((props or {}).get("value") or {}).get("expr") if isinstance(props, dict) else None
-                    if not isinstance(val_expr, dict):
-                        continue
-                    if "Measure" in val_expr:
-                        ref_dax = _projection_base_dax(val_expr)
-                    elif "Literal" in val_expr:
-                        raw_l = str((val_expr.get("Literal") or {}).get("Value") or "").rstrip("DL")
-                        ref_dax = raw_l if raw_l else None
-                    else:
-                        ref_dax = None
-                    if not ref_dax:
-                        continue
-                    rl_dax = f"SWITCH({p_ref}, {collapsed_lit}, {ref_dax}, BLANK())"
-                    dname_raw = (((props.get("displayName") or {}).get("expr") or {}).get("Literal") or {}).get("Value") or "'Goal'"
-                    dlabel = str(dname_raw).strip("'")
-                    rmeas = _unique_swap_measure_name(f"{dlabel} Line", "(Swap)", reserved_lower)
-                    measure_blocks.append(_tg.generate_measure_tmdl(
-                        rmeas,
-                        f"conditional reference line for '{pair.get('collapsed_ws')}'",
-                        rl_dax,
-                        translated_by="deterministic (parameter sheet-swap reference line)"))
-                    rl_copy = json.loads(json.dumps(rl))
-                    rl_copy["properties"]["value"] = {
-                        "expr": {
-                            "Measure": {
-                                "Expression": {"SourceRef": {"Entity": "_Measures"}},
-                                "Property": rmeas,
+                for cp_pair in chart_pairs:
+                    clit = _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype)
+                    cref_lines = cp_pair.get("collapsed_ref_lines") or {}
+                    for rl in (cref_lines.get("y1AxisReferenceLine") or []):
+                        props = rl.get("properties") if isinstance(rl, dict) else None
+                        val_expr = ((props or {}).get("value") or {}).get("expr") if isinstance(props, dict) else None
+                        if not isinstance(val_expr, dict):
+                            continue
+                        if "Measure" in val_expr:
+                            ref_dax = _projection_base_dax(val_expr)
+                        elif "Literal" in val_expr:
+                            raw_l = str((val_expr.get("Literal") or {}).get("Value") or "").rstrip("DL")
+                            ref_dax = raw_l if raw_l else None
+                        else:
+                            ref_dax = None
+                        if not ref_dax:
+                            continue
+                        rl_dax = f"SWITCH({p_ref}, {clit}, {ref_dax}, BLANK())"
+                        dname_raw = (((props.get("displayName") or {}).get("expr") or {}).get("Literal") or {}).get("Value") or "'Target'"
+                        dlabel = str(dname_raw).strip("'")
+                        rmeas = _unique_swap_measure_name(f"{dlabel} Line", "(Swap)", reserved_lower)
+                        measure_blocks.append(_tg.generate_measure_tmdl(
+                            rmeas,
+                            f"conditional reference line for '{cp_pair.get('collapsed_ws')}'",
+                            rl_dax,
+                            translated_by="deterministic (parameter sheet-swap reference line)"))
+                        rl_copy = json.loads(json.dumps(rl))
+                        rl_copy["properties"]["value"] = {
+                            "expr": {
+                                "Measure": {
+                                    "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                    "Property": rmeas,
+                                }
                             }
                         }
-                    }
-                    new_rls.append(rl_copy)
+                        new_rls.append(rl_copy)
                 if new_rls:
                     vis.setdefault("objects", {})["y1AxisReferenceLine"] = new_rls
                     changed = True
 
-            if changed:
-                out_report[vpath] = json.dumps(j, indent=2)
+        if changed:
+            out_report[vpath] = json.dumps(j, indent=2)
+            for _cp in vpairs:
                 merged.append({
                     "visual": vis_name,
-                    "active_ws": pair.get("active_ws"),
-                    "collapsed_ws": pair.get("collapsed_ws"),
-                    "param": pcap or pid,
+                    "active_ws": _cp.get("active_ws"),
+                    "collapsed_ws": _cp.get("collapsed_ws"),
+                    "param": _cp.get("param_caption") or _cp.get("param_id"),
                 })
 
     if not measure_blocks:
@@ -2926,8 +3018,10 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
             if suff:
                 parts_concat.append(_dax_str(suff))
             expr_body = " & ".join(parts_concat)
-            dax = (f"VAR __v = COALESCE(SELECTEDVALUE({t_dax}{c_dax}), MIN({t_dax}{c_dax})) "
-                   f"RETURN IF(ISBLANK(__v), {_dax_str(fb)}, {expr_body})")
+            # Use SELECTEDVALUE without a MIN() fallback so multi-value / unfiltered views render
+            # the explicit fallback title rather than fabricating an arbitrary single member name.
+            dax = (f"VAR __v = SELECTEDVALUE({t_dax}{c_dax}) "
+                   f"RETURN IF(ISBLANK(__v) || __v = \"\", {_dax_str(fb)}, {expr_body})")
             base_label = (b.get("worksheet") or fb or "Dynamic").strip()
             mname = _unique_swap_measure_name(f"{base_label} Title", "", reserved_lower)
             measure_blocks.append(_tg.generate_measure_tmdl(
@@ -3114,6 +3208,8 @@ def _apply_matrix_column_sorts(report_parts, model_parts, rebuilt):
             # the exact same sort value -> guaranteed 1-to-1 sortByColumn with zero column split.
             ids_var = (f"VAR __nm = {dt_q}{dc_q} "
                        f"VAR __ids = SELECTCOLUMNS(FILTER({dt_q}, {dt_q}{dc_q} = __nm), \"__k\", {dt_q}{pk_q}) ")
+            col_meta_sort = _column_meta_from_model(out_model)
+            sort_tmdl_type = "int64"
             if agg in ("countd", "cntd"):
                 sort_dax = (ids_var
                             + f"VAR __n = COUNTROWS(DISTINCT(SELECTCOLUMNS("
@@ -3121,18 +3217,22 @@ def _apply_matrix_column_sorts(report_parts, model_parts, rebuilt):
                               f"\"__v\", {ft_q}{uc_q}))) "
                               f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
             elif agg in ("count", "cnt"):
+                # Tableau COUNT([field]) counts non-null values (not all rows).
                 sort_dax = (ids_var
-                            + f"VAR __n = COUNTROWS(FILTER({ft_q}, {ft_q}{fk_q} IN __ids)) "
+                            + f"VAR __n = COUNTROWS(FILTER({ft_q}, {ft_q}{fk_q} IN __ids && NOT ISBLANK({ft_q}{uc_q}))) "
                               f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
             else:
+                u_dt = str((col_meta_sort.get((f_tbl.lower(), using_c.lower())) or {}).get("dataType") or "").lower()
+                if u_dt in ("double", "decimal"):
+                    sort_tmdl_type = "double"
                 sort_dax = (ids_var
                             + f"VAR __n = SUMX(FILTER({ft_q}, {ft_q}{fk_q} IN __ids), {ft_q}{uc_q}) "
                               f"RETURN IF(ISBLANK(__n), 999999999, {sign}__n)")
             sort_block = _tg.generate_calc_column_tmdl(
                 sort_col,
-                f"matrix column computed-sort key for '{sp.get('worksheet')}'",
+                f"matrix column computed-sort key for '{sp.get('worksheet')}' (refresh-time static)",
                 dax=sort_dax,
-                tmdl_type="int64",
+                tmdl_type=sort_tmdl_type,
                 is_hidden=True,
             )
             sorted_block = _tg.generate_calc_column_tmdl(
@@ -3170,7 +3270,10 @@ def _apply_matrix_column_sorts(report_parts, model_parts, rebuilt):
                 rebound_any = True
         if rebound_any:
             out_report[vpath] = json.dumps(j, indent=2)
-            applied.append({"table": dim_t, "column": dim_c, "sorted_column": sorted_col, "sort_column": f"{dim_c} Sort"})
+            applied.append({
+                "table": dim_t, "column": dim_c, "sorted_column": sorted_col,
+                "sort_column": f"{dim_c} Sort", "static_refresh_sort": True,
+            })
 
     if not applied:
         return report_parts, model_parts, []

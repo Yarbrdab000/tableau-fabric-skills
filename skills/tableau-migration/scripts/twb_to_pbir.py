@@ -9147,17 +9147,34 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
                 [hf], model_table, field_map, used_refs)}
         else:
             # A Tableau KPI "BAN" arranges MANY Text pills into one rich mark label: a static caption,
-            # a big number, and delta/baseline measures. Order numeric measures from customized-label
-            # (largest-font headline first, then delta/baseline in template order) and omit string-
-            # typed arrow indicators (▲/▼/●) when numeric KPI measures exist so multiRowCard never
-            # displays blank arrow rows.
+            # a big number, and delta/baseline measures. Order measures from customized-label
+            # (largest-font headline first, then delta/baseline in template order). Omit only
+            # single-glyph trend-arrow string indicators (▲/▼/●/↑/↓) when numeric KPI measures exist
+            # so multiRowCard/cardVisual never renders blank arrow rows, while preserving real text
+            # KPIs (e.g. Status / Category) and disclosing any overflow beyond 6 slots.
+            _GLYPH_CHARS = set("\u25b2\u25bc\u25cf\u25b3\u25bd\u2191\u2193\u2192\u2190\u25c0\u25b6\u2605\u25a0\u25c6\u2022")
+
+            def _is_glyph_indicator(field):
+                if (field.get("datatype") or "").lower() != "string":
+                    return False
+                f_str = field.get("formula") or ""
+                if f_str:
+                    lits = [m.group(1) if m.group(1) is not None else m.group(2)
+                            for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'', f_str)]
+                    if lits and all(len(s.strip()) == 0 or (len(s.strip()) <= 2 and any(ch in _GLYPH_CHARS for ch in s))
+                                    for s in lits):
+                        return True
+                return False
+
             vals = _dedupe(values(rows) + values(cols)
                            + values(label_fields)
                            + ([size] if size and size["kind"] == "value" else []))
             num_vals = [f for f in vals if (f.get("datatype") or "").lower() != "string"]
             clm = ws.get("custom_label_meta") or {}
             if num_vals and clm.get("has_customized_label") and len(num_vals) < len(vals):
-                vals = num_vals
+                non_glyph = [f for f in vals if not _is_glyph_indicator(f)]
+                if non_glyph:
+                    vals = non_glyph
             if len(vals) > 1 and clm.get("tokens_in_order"):
                 order_map = {tok: idx for idx, tok in enumerate(clm["tokens_in_order"])}
                 headline_tok = clm.get("headline_token")
@@ -9168,7 +9185,13 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
                         0 if f.get("label_token") == headline_tok else 1,
                         order_map.get(f.get("label_token"), 999),
                     ))
-                    vals = in_tmpl[:3]
+                    if len(in_tmpl) > 6:
+                        warnings.append(_warn(
+                            "worksheet", ws["name"],
+                            f"KPI card displays {len(in_tmpl)} measures in its customized label; "
+                            f"truncated to the first 6 for Power BI cardVisual readability"))
+                        in_tmpl = in_tmpl[:6]
+                    vals = in_tmpl
             if vals:
                 _pairs = []
                 _projs = _role_projections(vals, model_table, field_map, used_refs,
@@ -11395,8 +11418,10 @@ def _apply_one_formula_table_calc(ws, state, usage, value_key, model_table, fiel
 
     def _review(reason):
         # If the model already translated this exact formula table calc into a live DAX measure
-        # (recorded in ``measure_binding`` with status translated/assisted-approved), do not emit a
-        # stale "routed to review; emitted with the base value only" warning.
+        # (recorded in ``measure_binding`` with status translated/assisted-approved), suppress the
+        # stale "routed to review; emitted with the base value only" warning ONLY after verifying
+        # the visual's projection (or KPI/reference-line consumer when unprojected on Y/Values)
+        # actually carries a model Measure binding rather than a raw Aggregation/Column.
         if translated_measure_keys:
             _cand_keys = {
                 str(getattr(usage, "calc_id", "") or "").strip().strip("[]").lower(),
@@ -11404,9 +11429,16 @@ def _apply_one_formula_table_calc(ws, state, usage, value_key, model_table, fiel
             }
             _cand_keys.discard("")
             if _cand_keys & translated_measure_keys:
-                return False, {"kind": "visual_calculation", "worksheet": ws["name"], "role": "value",
-                               "status": "model_measure", "family": "FORMULA_TABLE_CALC",
-                               "entry": entry_caption}
+                _proj_ok = (
+                    (entry_proj is not None
+                     and isinstance(entry_proj.get("field"), dict)
+                     and "Measure" in entry_proj["field"])
+                    or (entry_proj is None and reason == "displayed calc is not the shown value")
+                )
+                if _proj_ok:
+                    return False, {"kind": "visual_calculation", "worksheet": ws["name"], "role": "value",
+                                   "status": "model_measure", "family": "FORMULA_TABLE_CALC",
+                                   "entry": entry_caption}
         warnings.append(_warn(
             "worksheet", ws["name"],
             "nested formula table calc routed to review ({0}); the visual is emitted with the "
@@ -16145,18 +16177,19 @@ def _stitched_band_zone(zones):
 
 def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_visual_names,
                                   placed, surfaced_keys, model_table, field_map, vc_index,
-                                  month_trunc_binding=None):
+                                  month_trunc_binding=None, param_values=None):
     """Pair each collapsed (``w <= 0`` or ``h <= 0``) dashboard sheet-swap zone with its visible
     partner in the same layout container.
 
-    Marks every uniquely paired collapsed worksheet in ``placed`` so it never leaks as an orphaned
-    standalone report tab, and returns additive pair descriptors so ``migrate_estate`` can wire live
-    ``SWITCH([<Param> Value], ...)`` measures and conditional Goal reference lines onto the active
-    visual.
+    Marks a collapsed worksheet in ``placed`` ONLY AFTER verifying that (1) the swap parameter is
+    actually bound in ``param_values`` and (2) the pair matches a supported live merge shape
+    (equal-slot KPI card swap or cartesian chart with a conditional reference line). Unsupported
+    swaps and standalone PBIR runs without parameter bindings therefore keep the collapsed sheet
+    unplaced instead of silently discarding it.
     """
     collapsed = db.get("collapsed_zones") or []
     visible = db.get("zones") or []
-    if not (collapsed and sheet_swaps):
+    if not (collapsed and sheet_swaps and param_values):
         return []
     pairs = []
     for sw in sheet_swaps:
@@ -16165,11 +16198,15 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
         pid = sw.get("param_id")
         if not pid:
             continue
+        if _norm_param_key(pid) not in param_values and _norm_param_key(sw.get("param_caption") or "") not in param_values:
+            continue
         shown_by_ws = {}
+        label_by_ws = {}
         for a in (sw.get("assignments") or []):
-            vals = [str(s["value"]) for s in (a.get("shown_for") or []) if s.get("value") is not None]
-            if a.get("worksheet") and len(vals) == 1:
-                shown_by_ws[a["worksheet"]] = vals[0]
+            sfs = [s for s in (a.get("shown_for") or []) if s.get("value") is not None]
+            if a.get("worksheet") and len(sfs) == 1:
+                shown_by_ws[a["worksheet"]] = str(sfs[0]["value"])
+                label_by_ws[a["worksheet"]] = str(sfs[0].get("alias") or sfs[0]["value"])
         if len(shown_by_ws) < 2:
             continue
         for cz in collapsed:
@@ -16203,12 +16240,27 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
             active_visuals = list(ws_visual_names.get(aws_name) or [])
             if not active_visuals:
                 continue
-            placed.add(cws_name)
             cws = ws_by_name[cws_name]
             aws = ws_by_name[aws_name]
             cstate = _build_query_state(cws, model_table, field_map, [],
                                         month_trunc_binding=month_trunc_binding)
+            astate = _build_query_state(aws, model_table, field_map, [],
+                                        month_trunc_binding=month_trunc_binding)
             cref_lines = _reference_line_analytics_objects(cws)
+            a_card_projs = ((astate.get("Values") or astate.get("Data") or {}).get("projections") or [])
+            c_card_projs = ((cstate.get("Values") or cstate.get("Data") or {}).get("projections") or [])
+            can_merge_card = (
+                aws.get("visual_type") == VT_CARD
+                and cws.get("visual_type") == VT_CARD
+                and len(a_card_projs) == len(c_card_projs) >= 1
+            )
+            can_merge_chart = (
+                aws.get("visual_type") in (VT_COLUMN, VT_BAR, VT_LINE)
+                and bool((cref_lines or {}).get("y1AxisReferenceLine"))
+            )
+            if not (can_merge_card or can_merge_chart):
+                continue
+            placed.add(cws_name)
             has_running_sum = False
             for f in (cws.get("rows") or []) + (cws.get("cols") or []):
                 if "RUNNING_SUM" in (f.get("formula") or "").upper() or "RUNNING_SUM" in (f.get("caption") or "").upper():
@@ -16249,6 +16301,8 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
                 "collapsed_ws": cws_name,
                 "active_val": shown_by_ws[aws_name],
                 "collapsed_val": cval,
+                "active_label": label_by_ws.get(aws_name) or shown_by_ws[aws_name],
+                "collapsed_label": label_by_ws.get(cws_name) or cval,
                 "active_visuals": active_visuals,
                 "collapsed_visual_type": cws.get("visual_type"),
                 "collapsed_state": cstate,
@@ -16992,7 +17046,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         dashboard_swap_pairs.extend(_collect_dashboard_swap_pairs(
             db, page_name, ir.get("sheet_swaps") or [], ws_by_name, ws_visual_names,
             placed, _surfaced_filter_keys(ir.get("worksheets") or [], db),
-            model_table, field_map, vc_index, month_trunc_binding=month_trunc_binding))
+            model_table, field_map, vc_index, month_trunc_binding=month_trunc_binding,
+            param_values=_param_values))
         _emit_page(parts, page_name, db["name"] or page_name, visuals,
                    canvas_fill=db.get("canvas_fill"),
                    visual_interactions=vis_interactions)
