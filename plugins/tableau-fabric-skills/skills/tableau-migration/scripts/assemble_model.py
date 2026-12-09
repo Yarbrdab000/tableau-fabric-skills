@@ -1842,6 +1842,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         i = 0
         while i < n:
             ch = dax_str[i]
+            if dax_str[i:i + 2] in ("--", "//"):
+                nl = dax_str.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if dax_str[i:i + 2] == "/*":
+                end_c = dax_str.find("*/", i + 2)
+                i = n if end_c < 0 else end_c + 2
+                continue
             if ch == '"':
                 i += 1
                 while i < n:

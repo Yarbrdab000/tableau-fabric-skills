@@ -14,6 +14,15 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.416.0` -> `2.417.0`): comment-aware DAX lineage scanning and exact TMDL measure-boundary parsing for running-sum detection.**
+  Skip DAX line (`--`, `//`) and block (`/* ... */`) comments in
+  `assemble_model._measures_part._tables_from_dax` so apostrophes inside comments (e.g.
+  `/* manager's selection */`) never corrupt subsequent single-quoted table scanning. Parse exact
+  TMDL single-tab member boundaries (stopping at `partition`/`column`/`hierarchy`), quote-aware
+  measure names containing `=`, and expression-only lines in
+  `migrate_estate._running_total_measure_names` so trailing `_Measures` partitions never swallow
+  the last measure and `TranslatedBy` annotations never override expression parsing.
+
 - **`tableau-migration` (skill `2.415.0` -> `2.416.0`): quote-aware DAX table-lineage scanner, order-independent final-expression lineage rebuild, and top-level running-sum expression parsing.**
   Replace regex string-stripping in `assemble_model._measures_part._tables_from_dax` with a
   single-pass quote-aware DAX scanner that skips double-quoted string literals and `[...]`

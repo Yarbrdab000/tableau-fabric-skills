@@ -6030,20 +6030,24 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
     assert 'VAR __v = IF(ISBLANK(__raw), "", "" & __raw)' in mt_yr
     assert 'ISBLANK(__v) || __v = ""' not in mt_yr
 
-    # 6. Running-sum detection (2.416.0): detects top-level SUMX(WINDOW(1, ABS, 0, REL)) and
-    #    IF-guarded forms without misclassifying nested ratios, MAXX(WINDOW), or ordinary <= MAX.
+    # 6. Running-sum detection (2.416.0/2.417.0): handles trailing partition blocks, `=` in quoted
+    #    measure names, top-level & IF-guarded forms, and rejects nested ratios (even with running
+    #    total provenance), MAXX(WINDOW), and ordinary <= MAX.
     rt_names = me._running_total_measure_names({
         "definition/tables/_Measures.tmdl": (
             "table _Measures\n"
-            "\tmeasure 'WinRun' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
             "\tmeasure 'GuardedRun' = IF(NOT(ISBLANK([Sales])), SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])), 0)\n"
             "\tmeasure 'RunRatio' = DIVIDE(SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])), SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Goal])))\n"
+            "\t\tannotation TranslatedBy = deterministic (running total ratio)\n"
             "\tmeasure 'RunDiv' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])) / SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Goal]))\n"
             "\tmeasure 'RunMax' = MAXX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
             "\tmeasure 'OrdMax' = CALCULATE(SUM('F'[Amt]), 'F'[Dt] <= MAX('F'[Dt]))\n"
+            "\tmeasure 'Cum = Sum' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
+            "\tpartition _Measures = calculated\n"
+            "\t\tsource = Row(\"Value\", BLANK())\n"
         )
     })
-    assert "winrun" in rt_names and "guardedrun" in rt_names
+    assert "cum = sum" in rt_names and "guardedrun" in rt_names
     assert "runratio" not in rt_names and "rundiv" not in rt_names
     assert "runmax" not in rt_names and "ordmax" not in rt_names
 

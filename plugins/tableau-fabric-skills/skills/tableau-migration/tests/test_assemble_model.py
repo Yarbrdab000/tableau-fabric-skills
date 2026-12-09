@@ -4023,8 +4023,8 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     _tmdl2, mrep2, _ = am._measures_part(
         m_calcs2, f_res_q, known_tables={"Fact1", "Fact2", "Dim", 'Fact "A"'},
         approved_calc_dax={
-            "RowCnt": "COUNTROWS(CALCULATETABLE(Fact1))",
-            "QuotedM": 'SUM(\'Fact "A"\'[Val])',
+            "RowCnt": "/* manager's selection */ COUNTROWS(CALCULATETABLE(Fact1))",
+            "QuotedM": "-- user's metric\nSUM('Fact \"A\"'[Val])",
             "DetF1": "SUM('Fact2'[OtherKey])",  # stale unused approval referencing Fact2
         },
         table_calc_usages=tc_usages2, filter_graph=fg_q,

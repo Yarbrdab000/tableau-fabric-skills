@@ -2832,36 +2832,88 @@ def _running_total_measure_names(model_parts):
         return set()
     out = set()
     cur_name = None
-    cur_lines = []
+    expr_parts = []
+    in_expr = False
+    in_fenced = False
 
     def _flush():
-        if not cur_name:
-            return
-        expr_lines = [
-            ln for ln in cur_lines
-            if not ln.upper().startswith(("ANNOTATION ", "FORMATSTRING:", "LINEAGETAG:", "DISPLAYFOLDER:"))
-        ]
-        raw_expr = "\n".join(expr_lines)
-        rhs = raw_expr.split("=", 1)[1].strip() if "=" in raw_expr else ""
-        tby_upper = "\n".join(
-            ln for ln in cur_lines[1:] if ln.upper().startswith("ANNOTATION TRANSLATEDBY")
-        ).upper()
-        if _dax_is_top_level_running_sum(rhs) or "RUNNING TOTAL" in tby_upper or "RUNNING_SUM" in tby_upper:
+        if cur_name and _dax_is_top_level_running_sum("\n".join(expr_parts)):
             out.add(cur_name.lower())
 
+    def _parse_measure_header(rest):
+        # Parse `'Quoted ''Name'' = eq' = <rhs>` or `UnquotedName = <rhs>` without splitting on
+        # `=` characters inside a single-quoted measure name.
+        if rest.startswith("'"):
+            i = 1
+            buf = []
+            while i < len(rest):
+                if rest[i] == "'":
+                    if i + 1 < len(rest) and rest[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(rest[i])
+                i += 1
+            name = "".join(buf) or None
+            tail = rest[i:].lstrip()
+            rhs = tail[1:].strip() if tail.startswith("=") else ""
+            return name, rhs
+        if "=" in rest:
+            left, rhs = rest.split("=", 1)
+            return (left.strip() or None), rhs.strip()
+        return (rest.strip() or None), ""
+
+    _PROP_PREFIXES = (
+        "ANNOTATION ", "FORMATSTRING:", "LINEAGETAG:", "DISPLAYFOLDER:",
+        "ISHIDDEN", "DATACATEGORY:", "CHANGEDPROPERTY", "DESCRIPTION:",
+    )
     for ln in tmdl.splitlines():
         s = ln.strip()
-        if s.startswith("measure "):
+        # Any table-level member boundary (single-tab indent: measure/column/partition/hierarchy)
+        # ends the current measure block so trailing partitions never leak into the last measure.
+        is_member_line = ln.startswith("\t") and not ln.startswith("\t\t") and bool(s)
+        if is_member_line:
             _flush()
-            rest = s[len("measure "):]
-            if rest.startswith("'"):
-                end = rest.find("'", 1)
-                cur_name = rest[1:end].replace("''", "'") if end > 0 else None
+            cur_name = None
+            expr_parts = []
+            in_expr = False
+            in_fenced = False
+            if s.startswith("measure "):
+                cur_name, rhs = _parse_measure_header(s[len("measure "):])
+                if cur_name:
+                    if rhs.startswith("```"):
+                        in_fenced = True
+                        in_expr = True
+                        after_fence = rhs[3:].strip()
+                        if after_fence:
+                            expr_parts.append(after_fence)
+                    else:
+                        in_expr = True
+                        if rhs:
+                            expr_parts.append(rhs)
+            continue
+        if cur_name is None or not in_expr:
+            continue
+        if in_fenced:
+            if s == "```":
+                in_fenced = False
+                in_expr = False
             else:
-                cur_name = rest.split("=", 1)[0].strip() or None
-            cur_lines = [s]
-        elif cur_name is not None:
-            cur_lines.append(s)
+                expr_parts.append(s)
+            continue
+        if not s:
+            continue
+        if s.upper().startswith(_PROP_PREFIXES):
+            in_expr = False
+            continue
+        # Only multi-line continuation lines (indented deeper than the measure's property level
+        # or right after `measure X =`) belong to the expression.
+        if ln.startswith("\t\t\t") or (not expr_parts and ln.startswith("\t\t")):
+            expr_parts.append(s)
+        else:
+            in_expr = False
     _flush()
     return out
 
