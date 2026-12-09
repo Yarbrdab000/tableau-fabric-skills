@@ -3761,6 +3761,17 @@ def test_month_trunc_columns_materialize_for_inactive_dates_only():
     assert "DATE(YEAR('Case'[ClosedDate]), MONTH('Case'[ClosedDate]), 1)" in blocks["Case"]
     assert "DATE(YEAR('PE (Intake)'[CreatedDate]), MONTH('PE (Intake)'[CreatedDate]), 1)" in blocks["PE (Intake)"]
 
+    # 2.404.0: when an active date key is ambiguous across tables in the same island (so
+    # _rebind_date_axis declines it), passing ambiguous_date_cols ensures `<col> (Month)` is
+    # materialized on the active table too rather than falling back to daily timestamps.
+    blocks_a, mapping_a = am.month_trunc_columns(
+        tables, specs,
+        active_date_cols={("Case", "CreatedDate")},
+        ambiguous_date_cols={("Intake", "CreatedDate")},
+    )
+    assert mapping_a[("Case", "CreatedDate")] == "CreatedDate (Month)"
+    assert "DATE(YEAR('Case'[CreatedDate]), MONTH('Case'[CreatedDate]), 1)" in blocks_a["Case"]
+
 
 def test_bare_include_lod_and_param_disagg_row_measure_translate_in_measures_part():
     # 1. Bare { INCLUDE [Order ID] : SUM([Sales]) } rescued via unambiguous calc_outer_aggs ('AVG').

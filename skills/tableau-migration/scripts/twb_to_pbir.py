@@ -2224,6 +2224,50 @@ def _lipstick_measures(meas_rows, meas_cols, mark_by_instance, primary_mark):
 _LIPSTICK_VTYPES = frozenset({"clusteredColumnChart", "clusteredBarChart"})
 
 
+def _pane_encoding_colors(table, axis, ds_default, base_cols, instances, index, ds_caption,
+                          worksheet, warnings, internal_fields=None, date_binding=None,
+                          row_count_binding=None, measure_binding=None, column_binding=None):
+    """Per-AXIS categorical Colour encoding pills: ``{measure instance -> resolved field dict}``.
+
+    When a multi-measure trellis colours ONE pane by a categorical dimension (e.g. Pane 0 showing
+    Engagements stacked by ``Stage`` while Panes 1..N are uncoloured metric bars), Tableau places
+    ``<encodings><color column='...'/></encodings>`` on that pane's ``<pane x-axis-name='...'>``
+    element rather than on the sheet-level pane. Capturing it per axis instance lets the trellis
+    emitter render that pane as a coloured ``stackedBarChart`` with ``totalLabels`` instead of
+    losing its category breakdown.
+    """
+    out = {}
+    panes_el = _first(table, "panes")
+    if panes_el is None:
+        return out
+    name_attr = "{0}-axis-name".format(axis if axis in ("x", "y") else "y")
+    for pane in _children_local(panes_el, "pane"):
+        axis_name = _attr_local(pane, name_attr)
+        if not axis_name:
+            continue
+        toks = _BRACKET_TOKEN_RE.findall(axis_name)
+        if not toks:
+            continue
+        holder = _first(pane, "encodings")
+        if holder is None:
+            continue
+        for child in list(holder):
+            if _local(child.tag) != "color":
+                continue
+            ds, fid = _split_token_attr(child.get("column"))
+            if not fid or ds == "Parameters":
+                continue
+            f = _resolve_field(ds or ds_default, fid, base_cols, instances, index,
+                               ds_caption, worksheet, [], warn_special=False,
+                               internal_fields=internal_fields, date_binding=date_binding,
+                               row_count_binding=row_count_binding, measure_binding=measure_binding,
+                               column_binding=column_binding)
+            if f and f.get("kind") == "category":
+                out[toks[-1]] = f
+                break
+    return out
+
+
 def _pane_mark_colors(table, axis):
     """Per-AXIS constant mark colours: ``{measure instance -> '#hex'}``.
 
@@ -5833,6 +5877,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     lipstick_series_transparency = []
     fold_groups = []
     pane_style_by_index = []
+    pane_color_by_index = []
+    pane_color_by_key = {}
     shelf_measure_instances = []
     lollipop = False
     lollipop_color = None
@@ -6032,6 +6078,20 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             _pane_cols_all = _pane_mark_colors(table, _measure_axis)
             _pane_transp_all = _pane_mark_transparency(table, _measure_axis)
             _pane_sizes_all = _pane_mark_sizes(table, _measure_axis)
+            _pane_enc_colors = _pane_encoding_colors(
+                table, _measure_axis, ds_default, base_cols, instances, index, ds_caption,
+                name, warnings, internal_fields=internal_fields, date_binding=date_binding,
+                row_count_binding=row_count_binding, measure_binding=measure_binding,
+                column_binding=column_binding)
+            if _pane_enc_colors:
+                pane_color_by_index = [_pane_enc_colors.get(f.get("instance")) for f in _shelf_meas]
+                for _sf in _shelf_meas:
+                    _pc = _pane_enc_colors.get(_sf.get("instance"))
+                    if not _pc:
+                        continue
+                    for _pk in (_sf.get("instance"), _sf.get("property"), _sf.get("caption")):
+                        if _pk:
+                            pane_color_by_key[str(_pk).strip().lower()] = _pc
             if fold_groups:
                 # Per-shelf-position style, so a trellis band can colour its own overlaid pair
                 # without re-deriving the pane reads. Aligned to the shelf, and the emitter
@@ -6614,6 +6674,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         # folded axis carries nothing new.
         "fold_groups": fold_groups,
         "pane_style_by_index": pane_style_by_index,
+        "pane_color_by_index": pane_color_by_index,
+        "pane_color_by_key": pane_color_by_key,
         "shelf_measure_instances": shelf_measure_instances,
         "mark_transparency": _mark_transparency_pct(table),
         "sort": sort,
@@ -7991,10 +8053,24 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     # rather than re-derived per visual, which is also how ``parameter_controls`` travels.
     parameter_values = _colour_param_values(param_binding)
 
+    # Detect viz-in-tooltip helper sheets (`<Sheet name="..."` inside `<customized-tooltip>`).
+    # When such a sheet is never placed on a dashboard, emit its standalone PBIR page hidden in
+    # view mode (`HiddenInViewMode`) so helper popups do not clutter the bottom dashboard tab strip.
+    viz_in_tooltip_sheets = set()
+    for _ct in root.iter():
+        if _local(_ct.tag) != "customized-tooltip":
+            continue
+        for _run in _ct.iter():
+            if _local(_run.tag) != "run" or not _run.text:
+                continue
+            for _m in re.finditer(r'<Sheet\s+name="([^"]+)"', _run.text):
+                viz_in_tooltip_sheets.add(_m.group(1))
+
     return {"worksheets": worksheets, "dashboards": dashboards,
             "sheet_swaps": sheet_swaps, "parameter_controls": parameter_controls,
             "worksheet_parameter_controls": worksheet_parameter_controls,
             "visual_flags": visual_flags, "parameter_values": parameter_values,
+            "viz_in_tooltip_sheets": sorted(viz_in_tooltip_sheets),
             "warnings": warnings}
 
 
@@ -8502,18 +8578,21 @@ def _unsynthesize_table_aggregations(ws):
                 _use_raw_value(f)
 
 
-def _rebind_month_trunc_fields(fields, model_table, field_map, month_trunc_binding):
+def _rebind_month_trunc_fields(fields, model_table, field_map, month_trunc_binding,
+                               warnings=None, ws_name=None):
     """Redirect unbound ``Month-Trunc`` (``tmn:``) axis pills onto the model's materialized
     ``<col> (Month)`` companion column when present in ``month_trunc_binding``.
 
     Active business dates already rebound to ``Date[Month Start]`` (``date_rebound=True``) and are
-    untouched. Fail-closed: if no companion column exists in the shipped model, returns ``fields``
-    unchanged.
+    untouched. When a pill is redirected, any stale ``date part 'Month-Trunc' ... approximated``
+    warning emitted during extraction for that pill is cleared. Fail-closed: if no companion column
+    exists in the shipped model, returns ``fields`` unchanged.
     """
     if not (fields and month_trunc_binding):
         return fields
     out = []
     changed = False
+    rebound_captions = set()
     for f in fields:
         if (isinstance(f, dict)
                 and f.get("derivation") == "Month-Trunc"
@@ -8529,8 +8608,13 @@ def _rebind_month_trunc_fields(fields, model_table, field_map, month_trunc_bindi
                 nf["derivation"] = None
                 out.append(nf)
                 changed = True
+                for _c in (f.get("caption"), f.get("property"), prop):
+                    if _c:
+                        rebound_captions.add(str(_c))
                 continue
         out.append(f)
+    if changed and warnings is not None and ws_name and rebound_captions:
+        warnings.append({"_month_trunc_rebound": (ws_name, frozenset(rebound_captions))})
     return out if changed else fields
 
 
@@ -8540,8 +8624,12 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
     _unsynthesize_table_aggregations(ws)
     used_refs = set()
 
-    rows = _rebind_month_trunc_fields(ws["rows"], model_table, field_map, month_trunc_binding)
-    cols = _rebind_month_trunc_fields(ws["cols"], model_table, field_map, month_trunc_binding)
+    rows = _rebind_month_trunc_fields(
+        ws["rows"], model_table, field_map, month_trunc_binding,
+        warnings=warnings, ws_name=ws.get("name"))
+    cols = _rebind_month_trunc_fields(
+        ws["cols"], model_table, field_map, month_trunc_binding,
+        warnings=warnings, ws_name=ws.get("name"))
     color = ws["encodings"]["color"]
     label = ws["encodings"]["label"]
     # EVERY Text/Label pill, in template order (see ``_parse_encodings``). ``label`` remains the
@@ -9282,6 +9370,10 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
     styles = list(ws.get("pane_style_by_index") or ())
     if len(styles) != len(measures):
         styles = [{} for _ in measures]
+    pane_colors = list(ws.get("pane_color_by_index") or ())
+    if len(pane_colors) != len(measures):
+        pane_colors = [None for _ in measures]
+    pane_color_keys = ws.get("pane_color_by_key") or {}
     n = len(groups)
     # A column chart's measures came off the ROWS shelf, so its panes stack; a bar chart's came off
     # COLUMNS, so its panes sit side by side.
@@ -9290,6 +9382,10 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
     # when fanned. Only the fanned case reserves an extra slot for them (see above).
     gutter_k = n - 1 if stacked else 0
     u = (h / n if n else h) if stacked else (w / (n + 1) if n else w)
+    # Primary measure of each band, used for horizontal row-presence synchronization so every
+    # side-by-side pane queries the same union of measures (guaranteeing identical row sets across
+    # all panes even when one pane's measure is BLANK on a category that another pane populates).
+    band_primary_projs = [measures[g[0]] for g in groups]
     for k, group in enumerate(groups):
         proj = measures[group[0]]
         cat_shown = (k == gutter_k)
@@ -9306,18 +9402,87 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
         # A hidden projection is never a visible band measure, so carrying it changes nothing else.
         hidden = [p for p in (state.get("Y") or {}).get("projections", []) if p.get("hidden")]
         band_projs = [measures[i] for i in group]
+        # Per-pane categorical Colour encoding (e.g. Staff Capacity's Col 1 stacking Engagements by
+        # Stage while Cols 2..4 are uncoloured metric bars). When a folded pair duplicates the SAME
+        # measure (one pill drawing the Stage stack and the twin pill drawing the total label),
+        # collapse to the single measure + Series + stackedBarChart + totalLabels.
+        band_series_field = next(
+            (pane_colors[i] for i in group if pane_colors[i] and _model_bound_category(pane_colors[i], field_map)),
+            None,
+        )
+        if band_series_field is None and pane_color_keys:
+            for bp in band_projs:
+                _cand_keys = [bp.get("nativeQueryRef"), bp.get("queryRef")]
+                _bf = bp.get("field") or {}
+                for _kk in ("Measure", "Column"):
+                    if _kk in _bf and _bf[_kk].get("Property"):
+                        _cand_keys.append(_bf[_kk]["Property"])
+                for _ck in _cand_keys:
+                    if not _ck:
+                        continue
+                    _hit = pane_color_keys.get(str(_ck).strip().lower())
+                    if _hit and _model_bound_category(_hit, field_map):
+                        band_series_field = _hit
+                        break
+                if band_series_field is not None:
+                    break
+        band_has_series = False
+        if band_series_field is not None:
+            if len({p.get("queryRef") for p in band_projs}) == 1:
+                band_projs = [band_projs[0]]
+            se, sq, sn = _field_expression(band_series_field, model_table, field_map)
+            sub_state["Series"] = {"projections": [{"field": se, "queryRef": sq, "nativeQueryRef": sn}]}
+            band_has_series = True
         sub_state["Y"] = {"projections": band_projs + hidden}
+        # Horizontal trellis row-set synchronization: include sibling bands' primary measures in
+        # Tooltips (skipping any field/queryRef/nativeQueryRef already projected) so every side-by-
+        # side pane displays the exact same non-blank categories at the exact same vertical offsets.
+        if not stacked and n > 1:
+            existing_projs = _state_projections(sub_state)
+            seen_fields = [p.get("field") for p in existing_projs]
+            used_qrefs = {p.get("queryRef") for p in existing_projs}
+            used_nrefs = {p.get("nativeQueryRef") for p in existing_projs}
+            tt_role = sub_state.get("Tooltips") if isinstance(sub_state.get("Tooltips"), dict) else {}
+            tt_projs = list(tt_role.get("projections") or [])
+            added_tt = False
+            for sib_i, sib_p in enumerate(band_primary_projs):
+                if sib_i == k or sib_p.get("hidden"):
+                    continue
+                if sib_p.get("field") in seen_fields:
+                    continue
+                sq = sib_p.get("queryRef")
+                sn = sib_p.get("nativeQueryRef")
+                if not sq or sq in used_qrefs or (sn and sn in used_nrefs):
+                    continue
+                tt_projs.append({"field": sib_p["field"], "queryRef": sq, "nativeQueryRef": sn})
+                seen_fields.append(sib_p["field"])
+                used_qrefs.add(sq)
+                if sn:
+                    used_nrefs.add(sn)
+                added_tt = True
+            if added_tt:
+                sub_state["Tooltips"] = dict(tt_role, projections=tt_projs)
         # Each band replaces Y with its OWN single measure, so a sort-by measure that was bound in
         # the parent's multi-measure Y is unbound in every other band -- and an unhonoured sort
         # still suppresses Power BI's default one, which would break exactly the row alignment this
         # strip depends on. Re-bind per band (copy-on-write, so bands cannot leak into each other),
         # and drop the sort for any band where it cannot be bound.
-        sub_sort = sort_definition
+        sub_sort = copy.deepcopy(sort_definition) if sort_definition else None
         if sub_sort and ws.get("sort"):
             _e, _q, _n = _field_expression(ws["sort"]["field"], model_table, field_map)
             if not _bind_sort_field(sub_state, _e, _q, _n, ws["visual_type"]):
                 sub_sort = None
-        vtype = _pbir_vtype(ws["visual_type"], sub_state)
+        # Deterministic tie-breaker on horizontal trellises: when categories tie on the primary sort
+        # measure (e.g. multiple rows with 0 Waitlisted Engagements), append Category ASC so every
+        # side-by-side pane orders tied rows identically instead of letting each pane pick its own
+        # engine tie-break.
+        if not stacked and sub_sort and isinstance(sub_sort.get("sort"), list) and sub_sort["sort"]:
+            cat_projs = (sub_state.get("Category") or {}).get("projections") or []
+            if cat_projs and cat_projs[0].get("field"):
+                cat_fld = cat_projs[0]["field"]
+                if not any(s.get("field") == cat_fld for s in sub_sort["sort"]):
+                    sub_sort["sort"].append({"field": cat_fld, "direction": "Ascending"})
+        vtype = ("columnChart" if stacked else "barChart") if band_has_series else _pbir_vtype(ws["visual_type"], sub_state)
         vname_k = _sanitize(f"{vname_base}-mt{k}")
         pos = _position(xk, yk, wk, hk, tab=tab)
         extra = {
@@ -9333,7 +9498,7 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
         }
         # A band holding a folded PAIR is an overlay in its own right, so it carries the same
         # Overlap card and per-series style the single-rectangle route emits.
-        band_overlay = len(group) > 1
+        band_overlay = len(band_projs) > 1
         band_colors = [styles[i].get("color") for i in group] if band_overlay else None
         band_transp = (_lipstick_series_transparency(
             [{"instance": i} for i in group],
@@ -9355,21 +9520,36 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             k_title = None
         # Value axes are hidden across a measure trellis; when Tableau turned mark labels ON for
         # any pane of the trellis (even if one helper/background pane had labels off), show data
-        # labels so every bar carries its exact value.
-        band_labels = label_objects
-        if band_labels is None:
-            _dl_raw = (ws.get("data_labels") or {}).get("raw_values") or []
-            if any(_dl_raw):
-                band_labels = [{"properties": {
-                    "show": _bool_literal(True),
-                    "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
-                    "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
-                }}]
-        elif isinstance(band_labels, list) and band_labels:
-            band_labels = copy.deepcopy(band_labels)
-            _bp = band_labels[0].setdefault("properties", {})
-            _bp.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
-            _bp.setdefault("fontSize", {"expr": {"Literal": {"Value": "10D"}}})
+        # labels so every bar carries its exact value. For a stacked-series pane, emit clean
+        # totalLabels at the right end of each stacked bar and suppress inner segment labels.
+        sub_data_points = data_point_objects
+        if band_has_series:
+            _sub_ws = dict(ws, encodings=dict(ws.get("encodings") or {}, color=band_series_field))
+            _series_dps, _ = _data_point_colors(
+                _sub_ws, sub_state, ws["visual_type"], model_table, field_map, [])
+            if _series_dps:
+                sub_data_points = _series_dps
+            band_labels = [{"properties": {"show": _bool_literal(False)}}]
+            extra["totalLabels"] = [{"properties": {
+                "show": _bool_literal(True),
+                "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
+                "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
+            }}]
+        else:
+            band_labels = label_objects
+            if band_labels is None:
+                _dl_raw = (ws.get("data_labels") or {}).get("raw_values") or []
+                if any(_dl_raw):
+                    band_labels = [{"properties": {
+                        "show": _bool_literal(True),
+                        "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
+                        "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
+                    }}]
+            elif isinstance(band_labels, list) and band_labels:
+                band_labels = copy.deepcopy(band_labels)
+                _bp = band_labels[0].setdefault("properties", {})
+                _bp.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
+                _bp.setdefault("fontSize", {"expr": {"Literal": {"Value": "10D"}}})
         cat_caption = _integer_category_caption(ws, sub_state, model_table, field_map)
         cat_title = (ws.get("axis_titles") or {}).get("categoryAxis") if cat_caption else None
         _shelf_insts = list(ws.get("shelf_measure_instances") or ())
@@ -9390,12 +9570,13 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
                     _band_names.add(str(col_p).strip().lower())
         band_analytics = _reference_line_analytics_objects(
             ws, axis_instances=_band_insts, axis_names=_band_names)
-        band_legend = legend_objects if band_overlay else None
+        band_legend = ([{"properties": {"show": _bool_literal(False)}}] if band_has_series
+                       else (legend_objects if band_overlay else None))
         visuals.append(_visual_json(
             vname_k, vtype, pos, sub_state, sub_sort,
             title=k_title, show_title=bool(k_title),
             axis_titles={"categoryAxis": cat_title} if cat_title and cat_shown else None,
-            label_objects=band_labels, data_point_objects=data_point_objects,
+            label_objects=band_labels, data_point_objects=sub_data_points,
             legend_objects=band_legend,
             analytics_objects=band_analytics,
             extra_objects=extra, container_fill=ws.get("canvas_fill"),
@@ -14639,7 +14820,7 @@ def _solid_fill_object(hex_color):
     }}
 
 
-def _page_json(name, display_name, canvas_fill=None, visual_interactions=None):
+def _page_json(name, display_name, canvas_fill=None, visual_interactions=None, visibility=None):
     page = {
         "$schema": SCHEMA_PAGE,
         "name": name,
@@ -14648,6 +14829,8 @@ def _page_json(name, display_name, canvas_fill=None, visual_interactions=None):
         "height": _page_h(),
         "width": _page_w(),
     }
+    if visibility:
+        page["visibility"] = visibility
     if canvas_fill:
         # BOTH surfaces, in the same colour, because Tableau has only one. ``background`` is the
         # canvas itself; ``outspace`` is the margin Power BI shows around it whenever the viewport
@@ -14669,11 +14852,13 @@ def _page_json(name, display_name, canvas_fill=None, visual_interactions=None):
 _EMPTY_REPORT_PAGE_NAME = "No visuals rebuilt"
 
 
-def _emit_page(parts, page_name, display_name, visuals, canvas_fill=None, visual_interactions=None):
+def _emit_page(parts, page_name, display_name, visuals, canvas_fill=None,
+               visual_interactions=None, visibility=None):
     """Write a page.json plus its visual.json parts; ``visuals`` is a list of dicts."""
     base = f"definition/pages/{page_name}"
     parts[f"{base}/page.json"] = _dumps(
-        _page_json(page_name, display_name, canvas_fill, visual_interactions=visual_interactions))
+        _page_json(page_name, display_name, canvas_fill,
+                   visual_interactions=visual_interactions, visibility=visibility))
     for v in visuals:
         parts[f"{base}/visuals/{v['name']}/visual.json"] = _dumps(v)
 
@@ -16471,7 +16656,9 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             records += trecs
             visuals = (_inherit_flag_filters(tvis, flag_fc)
                        + _emit_slicers([ws], page_name, model_table, field_map, warnings))
-            _emit_page(parts, page_name, ws["name"], visuals)
+            _tt_vis = ("HiddenInViewMode"
+                       if ws["name"] in set(ir.get("viz_in_tooltip_sheets") or ()) else None)
+            _emit_page(parts, page_name, ws["name"], visuals, visibility=_tt_vis)
             page_order.append(page_name)
             continue
         spark_title, show_title = _title_display(ws)
@@ -16536,7 +16723,9 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                    + _emit_worksheet_param_control_slicers(
                        ir.get("worksheet_parameter_controls", []), ws["name"],
                        page_name, warnings, start_y=40 + 120 * len(_filter_slicer_fields([ws]))))
-        _emit_page(parts, page_name, ws["name"], visuals)
+        _tt_vis = ("HiddenInViewMode"
+                   if ws["name"] in set(ir.get("viz_in_tooltip_sheets") or ()) else None)
+        _emit_page(parts, page_name, ws["name"], visuals, visibility=_tt_vis)
         page_order.append(page_name)
 
     # ZERO-PAGE CRASH GUARD. A PBIR whose ``pageOrder`` is empty does not open EMPTY -- Power BI
@@ -16563,7 +16752,29 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         "activePageName": page_order[0] if page_order else "",
     })
 
-    ir.setdefault("warnings", []).extend(warnings)
+    # Extract internal Month-Trunc rebind markers and drop any stale "date part 'Month-Trunc' ...
+    # approximated as a plain date column" warning whose pill was cleanly redirected onto a
+    # materialized `<col> (Month)` column.
+    rebound_mt = {}
+    clean_emit_warnings = []
+    for _w in warnings:
+        if isinstance(_w, dict) and "_month_trunc_rebound" in _w:
+            _wsn, _caps = _w["_month_trunc_rebound"]
+            rebound_mt.setdefault(_wsn, set()).update(_caps)
+        else:
+            clean_emit_warnings.append(_w)
+    ir.setdefault("warnings", []).extend(clean_emit_warnings)
+    if rebound_mt:
+        ir["warnings"] = [
+            _w for _w in ir["warnings"]
+            if not (
+                isinstance(_w, dict)
+                and _w.get("scope") == "worksheet"
+                and _w.get("name") in rebound_mt
+                and "date part 'Month-Trunc'" in (_w.get("reason") or "")
+                and any(f"'{c}'" in (_w.get("reason") or "") for c in rebound_mt[_w["name"]])
+            )
+        ]
     ir["warnings"] = _reconcile_caption_fallback(ir["warnings"], field_map)
     ir["candidate_records"] = records
     ir["dashboard_swap_pairs"] = dashboard_swap_pairs

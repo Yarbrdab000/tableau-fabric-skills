@@ -11351,3 +11351,123 @@ def test_wave5_kpi_white_fill_and_trellis_unrounded_labels():
     assert vis["objects"]["cardCalloutArea"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
 
 
+def test_2404_trellis_pane_series_row_sync_and_hidden_tooltip_pages():
+    from twb_to_pbir import _emit_measure_trellis, parse_twb, emit_pbir, VT_BAR
+
+    # 1. Per-pane categorical color encoding turns Band 0 into a stacked barChart with Series +
+    # totalLabels, while all horizontal trellis bands share sibling measures in Tooltips +
+    # deterministic Category ASC secondary sort tie-breaker.
+    ws = {
+        "name": "Engagements by Dimension",
+        "visual_type": VT_BAR,
+        "rows": [], "cols": [],
+        "encodings": {},
+        "pane_color_by_key": {
+            "count of engagements": {
+                "entity": "PE", "property": "Stage", "binding": "column",
+                "caption": "Stage", "kind": "category",
+            },
+        },
+        "color_map": {"Active": "#00A39A", "Completed": "#6F2B8B"},
+        "sort": {
+            "field": {"entity": "_Measures", "property": "SortBy", "binding": "measure", "caption": "SortBy"},
+            "direction": "Descending",
+        },
+        "data_labels": {"raw_values": [True]},
+    }
+    measures = [
+        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Count of Engagements"}},
+         "queryRef": "_Measures.Count of Engagements", "nativeQueryRef": "Count of Engagements"},
+        {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Avg Days"}},
+         "queryRef": "_Measures.Avg Days", "nativeQueryRef": "Avg Days"},
+    ]
+    state = {
+        "Category": {"projections": [{
+            "field": {"Column": {"Expression": {"SourceRef": {"Entity": "User"}}, "Property": "Name"}},
+            "queryRef": "User.Name", "nativeQueryRef": "Name",
+        }]},
+        "Y": {"projections": measures},
+    }
+    sort_def = {"sort": [{
+        "field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "SortBy"}},
+        "direction": "Descending",
+    }], "isDefaultSort": False}
+    visuals, _ = _emit_measure_trellis(
+        ws, state, measures, 0, 0, 900, 300, 0, "p1", "Staff Capacity",
+        None, None, "v-eng", sort_def, None, None, [],
+    )
+    assert len(visuals) == 2
+    v0, v1 = visuals[0]["visual"], visuals[1]["visual"]
+    assert v0["visualType"] == "barChart"
+    assert v0["query"]["queryState"]["Series"]["projections"][0]["queryRef"] == "PE.Stage"
+    assert v0["objects"]["totalLabels"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "true"
+    assert v1["visualType"] == "clusteredBarChart"
+    # Sibling measures synced into Tooltips on both bands + secondary Category ASC tie-breaker
+    tt0 = {p["queryRef"] for p in v0["query"]["queryState"]["Tooltips"]["projections"]}
+    tt1 = {p["queryRef"] for p in v1["query"]["queryState"]["Tooltips"]["projections"]}
+    assert "_Measures.Avg Days" in tt0
+    assert "_Measures.Count of Engagements" in tt1
+    assert len(v0["query"]["sortDefinition"]["sort"]) == 2
+    assert v0["query"]["sortDefinition"]["sort"][1]["direction"] == "Ascending"
+
+    # 2. Standalone viz-in-tooltip helper sheets emit HiddenInViewMode on page.json while
+    # dashboard pages remain visible.
+    twb = """<workbook>
+      <datasources>
+        <datasource name="fed.1" caption="Sales">
+          <column name="[Region]" datatype="string" role="dimension"/>
+          <column name="[Sales]" datatype="real" role="measure"/>
+        </datasource>
+      </datasources>
+      <worksheets>
+        <worksheet name="Main">
+          <table>
+            <view>
+              <datasource-dependencies datasource="fed.1">
+                <column datatype="string" name="[Region]" role="dimension"/>
+                <column datatype="real" name="[Sales]" role="measure"/>
+                <column-instance column="[Region]" derivation="None" name="[none:Region:nk]"/>
+                <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]"/>
+              </datasource-dependencies>
+            </view>
+            <panes><pane>
+              <mark class="Bar"/>
+              <customized-tooltip><formatted-text><run>&lt;Sheet name="Popup Helper" maxwidth="300" maxheight="300"&gt;</run></formatted-text></customized-tooltip>
+            </pane></panes>
+            <rows>[fed.1].[none:Region:nk]</rows>
+            <cols>[fed.1].[sum:Sales:qk]</cols>
+          </table>
+        </worksheet>
+        <worksheet name="Popup Helper">
+          <table>
+            <view>
+              <datasource-dependencies datasource="fed.1">
+                <column datatype="string" name="[Region]" role="dimension"/>
+                <column datatype="real" name="[Sales]" role="measure"/>
+                <column-instance column="[Region]" derivation="None" name="[none:Region:nk]"/>
+                <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]"/>
+              </datasource-dependencies>
+            </view>
+            <panes><pane><mark class="Bar"/></pane></panes>
+            <rows>[fed.1].[none:Region:nk]</rows>
+            <cols>[fed.1].[sum:Sales:qk]</cols>
+          </table>
+        </worksheet>
+      </worksheets>
+      <dashboards>
+        <dashboard name="Exec">
+          <size maxheight="800" maxwidth="1200" minheight="800" minwidth="1200"/>
+          <zones><zone id="1" x="0" y="0" w="100000" h="100000"><zone id="2" name="Main" x="0" y="0" w="100000" h="100000"/></zone></zones>
+        </dashboard>
+      </dashboards>
+    </workbook>"""
+    ir = parse_twb(twb)
+    assert "Popup Helper" in ir["viz_in_tooltip_sheets"]
+    parts = emit_pbir(ir)
+    pages = {json.loads(v)["displayName"]: json.loads(v)
+             for k, v in parts.items() if k.endswith("/page.json")}
+    assert pages["Exec"].get("visibility") is None
+    assert pages["Popup Helper"].get("visibility") == "HiddenInViewMode"
+
+
+

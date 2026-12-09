@@ -14,6 +14,23 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.403.0` -> `2.404.0`): ambiguous-date `Month-Trunc` companion columns, horizontal measure-trellis per-pane stacked `Series` + row-set sync + tie-break sort, and hidden viz-in-tooltip helper pages.**
+  Pass island-scoped `ambiguous_date_cols` into `assemble_model.month_trunc_columns` so cross-table-
+  ambiguous active date keys (such as `Case[CreatedDate]` when other tables in the same island also
+  carry `CreatedDate`, which `_rebind_date_axis` declines) materialize `<col> (Month)` instead of
+  falling through to raw daily timestamps (fixing daily sawtooth sparklines on `Inbound Referrals`
+  and `New Inbound Referrals`), and clear resolved `date part 'Month-Trunc' ... approximated`
+  warnings when `_rebind_month_trunc_fields` rebinds a pill (`0088` `Month-Trunc` warnings `7 -> 0`).
+  Extract per-pane categorical `<encodings><color>` into `pane_color_by_key` / `pane_color_by_index`
+  so horizontal measure-trellis bands with a pane-level color dimension emit built-in `barChart` /
+  `columnChart` with `Series`, authored `dataPoint` colors, and `totalLabels` (restoring stacked
+  `Stage` segments + totals on `Staff Capacity` Col 1). Synchronize horizontal measure-trellis row
+  sets across panes by projecting sibling panes' primary measures in `Tooltips` and appending a
+  deterministic `Category ASC` secondary sort tie-breaker so tied/sparse rows stay horizontally
+  aligned across every column. Detect viz-in-tooltip helper sheets (`<Sheet name="...">` inside
+  `<customized-tooltip>`) and emit standalone tooltip pages with `"visibility": "HiddenInViewMode"`.
+  Verified across all 34 corpus workbooks with zero openability or `pbir_lint` regressions.
+
 - **`tableau-migration` (skill `2.402.0` -> `2.403.0`): Field-Parameter-addressed table calculations (`SWITCH` over `<FP Order>`) and star-schema related-table window addressing.**
   Record `order_col`, `internal_name`, and `datasource` on each spec emitted by
   `parameters.emit_field_parameters`, thread `field_param_specs` into `_measures_part` /

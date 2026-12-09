@@ -3632,21 +3632,28 @@ def month_trunc_companion_name(column_name):
     return "%s%s" % ((column_name or "").strip(), MONTH_TRUNC_COLUMN_SUFFIX)
 
 
-def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None):
+def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambiguous_date_cols=None):
     """``({table_display: rendered TMDL}, {(table_display, column): companion_name})``.
 
     Materializes a first-of-month ``DATE(YEAR(...), MONTH(...), 1)`` companion column (formatted
     ``mmm yyyy``) for each physical ``dateTime`` column used with Tableau's ``Month-Trunc``
-    (``tmn:``) derivation when that column is NOT already bound to the island's active ``Date``
-    dimension. Without this column, inactive/role-playing monthly charts fall back to the raw daily
-    column and render daily hairlines instead of monthly bars/sparklines.
+    (``tmn:``) derivation when that column is NOT already unambiguously bound to the island's active
+    ``Date`` dimension. Without this column, inactive/role-playing AND cross-table-ambiguous
+    monthly charts fall back to the raw daily column and render daily hairlines instead of monthly
+    bars/sparklines.
 
-    Additive and fail-closed: empty specs -> ``({}, {})``, active date columns are skipped, and an
-    existing same-named column is never duplicated.
+    Additive and fail-closed: empty specs -> ``({}, {})``, unambiguous active date columns are
+    skipped, and an existing same-named column is never duplicated.
     """
     if not (tables and month_trunc_specs):
         return {}, {}
     active = {(str(t).casefold(), str(c).casefold()) for t, c in (active_date_cols or ())}
+    ambig = set()
+    for item in (ambiguous_date_cols or ()):
+        if isinstance(item, tuple) and len(item) == 2:
+            ambig.add((str(item[0] or "").casefold(), str(item[1]).casefold()))
+        elif isinstance(item, str) and item:
+            ambig.add(("", item.casefold()))
     blocks, mapping = {}, {}
     seen = set()
     for spec in month_trunc_specs:
@@ -3685,7 +3692,14 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None):
                 cap = (col.get("caption") or "").strip()
                 if prop_cf not in {mname.casefold(), sname.casefold(), cap.casefold()}:
                     continue
-                if not mname or (disp.casefold(), mname.casefold()) in active:
+                if not mname:
+                    continue
+                is_active = (disp.casefold(), mname.casefold()) in active
+                is_ambig = (
+                    (src_ds.casefold(), mname.casefold()) in ambig
+                    or ("", mname.casefold()) in ambig
+                )
+                if is_active and not is_ambig:
                     continue
                 key = (disp.casefold(), mname.casefold())
                 if key in seen:
@@ -5898,11 +5912,37 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         if path in parts:
             parts[path] = T.enrich_table_tmdl(parts[path], calc_columns=block)
 
-    # Month-trunc companion columns for inactive/role-playing date fields used with ``Month-Trunc``
-    # (``tmn:``) pills in the workbook. Active dates already bind to ``Date[Month Start]``; inactive
-    # dates get a ``DATE(YEAR(...), MONTH(...), 1)`` column formatted ``mmm yyyy`` so monthly bars
-    # and sparklines keep monthly grain instead of degrading to daily hairlines.
-    _month_blocks, _month_map = month_trunc_columns(tables, month_trunc_cols, active_date_cols)
+    # Month-trunc companion columns for inactive/role-playing AND cross-table-ambiguous active date
+    # fields used with ``Month-Trunc`` (``tmn:``) pills in the workbook. Unambiguous active dates
+    # already bind to ``Date[Month Start]``; ambiguous active dates (shared column names like
+    # ``CreatedDate`` present on multiple tables in the same island) are declined by
+    # ``_rebind_date_axis`` and therefore ALSO need ``<col> (Month)`` so monthly sparklines/bars
+    # never fall through to raw daily timestamps.
+    _active_cf = {(str(t).casefold(), str(c).casefold()) for t, c in (active_date_cols or ())}
+    _island_active_names = {}
+    _island_inactive_names = {}
+    for _rel in tables:
+        _disp = _table_display(_rel)
+        if not _disp:
+            continue
+        _ds_cf = (_rel.get("source_datasource") or "").strip().casefold()
+        for _col in (_rel.get("columns") or ()):
+            if (_col.get("tmdl_type") or "") != "dateTime":
+                continue
+            _mn = (_col.get("model_name") or "").strip().casefold()
+            if not _mn:
+                continue
+            if (_disp.casefold(), _mn) in _active_cf:
+                _island_active_names.setdefault(_ds_cf, set()).add(_mn)
+            else:
+                _island_inactive_names.setdefault(_ds_cf, set()).add(_mn)
+    _ambig_date_cols = {
+        (_ds_cf, _mn)
+        for _ds_cf, _act_set in _island_active_names.items()
+        for _mn in (_act_set & _island_inactive_names.get(_ds_cf, set()))
+    }
+    _month_blocks, _month_map = month_trunc_columns(
+        tables, month_trunc_cols, active_date_cols, ambiguous_date_cols=_ambig_date_cols)
     for disp, block in _month_blocks.items():
         path = f"definition/tables/{disp}.tmdl"
         if path in parts:
