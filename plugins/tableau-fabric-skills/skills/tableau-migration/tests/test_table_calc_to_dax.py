@@ -1143,6 +1143,188 @@ def test_other_scope_tokens_still_hand_off():
     ("RANK(101 - RANK(SUM([a])))", False),
     # Fail-closed: no recognisable table-calc head at all -> treated as order-sensitive.
     ("SUM([Sales])", True),
+    # 2.402.0: full-partition WINDOW_COUNT/MEDIAN/STDEV/VAR are order-independent, while
+    # bounded sliding frames remain order-sensitive.
+    ("WINDOW_COUNT(COUNTD([Region]))", False),
+    ("WINDOW_COUNT(COUNTD([Region]), -2, 0)", True),
+    ("IF RANK(SUM([Sales])) <= WINDOW_COUNT(COUNTD([Region])) * .25 THEN 'Top' ELSE 'Other' END", False),
 ])
 def test_order_sensitivity_classification(formula, order_sensitive):
     assert _is_order_sensitive(formula) is order_sensitive
+
+
+# -- 2.402.0: island-scoped table calcs, constant/measure-ref inlining, nested addressing, pass-2 --
+
+def test_extract_table_calc_usage_captures_datasource_caption():
+    """Ad-hoc and datasource table calcs inherit their home datasource caption from
+    <datasource-dependencies>, so multi-datasource workbooks never cross islands."""
+    from workbook_table_calcs import extract_table_calc_usages
+    twb = """<workbook>
+      <datasources>
+        <datasource name="fed.intake" caption="Intake"/>
+        <datasource name="fed.assess" caption="Assessments"/>
+      </datasources>
+      <worksheets>
+        <worksheet name="Inbound Referrals">
+          <table>
+            <view>
+              <datasource-dependencies datasource="fed.intake">
+                <column name="[Calculation_1]" caption="Total([Inbound Referrals])">
+                  <calculation formula="Total([Inbound Referrals])"/>
+                </column>
+                <column-instance column="[Calculation_1]" derivation="User" name="[usr:Calculation_1:qk]">
+                  <table-calc ordering-type="Rows"/>
+                </column-instance>
+              </datasource-dependencies>
+            </view>
+          </table>
+        </worksheet>
+      </worksheets>
+    </workbook>"""
+    usages = extract_table_calc_usages(twb)
+    assert len(usages) == 1
+    assert usages[0].datasource == "Intake"
+
+
+def test_inline_scope_calcs_skips_bare_numeric_constants_and_measure_refs():
+    """Bare constant calcs like Number of Records = 1 must NOT inline into SUM((1)), and
+    already-translated measures in measure_refs must remain measure references."""
+    u_const = TableCalcUsage(
+        worksheet="Sheet",
+        instance="usr:AboveAvg:qk",
+        column="AboveAvg",
+        caption="Above avg.?",
+        kind="field",
+        formula="SUM([Number of Records]) > WINDOW_AVG(SUM([Number of Records]))",
+        ordering_type="Field",
+        ordering_fields=["Customer Name"],
+        scope_formulas={"Number of Records": "1"},
+    )
+    res = translate_table_calc_usage(
+        u_const,
+        lambda f: None if f.lower() == "number of records" else resolver(f),
+        known_tables={"Orders"},
+    )
+    assert res.status == "translated", res.reason
+    assert "COUNTROWS('Orders')" in res.dax
+    assert "AVERAGEX(WINDOW(1, ABS, -1, ABS, ORDERBY('Orders'[Customer_Name], ASC))" in res.dax
+
+    u_mref = TableCalcUsage(
+        worksheet="Sheet",
+        instance="usr:Tot:qk",
+        column="Tot",
+        caption="Total([Open Intakes])",
+        kind="field",
+        formula="TOTAL([Calculation_open])",
+        ordering_type="Rows",
+        cols=[_pill("Order Date", "Month-Trunc")],
+        rows=[_pill("Calculation_open", "User")],
+        scope_formulas={"Calculation_open": "COUNTD(IF [Region] = 'West' THEN [Customer Name] END)"},
+    )
+    res2 = translate_table_calc_usage(
+        u_mref, resolver, known_tables={"Orders"},
+        measure_refs={"calculation_open": ("Open Intakes", "number")},
+    )
+    assert res2.status == "translated", res2.reason
+    assert res2.dax == "CALCULATE([Open Intakes], ALLSELECTED('Orders'[Order_Date]))"
+
+
+def test_nested_scope_addressing_lends_unambiguous_field_scope_and_rejects_conflict():
+    """Unplaced nested calcs (Slope/Intercept) inherit Field addressing from a placed consumer
+    recording the same ordering-type in scope_addressing; conflicting consumers fail closed."""
+    from assemble_model import _nested_scope_addressing_usages
+    calcs = [
+        {"name": "Slope", "internal_name": "[Calc_Slope]", "formula": "WINDOW_SUM(SUM([Sales]))"},
+        {"name": "Above or Below?", "internal_name": "[Calc_Above]", "formula": "[Calc_Slope] > 0"},
+    ]
+    placed = TableCalcUsage(
+        worksheet="Solution",
+        instance="usr:Calc_Above:qk",
+        column="Calc_Above",
+        caption="Above or Below?",
+        kind="field",
+        formula="[Calc_Slope] > 0",
+        ordering_type="Field",
+        ordering_fields=["Customer Name"],
+        scope_addressing={"Calc_Slope": "Field"},
+    )
+    lent = _nested_scope_addressing_usages(calcs, [placed])
+    assert len(lent) == 1
+    assert lent[0].column == "Calc_Slope"
+    assert lent[0].ordering_type == "Field"
+    assert lent[0].ordering_fields == ["Customer Name"]
+
+    conflict = TableCalcUsage(
+        worksheet="Other",
+        instance="usr:Calc_Above2:qk",
+        column="Calc_Above",
+        caption="Above or Below?",
+        kind="field",
+        formula="[Calc_Slope] > 0",
+        ordering_type="Field",
+        ordering_fields=["Region"],
+        scope_addressing={"Calc_Slope": "Field"},
+    )
+    assert _nested_scope_addressing_usages(calcs, [placed, conflict]) == []
+
+
+def test_table_calc_measures_island_scopes_and_cascades_in_pass2():
+    """Multi-island _measures_part binds Total([Inbound Referrals]) to Case[CreatedDate] on Intake
+    (not Contact[CreatedDate] on Assessments) and cascades pass-2 over already-translated measures."""
+    from assemble_model import _measures_part
+
+    def r_intake(f):
+        return {
+            "created date": ("Case", "CreatedDate", "dateTime"),
+            "id": ("Case", "Id", "string"),
+            "status": ("Case", "Status", "string"),
+        }.get(f.lower())
+
+    def r_assess(f):
+        return {
+            "created date": ("Contact (Assessments)", "CreatedDate", "dateTime"),
+        }.get(f.lower())
+
+    def r_pooled(f):
+        # Pooled resolver deliberately favors Contact (Assessments) to prove island scoping wins!
+        return r_assess(f) or r_intake(f)
+
+    calcs = [
+        {
+            "name": "Inbound Referrals",
+            "internal_name": "[Calc_IR]",
+            "datasource": "Intake",
+            "formula": 'COUNTD(IF [Status] = "New" THEN [Id] END)',
+        },
+        {
+            "name": "Total(Inbound Referrals)",
+            "internal_name": "[Calc_TotIR]",
+            "datasource": None,  # ad-hoc worksheet calc has no <datasource> ancestor
+            "formula": "Total([Calc_IR])",
+        },
+    ]
+    usage = TableCalcUsage(
+        worksheet="Inbound Referrals",
+        instance="usr:Calc_TotIR:qk",
+        column="Calc_TotIR",
+        caption="Total(Inbound Referrals)",
+        kind="field",
+        formula="Total([Calc_IR])",
+        ordering_type="Rows",
+        cols=[_pill("Created Date", "Month-Trunc")],
+        rows=[_pill("Calc_IR", "User")],
+        scope_formulas={"Calc_IR": 'COUNTD(IF [Status] = "New" THEN [Id] END)'},
+        datasource="Intake",
+    )
+    tmdl, rep, _ = _measures_part(
+        calcs,
+        r_pooled,
+        known_tables={"Case", "Contact (Assessments)"},
+        table_calc_usages=[usage],
+        resolve_for=lambda ds: {"Intake": r_intake, "Assessments": r_assess}.get(ds),
+    )
+    by_name = {r["measure"]: r for r in rep}
+    assert by_name["Total(Inbound Referrals)"]["status"] == "translated"
+    assert "ALLSELECTED('Case'[CreatedDate])" in by_name["Total(Inbound Referrals)"]["dax"]
+    assert "Contact (Assessments)" not in by_name["Total(Inbound Referrals)"]["dax"]
+

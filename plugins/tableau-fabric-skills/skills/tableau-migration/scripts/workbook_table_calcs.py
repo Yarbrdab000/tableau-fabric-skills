@@ -178,6 +178,10 @@ class TableCalcUsage:
     # -- inner and outer evaluated at the SAME addressing, i.e. one pass -- from a genuine second
     # addressing pass, which cannot be flattened.
     scope_addressing: Optional[dict] = None
+    # Home datasource caption (or internal name when untitled) from the enclosing
+    # ``<datasource-dependencies datasource=...>``, so multi-datasource workbooks resolve every
+    # table calc's addressing and inner fields inside its own island rather than a pooled lookup.
+    datasource: Optional[str] = None
 
     def to_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -360,6 +364,11 @@ def extract_table_calc_usages(xml_text: str) -> List[TableCalcUsage]:
     on the sheet.
     """
     root = ET.fromstring(xml_text)
+    ds_caption_by_name = {}
+    for ds_el in _findall_local(root, "datasource"):
+        ds_id = ds_el.get("name")
+        if ds_id and ds_id not in ds_caption_by_name:
+            ds_caption_by_name[ds_id] = ds_el.get("caption") or ds_id
     usages: List[TableCalcUsage] = []
 
     for ws in _findall_local(root, "worksheet"):
@@ -386,6 +395,8 @@ def extract_table_calc_usages(xml_text: str) -> List[TableCalcUsage]:
         cols = [instances[i] for i in cols_inst if i in instances]
 
         for dep in _findall_local(view, "datasource-dependencies"):
+            dep_ds_raw = dep.get("datasource")
+            dep_ds = ds_caption_by_name.get(dep_ds_raw, dep_ds_raw) if dep_ds_raw else None
             for ci in _children_local(dep, "column-instance"):
                 tc = _first(ci, "table-calc")
                 if tc is None:
@@ -448,6 +459,7 @@ def extract_table_calc_usages(xml_text: str) -> List[TableCalcUsage]:
                     scope_formulas=(dict(formulas) if kind == "field" else None),
                     scope_captions=(dict(captions) if kind == "field" else None),
                     scope_addressing=_scope_addressing(ci, instances),
+                    datasource=dep_ds,
                 ))
     return usages
 

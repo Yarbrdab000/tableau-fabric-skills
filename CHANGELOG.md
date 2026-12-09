@@ -14,6 +14,26 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.401.0` -> `2.402.0`): island-scoped & pass-2 table-calc translation, nested `scope_addressing` inheritance, constant/measure-ref inlining, and order-insensitive `WINDOW_COUNT`/`MEDIAN`/`STDEV`/`VAR`.**
+  Capture each `TableCalcUsage`'s home datasource caption from `<datasource-dependencies>` in
+  `workbook_table_calcs.extract_table_calc_usages` and route `_table_calc_measures` through
+  island-scoped `resolve_for`, preventing multi-datasource ad-hoc table calcs from cross-binding
+  shared column captions across islands (fixing `Total(Inbound Referrals)` / `Total(New Inbound
+  Referrals)` to bind `'Case'[CreatedDate]` instead of `'Contact (Assessments)'[CreatedDate]` and
+  unlocking `RUNNING_SUM(SUM([Current Year Quantity]))` + its `IF NOT ISNULL(...)` guard on
+  `Service Delivery`). Thread `measure_refs`, `related_tables`, `conformed_hubs`, and `inline_calcs`
+  into `translate_table_calc_usage` / `translate_tableau_table_calc_to_dax`, add a pass-2
+  `_table_calc_measures` run after the plain-measure fix-point with accurate boolean/numeric
+  datatypes, skip bare numeric constants (`Number of Records = 1`) and already-translated
+  `measure_refs` inside `_inline_scope_calcs`, add `_nested_scope_addressing_usages` to lend
+  unambiguous same-`ordering_type` `Field` addressing from placed consumers to unplaced nested
+  table calcs (`Slope` / `Intercept` / `Residuals` inside `Above or Below?`), and add full-partition
+  `WINDOW_COUNT`/`WINDOW_MEDIAN`/`WINDOW_STDEV`/`WINDOW_STDEVP`/`WINDOW_VAR`/`WINDOW_VARP` to
+  `_ORDER_INSENSITIVE_HEADS`. Across the 34-workbook pinned corpus, `needs_review_total` drops
+  `41 -> 26` (`0075` `2 -> 0`, `0080` `4 -> 0`, `0073` `3 -> 1`, `0088` `21 -> 14`, with all 7
+  newly translated `0088` measures live-verified via ADOMD DAX against Analysis Services) with zero
+  openability or PBIR lint regressions.
+
 - **`tableau-migration` (skill `2.400.0` -> `2.401.0`): calculation coverage push — `DATEPARSE`, `ATTR({EXCLUDE})`, 1-hop related FIXED `COUNTD`, bare `{INCLUDE}` outer-agg rescue, and `SUMX` parameter row measures.**
   Add deterministic fixed-width `DATEPARSE(format, s)` (`yyyyMMdd`, `yyyy-MM-dd`, `MM/dd/yyyy`, etc.;
   unsupported patterns fail closed with `dax_language_gap`), clearing `0071` `Date Fix (date parse)`.

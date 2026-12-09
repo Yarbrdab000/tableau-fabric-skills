@@ -3843,7 +3843,9 @@ def _emit_table_calc(name, p, spec):
 
 def translate_tableau_table_calc_to_dax(formula, resolver, partition_by=(), order_by=(),
                                         known_tables=None, order_resolver=None,
-                                        param_resolver=None):
+                                        param_resolver=None, measure_refs=None,
+                                        related_tables=None, conformed_hubs=None,
+                                        inline_calcs=None):
     """Translate a Tableau TABLE CALCULATION to a modern-DAX window-function measure.
 
     Same (dax|None, reason, tables_used) shape as the other entry points, plus the explicit
@@ -3935,7 +3937,9 @@ def translate_tableau_table_calc_to_dax(formula, resolver, partition_by=(), orde
             return _cache["rank"]
 
         p = _Parser(toks, resolver, tables_used, mode="measure", known_tables=known_tables,
-                    param_resolver=param_resolver,
+                    param_resolver=param_resolver, measure_refs=measure_refs,
+                    related_tables=related_tables, conformed_hubs=conformed_hubs,
+                    inline_calcs=inline_calcs,
                     tablecalc={"spec": _spec, "rank_refs": _rank_refs})
         result = p._expr()
         if p.pos != len(toks):

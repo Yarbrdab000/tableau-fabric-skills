@@ -461,8 +461,84 @@ def _twin_addressing_usages(calcs, usages):
     return out
 
 
+def _nested_scope_addressing_usages(calcs, usages):
+    """Lend a placed consumer's addressing to unplaced nested table calcs Tableau explicitly
+    declared at the SAME ``ordering_type`` in ``usage.scope_addressing`` (e.g. ``Slope`` /
+    ``Intercept`` / ``Residuals`` referenced inside ``Above or Below?`` at ``Field: ['Row ID']``).
+
+    Fail-closed: only lends when every placed consumer naming that calc agrees on the exact
+    addressing signature, and never overrides a calc's own placement.
+    """
+    usage_list = list(usages or [])
+    if not usage_list or not calcs:
+        return []
+    placed = set()
+    for u in usage_list:
+        for key in (getattr(u, "column", ""), getattr(u, "caption", "")):
+            key = str(key or "").strip().strip("[]").lower()
+            if key:
+                placed.add(key)
+    donors = {}
+    conflicts = set()
+    for u in usage_list:
+        if getattr(u, "kind", None) != "field":
+            continue
+        sa = getattr(u, "scope_addressing", None) or {}
+        own_ot = getattr(u, "ordering_type", None)
+        if not sa or not own_ot:
+            continue
+        sig = (
+            own_ot,
+            tuple(getattr(u, "ordering_fields", None) or ()),
+            getattr(u, "sort_field", None),
+            getattr(u, "sort_direction", None),
+        )
+        for ref_id, ref_ot in sa.items():
+            if ref_ot != own_ot:
+                continue
+            rk = str(ref_id or "").strip().strip("[]").lower()
+            if not rk or rk in placed or rk in conflicts:
+                continue
+            prev = donors.get(rk)
+            if prev is None:
+                donors[rk] = (sig, u)
+            elif prev[0] != sig:
+                conflicts.add(rk)
+                donors.pop(rk, None)
+    out = []
+    for calc in calcs:
+        name = (calc.get("name") or "").strip()
+        tid = str(calc.get("internal_name") or "").strip().strip("[]").strip()
+        formula = (calc.get("formula") or "").strip()
+        if not formula:
+            continue
+        if (name and name.lower() in placed) or (tid and tid.lower() in placed):
+            continue
+        match = (donors.get(tid.lower()) if tid else None) or (donors.get(name.lower()) if name else None)
+        if not match:
+            continue
+        _sig, src = match
+        try:
+            out.append(dataclasses.replace(
+                src,
+                column=tid or name,
+                caption=name or tid,
+                formula=formula,
+                instance=f"nested:{(tid or name)}",
+            ))
+        except Exception:
+            continue
+        if name:
+            placed.add(name.lower())
+        if tid:
+            placed.add(tid.lower())
+    return out
+
+
 def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_formula_lookup=None,
-                         order_resolver=None, param_resolver=None):
+                         order_resolver=None, param_resolver=None, resolve_for=None,
+                         calc_ds_by_key=None, measure_refs=None, related_tables=None,
+                         conformed_hubs=None, inline_calcs=None, skip_keys=None):
     """Translate workbook table-calc *usages* into named ``_Measures`` measure rows.
 
     A table calc carries the addressing (Compute-Using partition + order) the plain measure path
@@ -481,7 +557,7 @@ def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_for
     suffix so it never collides with the untransformed base measure it transforms. ``base_formula_lookup``
     (``{calc-id/caption(lower) -> formula}``) lets a percent-difference QTC inline its named base.
     """
-    rows, superseded, seen = [], set(), set()
+    rows, superseded, seen = [], set(), set(skip_keys or ())
     for usage in usages or []:
         caption = (getattr(usage, "caption", "") or "").strip()
         bare = (getattr(usage, "column", "") or "").strip()
@@ -492,14 +568,28 @@ def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_for
         # Dedup key: a named field calc is one measure per calc (bare token); a quick table calc is
         # one measure per INSTANCE (a base may carry several distinct quick table calcs).
         key = instance.lower() if kind == "quick" and instance else (bare or caption).lower()
-        if not key or key in seen:
+        if not key or key in seen or (caption and kind == "field" and caption.lower() in seen):
             continue
         if kind != "quick" and caption.lower() in consumed_lower:
             continue
-        t = translate_table_calc_usage(usage, resolve, known_tables=known_tables,
+        u_resolve = resolve
+        if resolve_for:
+            ds = getattr(usage, "datasource", None) or (
+                (calc_ds_by_key or {}).get(bare.lower())
+                or (calc_ds_by_key or {}).get(caption.lower())
+            )
+            if ds:
+                scoped = resolve_for(ds)
+                if scoped is not None:
+                    u_resolve = scoped
+        t = translate_table_calc_usage(usage, u_resolve, known_tables=known_tables,
                                        base_formula_lookup=base_formula_lookup,
                                        order_resolver=order_resolver,
-                                       param_resolver=param_resolver)
+                                       param_resolver=param_resolver,
+                                       measure_refs=measure_refs,
+                                       related_tables=related_tables,
+                                       conformed_hubs=conformed_hubs,
+                                       inline_calcs=inline_calcs)
         if t.status != "translated":
             continue
         seen.add(key)
@@ -1582,11 +1672,25 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             base_formula_lookup[nm] = formula
         if tid:
             base_formula_lookup[tid] = formula
+    calc_ds_by_key = {}
+    for c in calcs or []:
+        ds = c.get("datasource")
+        if not ds:
+            continue
+        for k in ((c.get("name") or "").strip().lower(),
+                  str(c.get("internal_name") or "").strip().strip("[]").lower()):
+            if k:
+                calc_ds_by_key[k] = ds
+    _all_tc_usages = (list(table_calc_usages or [])
+                      + _twin_addressing_usages(calcs, table_calc_usages)
+                      + _nested_scope_addressing_usages(calcs, table_calc_usages))
     tablecalc_rows, superseded = _table_calc_measures(
-        list(table_calc_usages or []) + _twin_addressing_usages(calcs, table_calc_usages),
+        _all_tc_usages,
         resolve, known_tables, consumed_lower,
         base_formula_lookup=base_formula_lookup, order_resolver=order_resolver,
-        param_resolver=param_resolver)
+        param_resolver=param_resolver, resolve_for=resolve_for,
+        calc_ds_by_key=calc_ds_by_key, related_tables=related_tables,
+        conformed_hubs=conformed_hubs, inline_calcs=inline_calcs)
     # Force-translate UNPLACED percent-difference calcs (referenced only inside a colour rule /
     # tooltip) by inheriting a window from their placed consumer. These are emitted alongside the
     # addressed table-calc measures and likewise SUPERSEDE their addressing-less plain stub. Inert
@@ -1611,7 +1715,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 r["datatype"] = base_datatype_lookup[_k]
                 break
     for r in tablecalc_rows:
-        entry = (r["measure"], "number")
+        entry = (r["measure"], _tableau_dtype(r.get("datatype")))
         measure_refs[r["measure"].strip().lower()] = entry
         cid = (r["source"].get("calc_id") or "").strip().lower()
         if cid:
@@ -1707,6 +1811,39 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
     # ``Calculation_*`` token because a formula may use either form.
     #
     # Deliberately NARROW, and never a general reference channel: entries are handed ONLY to the
+    # Pass 2 of table-calc translation: now that plain measures (including cross-table COUNTD-IF,
+    # FIXED LODs, and earlier table calcs) are registered in ``measure_refs``, retry any remaining
+    # table-calc usages so expressions like ``TOTAL([Inbound Referrals])``,
+    # ``IF LAST()=0 THEN RUNNING_SUM([Closed Inbound Referrals]) END``, or
+    # ``IF FIRST()=0 THEN WINDOW_SUM(IF [Above avg.?] THEN 1 ELSE 0 END) END`` translate cleanly
+    # over the already-emitted measures.
+    if _all_tc_usages and measure_refs:
+        tc_rows2, sup2 = _table_calc_measures(
+            _all_tc_usages,
+            resolve, known_tables, consumed_lower,
+            base_formula_lookup=base_formula_lookup, order_resolver=order_resolver,
+            param_resolver=param_resolver, resolve_for=resolve_for,
+            calc_ds_by_key=calc_ds_by_key, measure_refs=measure_refs,
+            related_tables=related_tables, conformed_hubs=conformed_hubs,
+            inline_calcs=inline_calcs, skip_keys=superseded)
+        if tc_rows2:
+            for r in tc_rows2:
+                if not r.get("datatype"):
+                    _src = r.get("source") or {}
+                    for _k in (str(_src.get("calc_id") or "").strip().strip("[]").lower(),
+                               str(_src.get("field_caption") or "").strip().lower(),
+                               str(r.get("measure") or "").strip().lower()):
+                        if _k and _k in base_datatype_lookup:
+                            r["datatype"] = base_datatype_lookup[_k]
+                            break
+                entry = (r["measure"], _tableau_dtype(r.get("datatype")))
+                measure_refs[r["measure"].strip().lower()] = entry
+                cid = (r["source"].get("calc_id") or "").strip().lower()
+                if cid:
+                    measure_refs[cid] = entry
+            tablecalc_rows = tablecalc_rows + tc_rows2
+            superseded = superseded | sup2
+
     # dispatcher rescue, never merged into ``measure_refs``. Seeding ``measure_refs`` with stubs
     # would let ANY measure translate into DAX that silently reads a blank -- the exact
     # "structurally valid, semantically absent" failure this repairs. Skipped for anything not

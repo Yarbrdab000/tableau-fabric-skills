@@ -140,7 +140,10 @@ _PCT_DIFF_LABEL = "% Difference"
 # the partition, so any order yields the same result and multiple addressing dims stay faithful.
 # Everything else (RUNNING_* / INDEX / RANK / LOOKUP / FIRST / LAST / PREVIOUS_VALUE) is
 # order-SENSITIVE: its value changes with the slowest->fastest order among addressing dims.
-_ORDER_INSENSITIVE_HEADS = ("WINDOW_SUM", "WINDOW_AVG", "WINDOW_MIN", "WINDOW_MAX")
+_ORDER_INSENSITIVE_HEADS = (
+    "WINDOW_SUM", "WINDOW_AVG", "WINDOW_MIN", "WINDOW_MAX", "WINDOW_COUNT",
+    "WINDOW_MEDIAN", "WINDOW_STDEV", "WINDOW_STDEVP", "WINDOW_VAR", "WINDOW_VARP",
+)
 
 # The RANK family and TOTAL are order-independent too, but for a DIFFERENT reason, so they are
 # tracked separately rather than folded into the window set above.
@@ -853,8 +856,11 @@ def _has_table_calc_head(formula):
     return any(m.group(1).upper() in _TABLE_CALCS for m in _CALL.finditer(blind))
 
 
+_BARE_NUM_RE = re.compile(r"^\s*-?(?:\d+(?:\.\d+)?|\.\d+)\s*$")
+
+
 def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addressing=None,
-                        param_resolver=None):
+                        param_resolver=None, measure_refs=None, base_formula_lookup=None):
     """Inline references to OTHER calc fields on the same worksheet.
 
     A table calc is routinely written over a NAMED calc (``Total([New Inbound Referrals])``). The
@@ -881,11 +887,20 @@ def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addr
     way, and reporting the parameter is truthful, whereas inlining it lets the lexer trip on the
     ``.`` and blame a stray character.
     """
-    if not formula or not scope_formulas:
+    if not formula or (not scope_formulas and not base_formula_lookup):
         return formula, None
-    lookup = {str(k).strip().lower(): v for k, v in scope_formulas.items() if v}
+    lookup = {}
+    if base_formula_lookup:
+        for k, v in base_formula_lookup.items():
+            if v:
+                lookup[str(k).strip().lower()] = v
+    if scope_formulas:
+        for k, v in scope_formulas.items():
+            if v:
+                lookup[str(k).strip().lower()] = v
     if not lookup:
         return formula, None
+    mrefs = {str(k).strip().lower() for k in (measure_refs or ())}
     addressing = {str(k).strip().lower(): v
                   for k, v in (scope_addressing or {}).items()}
     stacked = []
@@ -906,9 +921,19 @@ def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addr
         # exist in any source workbook, so the engine produced all of them.
         if _PARAM_QUALIFIER_RE.search(formula[:m.start()]):
             return m.group(0)
+        ref_low = m.group(1).strip().lower()
+        # Leave already-translated named measures verbatim so calc_to_dax references them cleanly
+        # as `[Measure Name]` via measure_refs instead of re-expanding raw cross-table formulas.
+        if ref_low in mrefs:
+            return m.group(0)
         inner = _inline_calc_formula(m.group(1), lookup, set())
         if inner is None:
             return m.group(0)           # a raw field / parameter -- leave verbatim
+        # Never inline a bare numeric constant calc (e.g. `Number of Records = 1`) into SUM(1),
+        # which destroys table attribution; leave it verbatim so calc_to_dax lowers SUM([Number of
+        # Records]) cleanly to COUNTROWS('<Table>').
+        if _BARE_NUM_RE.match(inner):
+            return m.group(0)
         if _has_table_calc_head(inner) and not _same_addressing(m.group(1)):
             stacked.append(m.group(1))
             return m.group(0)
@@ -940,7 +965,9 @@ def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addr
 
 def translate_table_calc_usage(usage, resolver, known_tables=None,
                                base_formula_lookup=None, order_resolver=None,
-                               param_resolver=None) -> TableCalcTranslation:
+                               param_resolver=None, measure_refs=None,
+                               related_tables=None, conformed_hubs=None,
+                               inline_calcs=None) -> TableCalcTranslation:
     """Map one :class:`TableCalcUsage` to faithful DAX or a structured Tier-1 handoff.
 
     ``resolver(caption) -> (table, column, type) | None`` is the same field resolver the rest of
@@ -1005,7 +1032,9 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
             formula, getattr(usage, "scope_formulas", None),
             scope_addressing=getattr(usage, "scope_addressing", None),
             own_addressing=getattr(usage, "ordering_type", None),
-            param_resolver=param_resolver)
+            param_resolver=param_resolver,
+            measure_refs=measure_refs,
+            base_formula_lookup=base_formula_lookup)
         if formula is None:
             return _handoff(usage, intent, reason)
         # A parameter reference the table-calc seam cannot model: report it as the parameter
@@ -1035,7 +1064,9 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
     dax, seam_reason, _tables = translate_tableau_table_calc_to_dax(
         formula, resolver, partition_by=partition_by, order_by=order_by,
         known_tables=known_tables, order_resolver=order_resolver,
-        param_resolver=param_resolver)
+        param_resolver=param_resolver, measure_refs=measure_refs,
+        related_tables=related_tables, conformed_hubs=conformed_hubs,
+        inline_calcs=inline_calcs)
     if dax is None:
         return _handoff(usage, intent, f"window seam fallback: {seam_reason}")
     return TableCalcTranslation(
