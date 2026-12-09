@@ -538,7 +538,8 @@ def _nested_scope_addressing_usages(calcs, usages):
 def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_formula_lookup=None,
                          order_resolver=None, param_resolver=None, resolve_for=None,
                          calc_ds_by_key=None, measure_refs=None, related_tables=None,
-                         conformed_hubs=None, inline_calcs=None, skip_keys=None):
+                         conformed_hubs=None, inline_calcs=None, skip_keys=None,
+                         field_param_specs=None):
     """Translate workbook table-calc *usages* into named ``_Measures`` measure rows.
 
     A table calc carries the addressing (Compute-Using partition + order) the plain measure path
@@ -589,7 +590,8 @@ def _table_calc_measures(usages, resolve, known_tables, consumed_lower, base_for
                                        measure_refs=measure_refs,
                                        related_tables=related_tables,
                                        conformed_hubs=conformed_hubs,
-                                       inline_calcs=inline_calcs)
+                                       inline_calcs=inline_calcs,
+                                       field_param_specs=field_param_specs)
         if t.status != "translated":
             continue
         seen.add(key)
@@ -1503,7 +1505,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                    related_tables=None, conformed_hubs=None, calc_outer_aggs=None,
                    row_scalar_table=None, colour_palettes=None, semantic_colours=False,
                    row_count_tables=None, relationships=None, related_fixed_lod=None,
-                   nullable_columns=()):
+                   nullable_columns=(), field_param_specs=None):
     """Translate ``calcs`` and render the ``_Measures`` table TMDL + a per-measure report.
 
     ``calcs`` is an iterable of ``{"name": str, "formula": str}``. Calcs whose name is in
@@ -1690,7 +1692,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         base_formula_lookup=base_formula_lookup, order_resolver=order_resolver,
         param_resolver=param_resolver, resolve_for=resolve_for,
         calc_ds_by_key=calc_ds_by_key, related_tables=related_tables,
-        conformed_hubs=conformed_hubs, inline_calcs=inline_calcs)
+        conformed_hubs=conformed_hubs, inline_calcs=inline_calcs,
+        field_param_specs=field_param_specs)
     # Force-translate UNPLACED percent-difference calcs (referenced only inside a colour rule /
     # tooltip) by inheriting a window from their placed consumer. These are emitted alongside the
     # addressed table-calc measures and likewise SUPERSEDE their addressing-less plain stub. Inert
@@ -1801,22 +1804,36 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             else:
                 still.append(calc)
         pending = still
-    # Stub-reference pool for the parameter-DISPATCHER rescue (``translate_param_dispatcher_calc``).
-    # A dispatcher -- ``CASE [Parameters].[P] WHEN 1 THEN <metric a> WHEN 2 THEN <metric b> ...``,
-    # a dashboard's control surface -- stubs WHOLESALE when a single branch will not translate, so
-    # every selection renders blank rather than only the one. A branch naming a sibling calc that
-    # this model DOES emit (even as an inert ``BLANK()`` stub) can keep its slot pointing at that
-    # measure: it reads blank today, exactly as the whole dispatcher did, and becomes correct for
-    # free the moment that sibling's own translation lands. Keyed by caption AND internal
-    # ``Calculation_*`` token because a formula may use either form.
-    #
-    # Deliberately NARROW, and never a general reference channel: entries are handed ONLY to the
+    # Register flag-gated inner measures (`IF Max([Date Filter]) THEN [Measure] END`) into
+    # ``measure_refs`` before pass-2 table-calc translation so table calcs referencing them (e.g.
+    # `WINDOW_MAX([New Inbound Referrals in Date Range]) * 1.2`) resolve cleanly to `[Measure]`.
+    if pending and (flag_ref_lookup or scoped_flag_refs):
+        for calc in pending:
+            cname = calc["name"]
+            if (cname or "").strip().lower() in flag_source_lower or \
+                    str(calc.get("internal_name") or "").strip().lower() in flag_source_lower:
+                continue
+            refs = {tok: nm for tok, nm in flag_ref_lookup.items() if tok not in scoped_flag_refs}
+            for tok, candidates in scoped_flag_refs.items():
+                match = candidates.get(calc.get("datasource"))
+                if match is not None:
+                    refs[tok] = match
+            _fdax, _ = translate_flag_gated_measure(
+                calc.get("formula", ""), _arc(calc), refs, param_resolver=param_resolver,
+                measure_refs=measure_refs, known_tables=known_tables,
+                related_tables=related_tables, conformed_hubs=conformed_hubs)
+            if _fdax:
+                entry = (dax_safe_measure_name(cname), _tableau_dtype(calc.get("datatype")))
+                measure_refs[cname.strip().lower()] = entry
+                tid = calc.get("internal_name")
+                if tid:
+                    measure_refs[str(tid).strip().lower()] = entry
     # Pass 2 of table-calc translation: now that plain measures (including cross-table COUNTD-IF,
-    # FIXED LODs, and earlier table calcs) are registered in ``measure_refs``, retry any remaining
-    # table-calc usages so expressions like ``TOTAL([Inbound Referrals])``,
+    # FIXED LODs, flag-gated measures, and earlier table calcs) are registered in ``measure_refs``,
+    # retry any remaining table-calc usages so expressions like ``TOTAL([Inbound Referrals])``,
     # ``IF LAST()=0 THEN RUNNING_SUM([Closed Inbound Referrals]) END``, or
-    # ``IF FIRST()=0 THEN WINDOW_SUM(IF [Above avg.?] THEN 1 ELSE 0 END) END`` translate cleanly
-    # over the already-emitted measures.
+    # ``WINDOW_MAX([New Inbound Referrals in Date Range]) * 1.2`` translate cleanly over the
+    # already-emitted measures.
     if _all_tc_usages and measure_refs:
         tc_rows2, sup2 = _table_calc_measures(
             _all_tc_usages,
@@ -1825,7 +1842,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             param_resolver=param_resolver, resolve_for=resolve_for,
             calc_ds_by_key=calc_ds_by_key, measure_refs=measure_refs,
             related_tables=related_tables, conformed_hubs=conformed_hubs,
-            inline_calcs=inline_calcs, skip_keys=superseded)
+            inline_calcs=inline_calcs, skip_keys=superseded,
+            field_param_specs=field_param_specs)
         if tc_rows2:
             for r in tc_rows2:
                 if not r.get("datatype"):
@@ -1844,6 +1862,16 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             tablecalc_rows = tablecalc_rows + tc_rows2
             superseded = superseded | sup2
 
+    # Stub-reference pool for the parameter-DISPATCHER rescue (``translate_param_dispatcher_calc``).
+    # A dispatcher -- ``CASE [Parameters].[P] WHEN 1 THEN <metric a> WHEN 2 THEN <metric b> ...``,
+    # a dashboard's control surface -- stubs WHOLESALE when a single branch will not translate, so
+    # every selection renders blank rather than only the one. A branch naming a sibling calc that
+    # this model DOES emit (even as an inert ``BLANK()`` stub) can keep its slot pointing at that
+    # measure: it reads blank today, exactly as the whole dispatcher did, and becomes correct for
+    # free the moment that sibling's own translation lands. Keyed by caption AND internal
+    # ``Calculation_*`` token because a formula may use either form.
+    #
+    # Deliberately NARROW, and never a general reference channel: entries are handed ONLY to the
     # dispatcher rescue, never merged into ``measure_refs``. Seeding ``measure_refs`` with stubs
     # would let ANY measure translate into DAX that silently reads a blank -- the exact
     # "structurally valid, semantically absent" failure this repairs. Skipped for anything not
@@ -5998,7 +6026,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         flag_measures=flag_measures, inline_calcs=inline_calcs,
         related_tables=related_tables, conformed_hubs=conformed_hubs,
         calc_outer_aggs=calc_outer_aggs, related_fixed_lod=related_fixed_lod,
-        nullable_columns=nullable_calc_columns)
+        nullable_columns=nullable_calc_columns,
+        field_param_specs=fp.get("specs"))
     parts["definition/tables/_Measures.tmdl"] = measures_table
     table_names.append("_Measures")
 

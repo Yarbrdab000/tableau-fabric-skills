@@ -3913,24 +3913,25 @@ def translate_tableau_table_calc_to_dax(formula, resolver, partition_by=(), orde
         # field surfaces the same fallback reason it always did, rather than a reason borrowed from
         # the other family. Results are cached: every head in one formula shares one addressing.
         _cache = {}
+        addr_tables = set()
 
         def _spec():
             if "spec" not in _cache:
-                order_clause = _orderby_clause(order_by, resolver, tables_used,
+                order_clause = _orderby_clause(order_by, resolver, addr_tables,
                                                order_resolver=order_resolver,
                                                required_facts=required_facts)
                 if order_clause is None:
                     _cache["spec"] = None
                 else:
-                    part_clause = _partitionby_clause(partition_by, resolver, tables_used)
+                    part_clause = _partitionby_clause(partition_by, resolver, addr_tables)
                     _cache["spec"] = (order_clause if part_clause is None
                                       else f"{order_clause}, {part_clause}")
             return _cache["spec"]
 
         def _rank_refs():
             if "rank" not in _cache:
-                part_refs = _resolve_refs(partition_by, resolver, tables_used)
-                addr_refs = _resolve_refs(_order_captions(order_by), resolver, tables_used,
+                part_refs = _resolve_refs(partition_by, resolver, addr_tables)
+                addr_refs = _resolve_refs(_order_captions(order_by), resolver, addr_tables,
                                           order_resolver=order_resolver,
                                           required_facts=required_facts)
                 _cache["rank"] = (part_refs, addr_refs)
@@ -3946,9 +3947,31 @@ def translate_tableau_table_calc_to_dax(formula, resolver, partition_by=(), orde
             raise _CalcError("unexpected trailing tokens after table calculation")
         if p.tablecalc_heads == 0:  # defensive: the structural pre-check said there was one
             return None, "not a table calculation", tables_used
+        inner_tables = set(tables_used)
+        tables_used |= addr_tables
         dax = result[0]
         if len(tables_used) > 1:
-            return None, "cross-table terms (fields span multiple tables)", tables_used
+            # Allow star-schema addressing: all ORDERBY/PARTITIONBY columns on ONE table AND all
+            # inner aggregate columns on ONE table, connected within the model's relationship graph
+            # (e.g. WINDOW_MAX(AVG(fact_expr)) over a related dimension table). Unrelated tables or
+            # multi-table addressing still fail closed.
+            _star_ok = False
+            if (related_tables and len(addr_tables) == 1 and len(inner_tables) == 1
+                    and not required_facts):
+                src_t = next(iter(addr_tables))
+                dst_t = next(iter(inner_tables))
+                seen_t, q_t = {src_t}, [src_t]
+                while q_t:
+                    cur = q_t.pop(0)
+                    if cur == dst_t:
+                        _star_ok = True
+                        break
+                    for nb, _c1, _c2 in (related_tables.get(cur) or ()):
+                        if nb not in seen_t:
+                            seen_t.add(nb)
+                            q_t.append(nb)
+            if not _star_ok:
+                return None, "cross-table terms (fields span multiple tables)", tables_used
         guard = _addressing_fact_guard(tables_used, required_facts)
         if guard:
             return None, guard, tables_used

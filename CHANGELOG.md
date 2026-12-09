@@ -14,6 +14,24 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.402.0` -> `2.403.0`): Field-Parameter-addressed table calculations (`SWITCH` over `<FP Order>`) and star-schema related-table window addressing.**
+  Record `order_col`, `internal_name`, and `datasource` on each spec emitted by
+  `parameters.emit_field_parameters`, thread `field_param_specs` into `_measures_part` /
+  `_table_calc_measures` / `translate_table_calc_usage`, and compile table calcs addressed over a
+  single dimension-role Field Parameter once per branch into
+  `SWITCH(SELECTEDVALUE('<FP>'[<FP Order>], <default_index>), 0, ..., 1, ...)` (disambiguating
+  shared internal IDs across datasource islands via `TableCalcUsage.datasource`, preserving Tableau's
+  authored default branch, skipping literal blank-string Rows spacer pills like `" "`/`""`, and
+  failing closed if any branch cannot translate). Allow star-schema single-table `ORDERBY`/
+  `PARTITIONBY` over a related dimension table + single-table fact aggregate when `related_tables`
+  connects them (keeping `related_tables=None` and unrelated tables fail-closed), keep bare
+  `measure_refs` verbatim while still expanding row-level calcs directly inside `AVG(...)`/`SUM(...)`,
+  and register flag-gated inner measures into `measure_refs` before pass-2 `_table_calc_measures`.
+  Across the 34-workbook pinned corpus, `needs_review_total` drops `26 -> 11` (clearing all 15
+  Field-Parameter table calcs: `0132` `3 -> 0`, `0133` `3 -> 0`, `0088` `14 -> 5`, leaving 28 of 34
+  workbooks at 0 stubs; all 9 newly translated `0088` `WINDOW_MAX * 1.2` measures live-verified via
+  ADOMD DAX against Analysis Services) with zero openability or PBIR lint regressions.
+
 - **`tableau-migration` (skill `2.401.0` -> `2.402.0`): island-scoped & pass-2 table-calc translation, nested `scope_addressing` inheritance, constant/measure-ref inlining, and order-insensitive `WINDOW_COUNT`/`MEDIAN`/`STDEV`/`VAR`.**
   Capture each `TableCalcUsage`'s home datasource caption from `<datasource-dependencies>` in
   `workbook_table_calcs.extract_table_calc_usages` and route `_table_calc_measures` through

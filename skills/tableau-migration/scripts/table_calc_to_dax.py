@@ -525,7 +525,54 @@ def _scope_relative_rows_addressing(usage, order_sensitive):
     return order_by, tuple(partition), None
 
 
-def _scope_relative_columns_addressing(usage, order_sensitive):
+_CONST_LITERAL_RE = re.compile(
+    r'^\s*(?:"[^"]*"|\'[^\']*\'|[+-]?\d+(?:\.\d+)?)\s*$'
+)
+_ROW_AGG_PREFIX_RE = re.compile(
+    r"\b(?:SUM|AVG|MIN|MAX|MEDIAN|COUNT|COUNTD|STDEV|STDEVP|VAR|VARP)\s*\(\s*$",
+    re.IGNORECASE,
+)
+
+
+def _match_field_param_spec(col_name, usage_ds, field_param_specs):
+    """Return the unique dimension-role field-parameter spec matching *col_name* (preferring the
+    usage's own datasource island), or ``None`` when none/ambiguous."""
+    if not col_name or not field_param_specs:
+        return None
+    key = str(col_name).strip().strip("[]").lower()
+    if not key:
+        return None
+    ds_low = str(usage_ds).strip().lower() if usage_ds else None
+    island_hits, global_hits = [], []
+    for sp in field_param_specs:
+        if not isinstance(sp, dict) or (sp.get("role") or "").lower() != "dimension":
+            continue
+        entries = sp.get("entries") or []
+        if len(entries) < 2 or not all(
+            e.get("table") and e.get("column") and not e.get("is_measure")
+            for e in entries
+        ):
+            continue
+        sp_keys = {
+            str(sp.get("calc_name") or "").strip().strip("[]").lower(),
+            str(sp.get("internal_name") or "").strip().strip("[]").lower(),
+        }
+        sp_keys.discard("")
+        if key not in sp_keys:
+            continue
+        sp_ds = str(sp.get("datasource") or "").strip().lower() or None
+        if ds_low and sp_ds == ds_low:
+            island_hits.append(sp)
+        global_hits.append(sp)
+    if len(island_hits) == 1:
+        return island_hits[0]
+    if not island_hits and len(global_hits) == 1:
+        return global_hits[0]
+    return None
+
+
+def _scope_relative_columns_addressing(usage, order_sensitive, *,
+                                       base_formula_lookup=None, measure_refs=None):
     """Recover ``(order_by, partition_by, None)`` for the scope-relative ``Columns`` pane scope, or
     ``(None, None, reason)``.
 
@@ -553,11 +600,20 @@ def _scope_relative_columns_addressing(usage, order_sensitive):
                             "the slowest->fastest direction over the Rows dimensions is not pinned")
 
     scope = getattr(usage, "scope_formulas", None) or {}
+    base_lu = base_formula_lookup or {}
+    mrefs = {str(k).strip().lower() for k in (measure_refs or ())}
+
+    def _pill_formula(col):
+        return scope.get(col) or base_lu.get(str(col or "").strip().lower())
 
     def _is_measure(pill):
         if pill.derivation in _AGG_DERIVATIONS:
             return True
-        return pill.derivation == "User" and _formula_is_aggregate(scope.get(pill.column))
+        if pill.derivation == "User":
+            if str(pill.column or "").strip().lower() in mrefs:
+                return True
+            return _formula_is_aggregate(_pill_formula(pill.column))
+        return False
 
     for pill in usage.cols:
         if _is_measure(pill):
@@ -573,6 +629,9 @@ def _scope_relative_columns_addressing(usage, order_sensitive):
         if pill.derivation == "User":
             return None, None, ("addressing (Rows) axis carries a calc pill "
                                 f"[{pill.column}]/{pill.derivation} that does not provably aggregate")
+        pf = _pill_formula(pill.column)
+        if pf and _CONST_LITERAL_RE.match(pf):
+            continue
         if pill.column not in order_dims:
             order_dims.append(pill.column)
     if not order_dims:
@@ -582,7 +641,7 @@ def _scope_relative_columns_addressing(usage, order_sensitive):
 
 
 # -- public API ----------------------------------------------------------------
-def _addressing_for(usage, order_sensitive):
+def _addressing_for(usage, order_sensitive, *, base_formula_lookup=None, measure_refs=None):
     """Recover ``(order_by, partition_by, reason)`` for a usage from its addressing scope.
 
     The explicit ``Field`` scope ("Specific Dimensions") is recovered from the stated ordering
@@ -597,7 +656,9 @@ def _addressing_for(usage, order_sensitive):
     if usage.ordering_type == "Rows":
         return _scope_relative_rows_addressing(usage, order_sensitive)
     if usage.ordering_type == "Columns":
-        return _scope_relative_columns_addressing(usage, order_sensitive)
+        return _scope_relative_columns_addressing(
+            usage, order_sensitive,
+            base_formula_lookup=base_formula_lookup, measure_refs=measure_refs)
     return (None, None,
             f"scope-relative addressing {usage.ordering_type!r}: the across/down direction that "
             "fixes the partition is not recoverable from the workbook encoding")
@@ -860,7 +921,8 @@ _BARE_NUM_RE = re.compile(r"^\s*-?(?:\d+(?:\.\d+)?|\.\d+)\s*$")
 
 
 def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addressing=None,
-                        param_resolver=None, measure_refs=None, base_formula_lookup=None):
+                        param_resolver=None, measure_refs=None, base_formula_lookup=None,
+                        skip_inline_keys=None):
     """Inline references to OTHER calc fields on the same worksheet.
 
     A table calc is routinely written over a NAMED calc (``Total([New Inbound Referrals])``). The
@@ -901,6 +963,7 @@ def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addr
     if not lookup:
         return formula, None
     mrefs = {str(k).strip().lower() for k in (measure_refs or ())}
+    skip_keys = {str(k).strip().lower() for k in (skip_inline_keys or ())}
     addressing = {str(k).strip().lower(): v
                   for k, v in (scope_addressing or {}).items()}
     stacked = []
@@ -922,9 +985,15 @@ def _inline_scope_calcs(formula, scope_formulas, scope_addressing=None, own_addr
         if _PARAM_QUALIFIER_RE.search(formula[:m.start()]):
             return m.group(0)
         ref_low = m.group(1).strip().lower()
+        # Never expand a field-parameter swap calc into its raw `CASE [Parameters]...` text; each
+        # branch resolves it directly to that branch's physical column.
+        if ref_low in skip_keys:
+            return m.group(0)
         # Leave already-translated named measures verbatim so calc_to_dax references them cleanly
-        # as `[Measure Name]` via measure_refs instead of re-expanding raw cross-table formulas.
-        if ref_low in mrefs:
+        # as `[Measure Name]` via measure_refs instead of re-expanding raw cross-table formulas --
+        # EXCEPT when directly wrapped in a row-level aggregation (`AVG([RowCalc])`), where DAX
+        # cannot aggregate a measure and the inner row expression must be expanded into an iterator.
+        if ref_low in mrefs and not _ROW_AGG_PREFIX_RE.search(formula[:m.start()]):
             return m.group(0)
         inner = _inline_calc_formula(m.group(1), lookup, set())
         if inner is None:
@@ -967,7 +1036,8 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
                                base_formula_lookup=None, order_resolver=None,
                                param_resolver=None, measure_refs=None,
                                related_tables=None, conformed_hubs=None,
-                               inline_calcs=None) -> TableCalcTranslation:
+                               inline_calcs=None,
+                               field_param_specs=None) -> TableCalcTranslation:
     """Map one :class:`TableCalcUsage` to faithful DAX or a structured Tier-1 handoff.
 
     ``resolver(caption) -> (table, column, type) | None`` is the same field resolver the rest of
@@ -1017,6 +1087,23 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
             known_tables=known_tables, order_resolver=order_resolver, order_sensitive=False,
             emitter=translate_percent_of_total_to_dax, fallback_label="percent-of-total")
 
+    # Collect any dimension-role field-parameter identifiers belonging to this usage's island so
+    # `_inline_scope_calcs` keeps them intact for per-branch resolution instead of pasting their
+    # `CASE [Parameters]...` definition into the formula (e.g. `COUNTD([Swap Calc])`).
+    usage_ds = getattr(usage, "datasource", None)
+    fp_skip_keys = set()
+    if field_param_specs:
+        for _cand_col in (
+            list(getattr(usage, "ordering_fields", None) or ())
+            + [p.column for p in (getattr(usage, "rows", None) or ())]
+            + [p.column for p in (getattr(usage, "cols", None) or ())]
+        ):
+            _sp = _match_field_param_spec(_cand_col, usage_ds, field_param_specs)
+            if _sp is not None:
+                for _k in (_cand_col, _sp.get("calc_name"), _sp.get("internal_name")):
+                    if _k:
+                        fp_skip_keys.add(str(_k).strip().strip("[]").lower())
+
     # 2) the table-calc formula (synthesized for a QTC; given for a user calc field).
     if usage.kind == "quick":
         formula, reason = _synthesize_formula(usage)
@@ -1034,7 +1121,8 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
             own_addressing=getattr(usage, "ordering_type", None),
             param_resolver=param_resolver,
             measure_refs=measure_refs,
-            base_formula_lookup=base_formula_lookup)
+            base_formula_lookup=base_formula_lookup,
+            skip_inline_keys=fp_skip_keys)
         if formula is None:
             return _handoff(usage, intent, reason)
         # A parameter reference the table-calc seam cannot model: report it as the parameter
@@ -1056,9 +1144,66 @@ def translate_table_calc_usage(usage, resolver, known_tables=None,
     # 3) addressing -- recovered from the explicit Field scope or the Rows-shelf layout (never
     #    hard-coded); every other scope-relative token hands off.
     order_sensitive = _is_order_sensitive(formula)
-    order_by, partition_by, reason = _addressing_for(usage, order_sensitive)
+    order_by, partition_by, reason = _addressing_for(
+        usage, order_sensitive,
+        base_formula_lookup=base_formula_lookup, measure_refs=measure_refs)
     if reason is not None:
         return _handoff(usage, intent, reason)
+
+    # 3b) Field-parameter addressing: when exactly ONE addressing column is a dimension-role
+    #     Field Parameter table (`Swap Calc`, `Show by Dimension`, etc.), compile the table calc
+    #     once per branch column and wrap in `SWITCH(SELECTEDVALUE('<FP>'[<FP Order>], <default>), ...)`
+    #     — fail-closed if ANY branch fails to translate.
+    if field_param_specs:
+        fp_matched = {}
+        for _ac in [c for c, _ in order_by] + list(partition_by):
+            _sp = _match_field_param_spec(_ac, usage_ds, field_param_specs)
+            if _sp is not None:
+                fp_matched[_ac] = _sp
+        if len(fp_matched) > 1:
+            return _handoff(usage, intent,
+                            "addressing references multiple field parameters; cartesian branch "
+                            "expansion is not modeled")
+        if len(fp_matched) == 1:
+            fp_col, spec = next(iter(fp_matched.items()))
+            fp_keys = {
+                str(fp_col).strip().strip("[]").lower(),
+                str(spec.get("calc_name") or "").strip().strip("[]").lower(),
+                str(spec.get("internal_name") or "").strip().strip("[]").lower(),
+            }
+            fp_keys.discard("")
+            entries = sorted(spec["entries"], key=lambda e: int(e.get("order", 0)))
+            branch_pairs = []
+            for entry in entries:
+                b_tbl, b_col = entry["table"], entry["column"]
+                b_order = int(entry.get("order", 0))
+
+                def _branch_resolve(name, _keys=fp_keys, _t=b_tbl, _c=b_col):
+                    if str(name or "").strip().strip("[]").lower() in _keys:
+                        return (_t, _c, "string")
+                    return resolver(name)
+
+                b_dax, b_reason, _bt = translate_tableau_table_calc_to_dax(
+                    formula, _branch_resolve, partition_by=partition_by, order_by=order_by,
+                    known_tables=known_tables, order_resolver=order_resolver,
+                    param_resolver=param_resolver, measure_refs=measure_refs,
+                    related_tables=related_tables, conformed_hubs=conformed_hubs,
+                    inline_calcs=inline_calcs)
+                if b_dax is None:
+                    return _handoff(
+                        usage, intent,
+                        f"field-parameter branch '{entry.get('label', b_col)}': {b_reason}")
+                branch_pairs.append((b_order, b_dax))
+            t_quoted = "'" + str(spec["table_name"]).replace("'", "''") + "'"
+            o_col = spec.get("order_col") or f"{spec['table_name']} Order"
+            o_quoted = "[" + str(o_col).replace("]", "]]") + "]"
+            default_idx = int(spec.get("default_index") or 0)
+            cases = ", ".join(f"{idx}, {bd}" for idx, bd in branch_pairs)
+            sw_dax = f"SWITCH(SELECTEDVALUE({t_quoted}{o_quoted}, {default_idx}), {cases})"
+            return TableCalcTranslation(
+                worksheet=usage.worksheet, field=usage.caption, intent=intent,
+                status="translated", dax=sw_dax, partition_by=partition_by, order_by=order_by,
+                translated_by="deterministic (workbook addressing)")
 
     # 4) hand the synthesized formula + explicit addressing to the trusted window seam.
     dax, seam_reason, _tables = translate_tableau_table_calc_to_dax(

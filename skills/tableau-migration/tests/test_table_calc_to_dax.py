@@ -1328,3 +1328,136 @@ def test_table_calc_measures_island_scopes_and_cascades_in_pass2():
     assert "ALLSELECTED('Case'[CreatedDate])" in by_name["Total(Inbound Referrals)"]["dax"]
     assert "Contact (Assessments)" not in by_name["Total(Inbound Referrals)"]["dax"]
 
+
+# -- 2.403.0: Field-Parameter-addressed table calcs & star-schema window addressing ---------------
+
+def test_field_parameter_addressed_table_calc_emits_switch_and_respects_island():
+    """A table calc addressed over a dimension-role Field Parameter compiles each branch and wraps
+    in SWITCH(SELECTEDVALUE('<FP>'[<FP Order>], <default>), ...), skipping blank-string Rows
+    spacers and disambiguating same-id Field Parameters across datasource islands."""
+    fp_specs = [
+        {
+            "calc_name": "Swap Calc",
+            "internal_name": "Calculation_swap",
+            "table_name": "Swap Calc",
+            "order_col": "Swap Calc Order",
+            "role": "dimension",
+            "datasource": "Superstore",
+            "default_index": 1,
+            "entries": [
+                {"label": "Region", "table": "Orders", "column": "Region", "is_measure": False, "order": 0},
+                {"label": "Sub-Category", "table": "Orders", "column": "Sub_Category", "is_measure": False, "order": 1},
+            ],
+        },
+        {
+            "calc_name": "Swap Calc (Other)",
+            "internal_name": "Calculation_swap",
+            "table_name": "Swap Calc (Other)",
+            "order_col": "Swap Calc (Other) Order",
+            "role": "dimension",
+            "datasource": "OtherIsland",
+            "default_index": 0,
+            "entries": [
+                {"label": "State", "table": "Other", "column": "State", "is_measure": False, "order": 0},
+                {"label": "City", "table": "Other", "column": "City", "is_measure": False, "order": 1},
+            ],
+        },
+    ]
+    u = TableCalcUsage(
+        worksheet="Profit",
+        instance="usr:Pct:qk",
+        column="Pct",
+        caption="Perctile dynamic (profit)",
+        kind="field",
+        formula='IF RANK(SUM([Sales])) <= (WINDOW_COUNT(COUNTD([Calculation_swap])) * .25) THEN "Top" ELSE "Other" END',
+        ordering_type="Columns",
+        cols=[],
+        rows=[_pill("Calculation_swap", "None"), _pill("Spacer", "None")],
+        scope_formulas={
+            "Calculation_swap": "CASE [Parameters].[P] WHEN 1 THEN [Region] WHEN 2 THEN [Sub-Category] END",
+            "Spacer": '" "',
+        },
+        datasource="Superstore",
+    )
+    res = translate_table_calc_usage(u, resolver, known_tables={"Orders"}, field_param_specs=fp_specs)
+    assert res.status == "translated", res.reason
+    assert res.dax.startswith("SWITCH(SELECTEDVALUE('Swap Calc'[Swap Calc Order], 1), 0, ")
+    assert "ORDERBY('Orders'[Region], ASC)" in res.dax
+    assert "ORDERBY('Orders'[Sub_Category], ASC)" in res.dax
+    assert "OtherIsland" not in res.dax
+
+    # Fail-closed when a branch cannot translate (e.g. second branch targets an unrelated table
+    # with no relationship graph).
+    bad_specs = [dict(fp_specs[0], entries=[
+        fp_specs[0]["entries"][0],
+        {"label": "Bad", "table": "Unrelated", "column": "Col", "is_measure": False, "order": 1},
+    ])]
+    res_bad = translate_table_calc_usage(u, resolver, known_tables={"Orders"}, field_param_specs=bad_specs)
+    assert res_bad.status != "translated"
+    assert "field-parameter branch 'Bad'" in res_bad.reason
+
+
+def test_star_schema_table_calc_allows_related_dim_and_blocks_unrelated():
+    """Single-table ORDERBY on a related dimension + single-table fact aggregate succeeds when
+    related_tables connects them, while unrelated tables and related_tables=None still fail closed."""
+    from calc_to_dax import translate_tableau_table_calc_to_dax, build_table_adjacency
+
+    def star_resolver(col):
+        return {
+            "program name": ("Program", "Name", "string"),
+            "days": ("Case", "Days", "double"),
+            "orphan": ("Orphan", "Name", "string"),
+        }.get(col.lower())
+
+    adj = build_table_adjacency([
+        {"from_table": "Case", "from_col": "ProgramId", "to_table": "Program", "to_col": "Id"},
+    ])
+    # Without related_tables -> historic fail-closed cross-table refusal.
+    dax_no_rel, reason_no_rel, _ = translate_tableau_table_calc_to_dax(
+        "WINDOW_MAX(AVG([Days])) * 1.2", star_resolver,
+        order_by=[("Program Name", "ASC")], partition_by=(),
+    )
+    assert dax_no_rel is None and "cross-table" in reason_no_rel
+
+    # With related_tables connecting Program <-> Case -> clean star-schema WINDOW DAX.
+    dax_ok, reason_ok, _ = translate_tableau_table_calc_to_dax(
+        "WINDOW_MAX(AVG([Days])) * 1.2", star_resolver,
+        order_by=[("Program Name", "ASC")], partition_by=(),
+        related_tables=adj,
+    )
+    assert reason_ok == "ok"
+    assert dax_ok == "MAXX(WINDOW(1, ABS, -1, ABS, ORDERBY('Program'[Name], ASC)), CALCULATE(AVERAGE('Case'[Days]))) * 1.2"
+
+    # Unrelated table in related_tables -> still fails closed.
+    dax_unrel, reason_unrel, _ = translate_tableau_table_calc_to_dax(
+        "WINDOW_MAX(AVG([Days])) * 1.2", star_resolver,
+        order_by=[("Orphan", "ASC")], partition_by=(),
+        related_tables=adj,
+    )
+    assert dax_unrel is None and "cross-table" in reason_unrel
+
+
+def test_emit_field_parameters_records_order_col_internal_name_and_datasource():
+    """emit_field_parameters carries order_col, internal_name, and datasource on specs so
+    island-scoped table-calc translation can match Field Parameters without re-parsing."""
+    from parameters import emit_field_parameters
+    calcs = [{
+        "name": "Show by Dimension",
+        "internal_name": "Calculation_300",
+        "datasource": "Service Delivery",
+        "role": "dimension",
+        "formula": "CASE [Parameters].[P] WHEN 1 THEN [Region] WHEN 2 THEN [State] END",
+    }]
+    fp = emit_field_parameters(
+        calcs,
+        field_locator=lambda f: ("Orders", f, False) if f in ("Region", "State") else None,
+        defaults_by_controller={"p": "2"},
+    )
+    assert len(fp["specs"]) == 1
+    sp = fp["specs"][0]
+    assert sp["order_col"] == "Show by Dimension Order"
+    assert sp["internal_name"] == "Calculation_300"
+    assert sp["datasource"] == "Service Delivery"
+    assert sp["default_index"] == 1
+
+

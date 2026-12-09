@@ -1299,6 +1299,7 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
             "part_filename": _safe_filename(table_name),
             "role": role, "display_col": table_name,
             "fields_col": field_param_fields_column(table_name),
+            "order_col": f"{table_name} Order",
             "entries": struct_entries,
             "default_index": default_index,
             "measures": measures_created,
@@ -1355,7 +1356,7 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
             if all(target and not target[2] for target in targets):
                 # Keep the original row expression for the authored aggregate iterator, not SUM.
                 continue
-        swaps.append((name, sw, locator))
+        swaps.append((name, sw, locator, c))
         swap_names_lower.add(name.lower())
 
     warnings = []
@@ -1381,7 +1382,7 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
     synth = MeasureSynthesizer(reserved_names=synth_reserved)
 
     parts, table_names, consumed, used_files, specs = [], [], set(), set(), []
-    for name, sw, locator in swaps:
+    for name, sw, locator, src_calc in swaps:
         ctrl = (sw.get("controller") or "").lower()
         aliases = label_aliases_by_controller.get(ctrl, {})
         res = emit_field_parameter(name, sw, field_locator=locator, used_names=used,
@@ -1404,7 +1405,11 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
         # block). Kept in detection order so the self-service table's slot order is stable.
         specs.append({"calc_name": name, "table_name": res["table_name"],
                       "display_col": res["display_col"],
-                      "fields_col": res.get("fields_col"), "role": res.get("role"),
+                      "fields_col": res.get("fields_col"),
+                      "order_col": res.get("order_col"),
+                      "internal_name": src_calc.get("internal_name"),
+                      "datasource": src_calc.get("datasource"),
+                      "role": res.get("role"),
                       "controller": sw.get("controller"),
                       "default_index": res.get("default_index") or 0,
                       "entries": res.get("entries") or []})
