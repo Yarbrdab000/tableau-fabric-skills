@@ -14,6 +14,15 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.417.0` -> `2.418.0`): bracket/comment-aware DAX call splitting, comment-safe single-line approved DAX emission, and comment-free transitive measure lineage.**
+  Make `migrate_estate._dax_split_call` bracket- (`[...]`) and comment-aware so running-sum
+  measures referencing bracketed names containing parentheses (e.g. `[CY)]`) are recognized cleanly
+  and never double-accumulated in chart swaps. Add quote- and bracket-aware `_strip_dax_comments`
+  and `_dax_bare_measure_refs` helpers in `assemble_model.py` so collapsing multi-line
+  `approved_calc_dax` measures/columns onto one TMDL line never lets a leading `--` or `//` comment
+  comment out the DAX expression, and so `[Measure]` references inside comments never contaminate
+  transitive `measure_tables` lineage.
+
 - **`tableau-migration` (skill `2.416.0` -> `2.417.0`): comment-aware DAX lineage scanning and exact TMDL measure-boundary parsing for running-sum detection.**
   Skip DAX line (`--`, `//`) and block (`/* ... */`) comments in
   `assemble_model._measures_part._tables_from_dax` so apostrophes inside comments (e.g.

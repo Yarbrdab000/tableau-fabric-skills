@@ -1559,6 +1559,128 @@ _DIRECT_TABLE_REF_RE = re.compile(
 )
 
 
+def _strip_dax_comments(dax_str):
+    """Strip DAX ``--``, ``//``, and ``/* ... */`` comments outside strings, table quotes, and brackets."""
+    if not isinstance(dax_str, str) or not dax_str:
+        return ""
+    out = []
+    n = len(dax_str)
+    i = 0
+    while i < n:
+        ch = dax_str[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if dax_str[j] == '"':
+                    if j + 1 < n and dax_str[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(dax_str[i:j])
+            i = j
+            continue
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if dax_str[j] == "'":
+                    if j + 1 < n and dax_str[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(dax_str[i:j])
+            i = j
+            continue
+        if ch == "[":
+            j = i + 1
+            while j < n:
+                if dax_str[j] == "]":
+                    if j + 1 < n and dax_str[j + 1] == "]":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(dax_str[i:j])
+            i = j
+            continue
+        if dax_str[i:i + 2] in ("--", "//"):
+            nl = dax_str.find("\n", i + 2)
+            out.append(" ")
+            i = n if nl < 0 else nl + 1
+            continue
+        if dax_str[i:i + 2] == "/*":
+            end_c = dax_str.find("*/", i + 2)
+            out.append(" ")
+            i = n if end_c < 0 else end_c + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _dax_bare_measure_refs(dax_str):
+    """Yield lowercased bare ``[Measure]`` names outside comments, strings, and qualified ``T[Col]``."""
+    clean = _strip_dax_comments(dax_str)
+    n = len(clean)
+    i = 0
+    prev_sig = ""
+    while i < n:
+        ch = clean[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if clean[i] == '"':
+                    if i + 1 < n and clean[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            prev_sig = '"'
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if clean[i] == "'":
+                    if i + 1 < n and clean[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            prev_sig = "'"
+            continue
+        if ch == "[":
+            is_qualified = prev_sig.isalnum() or prev_sig in ("_", "'", "]")
+            i += 1
+            buf = []
+            while i < n:
+                if clean[i] == "]":
+                    if i + 1 < n and clean[i + 1] == "]":
+                        buf.append("]")
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(clean[i])
+                i += 1
+            if not is_qualified:
+                name = "".join(buf).strip().lower()
+                if name:
+                    yield name
+            prev_sig = "]"
+            continue
+        prev_sig = ch
+        i += 1
+
+
 def _guard_star_schema_zero_coalesce(dax, related_tables):
     """Wrap star-schema top-level ``COALESCE(..., 0)`` measures with ``IF(NOT ISEMPTY('<fact>'), ...)``.
 
@@ -1825,36 +1947,28 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
     measure_tables = {}
     lineage_sources = {}  # {measure_name_lower: (tableau_formula, dax_str)}
     _known_t_lower = {str(t).lower(): t for t in (known_tables or ())}
-    _BARE_DAX_MEAS_RE = re.compile(r"(?<![A-Za-z0-9_'\])])\[([^\]]+)\]")
 
     def _tables_from_dax(dax_str):
-        """Quote-aware single-pass extractor for DAX table references.
+        """Quote- and comment-aware single-pass extractor for DAX table references.
 
-        Skips double-quoted string literals (``"..."``) and bracketed identifiers (``[...]``),
-        collects single-quoted table names (``'Fact "A"'`` with ``''`` escapes intact), and
-        collects unquoted bare identifiers matching ``known_tables`` that are not function calls
+        Strips comments, skips double-quoted string literals (``"..."``) and bracketed identifiers
+        (``[...]``), collects single-quoted table names (``'Fact "A"'`` with ``''`` escapes intact),
+        and collects unquoted bare identifiers matching ``known_tables`` that are not function calls
         (catching ``COUNTROWS(CALCULATETABLE(Fact1))``, ``Fact1[Col]``, etc.).
         """
-        if not isinstance(dax_str, str) or not dax_str:
+        clean = _strip_dax_comments(dax_str)
+        if not clean:
             return set()
         found = set()
-        n = len(dax_str)
+        n = len(clean)
         i = 0
         while i < n:
-            ch = dax_str[i]
-            if dax_str[i:i + 2] in ("--", "//"):
-                nl = dax_str.find("\n", i + 2)
-                i = n if nl < 0 else nl + 1
-                continue
-            if dax_str[i:i + 2] == "/*":
-                end_c = dax_str.find("*/", i + 2)
-                i = n if end_c < 0 else end_c + 2
-                continue
+            ch = clean[i]
             if ch == '"':
                 i += 1
                 while i < n:
-                    if dax_str[i] == '"':
-                        if i + 1 < n and dax_str[i + 1] == '"':
+                    if clean[i] == '"':
+                        if i + 1 < n and clean[i + 1] == '"':
                             i += 2
                             continue
                         i += 1
@@ -1865,14 +1979,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 i += 1
                 buf = []
                 while i < n:
-                    if dax_str[i] == "'":
-                        if i + 1 < n and dax_str[i + 1] == "'":
+                    if clean[i] == "'":
+                        if i + 1 < n and clean[i + 1] == "'":
                             buf.append("'")
                             i += 2
                             continue
                         i += 1
                         break
-                    buf.append(dax_str[i])
+                    buf.append(clean[i])
                     i += 1
                 tname = "".join(buf)
                 if tname:
@@ -1886,8 +2000,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if ch == "[":
                 i += 1
                 while i < n:
-                    if dax_str[i] == "]":
-                        if i + 1 < n and dax_str[i + 1] == "]":
+                    if clean[i] == "]":
+                        if i + 1 < n and clean[i + 1] == "]":
                             i += 2
                             continue
                         i += 1
@@ -1897,14 +2011,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if ch.isalpha() or ch == "_":
                 start = i
                 i += 1
-                while i < n and (dax_str[i].isalnum() or dax_str[i] == "_"):
+                while i < n and (clean[i].isalnum() or clean[i] == "_"):
                     i += 1
-                ident = dax_str[start:i]
+                ident = clean[start:i]
                 # Skip function names (immediately followed by '(' modulo whitespace).
                 j = i
-                while j < n and dax_str[j].isspace():
+                while j < n and clean[j].isspace():
                     j += 1
-                if j < n and dax_str[j] == "(":
+                if j < n and clean[j] == "(":
                     continue
                 if _known_t_lower:
                     hit = _known_t_lower.get(ident.lower())
@@ -2114,8 +2228,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                         _re = measure_refs.get(_fr["caption"].strip().lower())
                         if _re:
                             _cur |= measure_tables.get(_re[0].lower(), set())
-                for _dm in _BARE_DAX_MEAS_RE.finditer(_mdax or ""):
-                    _dk = _dm.group(1).replace("]]", "]").strip().lower()
+                for _dk in _dax_bare_measure_refs(_mdax or ""):
                     _cur |= measure_tables.get(_dk, set())
                     _re = measure_refs.get(_dk)
                     if _re:
@@ -2366,7 +2479,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         # table (the additive dict form) is not applicable here -- only its DAX is consumed.
         approved_dax, _approved_tbl = _approved_entry(approved_lower.get(name.lower()))
         if approved_dax:
-            approved_expr = " ".join(approved_dax.split())  # collapse to one valid DAX line
+            approved_expr = " ".join(_strip_dax_comments(approved_dax).split())  # collapse safely to one valid DAX line
             _gen_measure(
                 name, formula, approved_expr,
                 translated_by="assisted translation (human-approved)",
@@ -5213,7 +5326,7 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
         approved_dax, approved_tbl = (
             _approved_entry(approved_lower.get(name.lower())) if not dax else (None, None))
         if approved_dax:
-            approved_expr = " ".join(approved_dax.split())  # collapse to one valid DAX line
+            approved_expr = " ".join(_strip_dax_comments(approved_dax).split())  # collapse safely to one valid DAX line
             # The approval's optional target table (additive dict form) overrides the computed home
             # -- the fix for a row-context calc Tier 0 could not place, which otherwise defaults to
             # the anchor and yields invalid row-context DAX. Honor a NAMED table only when it is a

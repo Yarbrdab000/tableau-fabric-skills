@@ -6042,7 +6042,7 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
             "\tmeasure 'RunDiv' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])) / SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Goal]))\n"
             "\tmeasure 'RunMax' = MAXX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
             "\tmeasure 'OrdMax' = CALCULATE(SUM('F'[Amt]), 'F'[Dt] <= MAX('F'[Dt]))\n"
-            "\tmeasure 'Cum = Sum' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
+            "\tmeasure 'Cum = Sum' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([CY)]))\n"
             "\tpartition _Measures = calculated\n"
             "\t\tsource = Row(\"Value\", BLANK())\n"
         )
@@ -6050,6 +6050,40 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
     assert "cum = sum" in rt_names and "guardedrun" in rt_names
     assert "runratio" not in rt_names and "rundiv" not in rt_names
     assert "runmax" not in rt_names and "ordmax" not in rt_names
+
+    # 6b. Chart-swap regression with bracketed paren measure name (`[CY)]`): must NOT double-accumulate.
+    vp_bp = "definition/pages/p1/visuals/bp1/visual.json"
+    ch_bp = {"name": "bp1", "visual": {"visualType": "clusteredColumnChart", "query": {"queryState": {
+        "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Date"}}, "Property": "Month"}}}]},
+        "Y": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "PY"}}, "nativeQueryRef": "PY"},
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CY)"}}, "nativeQueryRef": "CY)"},
+        ]},
+    }}}}
+    m_bp = {
+        "definition/tables/_Measures.tmdl": (
+            "table _Measures\n"
+            "\tmeasure PY = SUM('F'[PY])\n"
+            "\tmeasure 'CY)' = SUM('F'[CY])\n"
+            "\tmeasure 'Run CY)' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('Date'[Month], ASC)), CALCULATE([CY)]))\n"
+            "\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n"
+        ),
+        "definition/tables/Date.tmdl": "table Date\n\tcolumn Month\n\t\tdataType: string\n",
+        "definition/tables/ViewParam.tmdl": "table ViewParam\n\tcolumn ViewParam\n\t\tdataType: string\n",
+    }
+    reb_bp = {"ir": {"dashboard_swap_pairs": [{
+        "param_id": "P", "param_caption": "View", "active_ws": "A", "collapsed_ws": "B",
+        "active_val": "PY", "collapsed_val": "Goal", "active_visuals": ["bp1"],
+        "collapsed_visual_type": "column", "collapsed_has_running_sum": True,
+        "collapsed_state": {"Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Run CY)"}}}]}},
+        "collapsed_ref_lines": rl_obj, "collapsed_extra_filters": [],
+    }]}}
+    _r_bp, m_bp_out, _ = me._apply_parameter_sheet_swap_merges(
+        {vp_bp: json.dumps(ch_bp)}, m_bp, reb_bp,
+        {"values": {"P": {"table": "ViewParam", "measure": "ViewParam Value", "caption": "View"}}},
+    )
+    assert "SUMX(FILTER(ALLSELECTED(" not in m_bp_out["definition/tables/_Measures.tmdl"]
+    assert '"Goal", [Run CY)]' in m_bp_out["definition/tables/_Measures.tmdl"]
 
     # 7. Identical-measure card swap emits SWITCH when ONLY collapsed_ws has a row-predicate filter.
     vp_id = "definition/pages/p1/visuals/idcard/visual.json"

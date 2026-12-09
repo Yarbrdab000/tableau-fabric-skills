@@ -4033,6 +4033,32 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     assert m2["WinRowBad"]["status"] == "stub"
     assert m2["WinQuotedBad"]["status"] == "stub"
     assert m2["WinDepOk"]["status"] == "translated"
+    # Verify emitted approved DAX stripped line/block comments cleanly instead of commenting out the body.
+    assert "measure QuotedM = SUM('Fact \"A\"'[Val])" in _tmdl2 or "measure 'QuotedM' = SUM('Fact \"A\"'[Val])" in _tmdl2
+    assert "-- user's metric" not in _tmdl2
+    assert "/* manager's selection */" not in _tmdl2
+
+    # 2c. Measure references inside comments must NOT contaminate transitive lineage.
+    m_calcs3 = [
+        {"name": "Fact2Only", "internal_name": "C_f2", "formula": "UNKNOWN_F2()"},
+        {"name": "CommentedF1", "internal_name": "C_cf1", "formula": "UNKNOWN_CF1()"},
+        {"name": "WinCleanF1", "internal_name": "C_wcf1", "formula": "WINDOW_SUM([CommentedF1])"},
+    ]
+    tc_usages3 = [TableCalcUsage(
+        worksheet="S3", instance="usr:C_wcf1:qk", column="C_wcf1", caption="WinCleanF1",
+        kind="field", formula="WINDOW_SUM([CommentedF1])", ordering_type="Field",
+        ordering_fields=("DimName",), rows=(Pill("none:DimName:nk", "DimName", "None"),),
+        cols=(),
+    )]
+    _tmdl3, mrep3, _ = am._measures_part(
+        m_calcs3, f_res_q, known_tables={"Fact1", "Fact2", "Dim"},
+        approved_calc_dax={
+            "Fact2Only": "SUM('Fact2'[OtherKey])",
+            "CommentedF1": "/* formerly [Fact2Only] */\nSUM('Fact1'[Value])",
+        },
+        table_calc_usages=tc_usages3, filter_graph=fg_q,
+    )
+    assert {r["measure"]: r for r in mrep3}["WinCleanF1"]["status"] == "translated"
 
     # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.
     fg_bidi = build_filter_propagation_graph([

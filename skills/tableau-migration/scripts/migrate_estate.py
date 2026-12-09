@@ -2735,31 +2735,70 @@ def _unique_swap_measure_name(base_label, suffix, reserved_lower):
 
 def _dax_split_call(expr):
     """If ``expr`` is a single top-level call ``FN(arg1, arg2, ...)`` spanning the entire string,
-    return ``(FN_UPPER, [arg1, arg2, ...])``; otherwise ``None``."""
-    s = (expr or "").strip()
+    return ``(FN_UPPER, [arg1, arg2, ...])``; otherwise ``None`` (quote-, bracket-, and comment-aware)."""
+    def _strip_comments(text):
+        out = []
+        n = len(text)
+        i = 0
+        while i < n:
+            ch = text[i]
+            if ch in ('"', "'", "["):
+                close = "]" if ch == "[" else ch
+                j = i + 1
+                while j < n:
+                    if text[j] == close:
+                        if j + 1 < n and text[j + 1] == close:
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                out.append(text[i:j])
+                i = j
+                continue
+            if text[i:i + 2] in ("--", "//"):
+                nl = text.find("\n", i + 2)
+                out.append(" ")
+                i = n if nl < 0 else nl + 1
+                continue
+            if text[i:i + 2] == "/*":
+                ec = text.find("*/", i + 2)
+                out.append(" ")
+                i = n if ec < 0 else ec + 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    s = _strip_comments(expr or "").strip()
     while s.startswith("(") and s.endswith(")"):
         # Peel matching outer parentheses only if they span the entire expression.
         depth = 0
-        in_dq = in_sq = False
         wraps = True
-        for i, ch in enumerate(s):
-            if in_dq:
-                if ch == '"':
-                    in_dq = False
-            elif in_sq:
-                if ch == "'":
-                    in_sq = False
-            elif ch == '"':
-                in_dq = True
-            elif ch == "'":
-                in_sq = True
-            elif ch == "(":
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch in ('"', "'", "["):
+                close = "]" if ch == "[" else ch
+                i += 1
+                while i < n:
+                    if s[i] == close:
+                        if i + 1 < n and s[i + 1] == close:
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "(":
                 depth += 1
             elif ch == ")":
                 depth -= 1
-                if depth == 0 and i != len(s) - 1:
+                if depth == 0 and i != n - 1:
                     wraps = False
                     break
+            i += 1
         if wraps and depth == 0:
             s = s[1:-1].strip()
         else:
@@ -2768,35 +2807,38 @@ def _dax_split_call(expr):
     if not m or not s.endswith(")"):
         return None
     fn = m.group(1).upper()
-    inner_start = m.end()
     args = []
     depth = 1
-    in_dq = in_sq = False
-    arg_start = inner_start
-    for i in range(inner_start, len(s)):
+    arg_start = m.end()
+    i = m.end()
+    n = len(s)
+    while i < n:
         ch = s[i]
-        if in_dq:
-            if ch == '"':
-                in_dq = False
-        elif in_sq:
-            if ch == "'":
-                in_sq = False
-        elif ch == '"':
-            in_dq = True
-        elif ch == "'":
-            in_sq = True
-        elif ch == "(":
+        if ch in ('"', "'", "["):
+            close = "]" if ch == "[" else ch
+            i += 1
+            while i < n:
+                if s[i] == close:
+                    if i + 1 < n and s[i + 1] == close:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                if i != len(s) - 1:
+                if i != n - 1:
                     return None  # trailing operator/tokens after call, e.g. SUMX(...) / SUMX(...)
                 args.append(s[arg_start:i].strip())
                 return fn, args
         elif ch == "," and depth == 1:
             args.append(s[arg_start:i].strip())
             arg_start = i + 1
+        i += 1
     return None
 
 
