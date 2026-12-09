@@ -4065,14 +4065,15 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
         m_calcs3, f_res_q, known_tables={"Fact1", "Fact2", "Dim"},
         approved_calc_dax={
             "Fact2Only": "SUM('Fact2'[OtherKey])",
-            "CommentedF1": "/* formerly [Fact2Only] */\nSUM('Fact1'[Value])",
-            "VarReturnF1": "VAR x = 1 RETURN [CommentedF1]",
+            "CommentedF1": "/* formerly [Fact2Only] */\nSUM(Fact1 [Value])",
+            "VarReturnF1": "VAR x = 1 RETURN[CommentedF1]",
         },
         table_calc_usages=tc_usages3, filter_graph=fg_q,
     )
     m3 = {r["measure"]: r for r in mrep3}
     assert m3["WinCleanF1"]["status"] == "translated"
     assert m3["WinVarBad"]["status"] == "stub"
+    assert list(am._dax_bare_measure_refs("VAR x = 1 RETURN[Base] + RETURN [Other] + Fact1 [Score] + 'Return'[Col]")) == ["base", "other"]
 
     # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.
     fg_bidi = build_filter_propagation_graph([

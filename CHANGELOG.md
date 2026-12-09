@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.419.0` -> `2.420.0`): token-aware DAX keyword vs table-qualifier classification in `_dax_bare_measure_refs`.**
+  Track the preceding DAX token (`word` vs single-quoted table vs operator) in
+  `assemble_model._dax_bare_measure_refs` against `_DAX_PREFIX_KEYWORDS` so both unspaced
+  `RETURN[Base]` and spaced `RETURN [Base]` are recognized as bare measure references while both
+  `Fact1[Score]` and spaced `Fact1 [Score]` (as well as quoted `'Return'[Col]`) remain classified as
+  qualified column references.
+
 - **`tableau-migration` (skill `2.418.0` -> `2.419.0`): preserve keyword-preceded bare `[Measure]` lineage (e.g. `VAR ... RETURN [Base]`).**
   Check immediate adjacency before `[` in `assemble_model._dax_bare_measure_refs` so whitespace-separated
   DAX keywords like `RETURN [Base]` or `NOT [Flag]` are recognized as bare measure references rather

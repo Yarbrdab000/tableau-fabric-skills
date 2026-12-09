@@ -1622,12 +1622,19 @@ def _strip_dax_comments(dax_str):
     return "".join(out)
 
 
+_DAX_PREFIX_KEYWORDS = frozenset({
+    "RETURN", "VAR", "NOT", "AND", "OR", "IN", "TRUE", "FALSE",
+    "EVALUATE", "DEFINE", "MEASURE", "ORDER", "BY", "ASC", "DESC",
+    "START", "AT", "COLUMN", "TABLE", "FUNCTION",
+})
+
+
 def _dax_bare_measure_refs(dax_str):
     """Yield lowercased bare ``[Measure]`` names outside comments, strings, and qualified ``T[Col]``."""
     clean = _strip_dax_comments(dax_str)
     n = len(clean)
     i = 0
-    prev_sig = ""
+    prev_tok = (None, None)
     while i < n:
         ch = clean[i]
         if ch.isspace():
@@ -1643,7 +1650,7 @@ def _dax_bare_measure_refs(dax_str):
                     i += 1
                     break
                 i += 1
-            prev_sig = '"'
+            prev_tok = ("str", None)
             continue
         if ch == "'":
             i += 1
@@ -1655,11 +1662,20 @@ def _dax_bare_measure_refs(dax_str):
                     i += 1
                     break
                 i += 1
-            prev_sig = "'"
+            prev_tok = ("quote", None)
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (clean[i].isalnum() or clean[i] == "_"):
+                i += 1
+            prev_tok = ("word", clean[start:i].upper())
             continue
         if ch == "[":
-            prev_ch = clean[i - 1] if i > 0 else ""
-            is_qualified = (prev_ch.isalnum() or prev_ch in ("_", "'", "]") or prev_sig == "'")
+            is_qualified = (
+                prev_tok[0] == "quote"
+                or (prev_tok[0] == "word" and prev_tok[1] not in _DAX_PREFIX_KEYWORDS)
+            )
             i += 1
             buf = []
             while i < n:
@@ -1676,9 +1692,9 @@ def _dax_bare_measure_refs(dax_str):
                 name = "".join(buf).strip().lower()
                 if name:
                     yield name
-            prev_sig = "]"
+            prev_tok = ("bracket", None)
             continue
-        prev_sig = ch
+        prev_tok = ("op", ch)
         i += 1
 
 
