@@ -4073,7 +4073,9 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     m3 = {r["measure"]: r for r in mrep3}
     assert m3["WinCleanF1"]["status"] == "translated"
     assert m3["WinVarBad"]["status"] == "stub"
-    assert list(am._dax_bare_measure_refs("VAR x = 1 RETURN[Base] + RETURN [Other] + Fact1 [Score] + 'Return'[Col]")) == ["base", "other"]
+    assert list(am._dax_bare_measure_refs(
+        "VAR x = 1 RETURN[Base] + RETURN [Other] + _Measures [QualM] + '_Measures'[QuotedM] + Fact1 [Score] + 'Return'[Col]"
+    )) == ["base", "other", "qualm", "quotedm"]
 
     # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.
     fg_bidi = build_filter_propagation_graph([

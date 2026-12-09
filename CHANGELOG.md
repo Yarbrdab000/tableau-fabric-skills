@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.420.0` -> `2.421.0`): preserve `_Measures`-qualified measure references in transitive DAX lineage.**
+  Recognize `_Measures[Base]`, `_Measures [Base]`, and `'_Measures'[Base]` as measure references
+  in `assemble_model._dax_bare_measure_refs` while continuing to exclude physical-table column
+  qualifiers (`Fact1[Col]`, `Fact1 [Col]`, `'Return'[Col]`), preserving transitive `measure_tables`
+  lineage for qualified measure references.
+
 - **`tableau-migration` (skill `2.419.0` -> `2.420.0`): token-aware DAX keyword vs table-qualifier classification in `_dax_bare_measure_refs`.**
   Track the preceding DAX token (`word` vs single-quoted table vs operator) in
   `assemble_model._dax_bare_measure_refs` against `_DAX_PREFIX_KEYWORDS` so both unspaced

@@ -1654,15 +1654,18 @@ def _dax_bare_measure_refs(dax_str):
             continue
         if ch == "'":
             i += 1
+            qbuf = []
             while i < n:
                 if clean[i] == "'":
                     if i + 1 < n and clean[i + 1] == "'":
+                        qbuf.append("'")
                         i += 2
                         continue
                     i += 1
                     break
+                qbuf.append(clean[i])
                 i += 1
-            prev_tok = ("quote", None)
+            prev_tok = ("quote", "".join(qbuf).upper())
             continue
         if ch.isalpha() or ch == "_":
             start = i
@@ -1672,9 +1675,12 @@ def _dax_bare_measure_refs(dax_str):
             prev_tok = ("word", clean[start:i].upper())
             continue
         if ch == "[":
-            is_qualified = (
-                prev_tok[0] == "quote"
-                or (prev_tok[0] == "word" and prev_tok[1] not in _DAX_PREFIX_KEYWORDS)
+            # Exclude physical-table column qualifiers (Fact1[Col], Fact1 [Col], 'Fact 1'[Col])
+            # while keeping bare refs, keyword-preceded refs (RETURN[Base]), and _Measures refs
+            # (_Measures[Base], _Measures [Base], '_Measures'[Base]).
+            is_qualified_col = (
+                (prev_tok[0] == "quote" and prev_tok[1] != "_MEASURES")
+                or (prev_tok[0] == "word" and prev_tok[1] not in _DAX_PREFIX_KEYWORDS and prev_tok[1] != "_MEASURES")
             )
             i += 1
             buf = []
@@ -1688,7 +1694,7 @@ def _dax_bare_measure_refs(dax_str):
                     break
                 buf.append(clean[i])
                 i += 1
-            if not is_qualified:
+            if not is_qualified_col:
                 name = "".join(buf).strip().lower()
                 if name:
                     yield name
