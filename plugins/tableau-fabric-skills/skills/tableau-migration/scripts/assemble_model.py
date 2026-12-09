@@ -1449,6 +1449,99 @@ def _aggregate_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
     return flag_measures, filter_bindings
 
 
+_SHEET_SELECTOR_EQ_RE = re.compile(
+    r"^\s*(?:\[Parameters?\]\.\[([^\]]+)\]\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"
+    r"|(?:\"([^\"]*)\"|'([^']*)')\s*=\s*\[Parameters?\]\.\[([^\]]+)\])\s*$",
+    re.IGNORECASE,
+)
+
+
+def _param_sheet_selector_flags(calcs, param_resolver, *, reserved_names=None, skip_lower=None):
+    """Recognize Tableau string-equality sheet-selector boolean calcs (e.g.
+    ``[Parameters].[Parameter 3] = "Map"``) and emit a live ``IF(EXACT([<Param> Value], "..."), 1, 0)``
+    measure + ``pure_param_bool: True`` filter binding.
+
+    Kept strictly separate from ``_param_predicate_flags`` (1-table row predicates) and
+    ``_aggregate_predicate_flags`` (aggregate predicates) and scoped exclusively to string-literal
+    equality on modeled text parameters, so numeric row-level parameter stubs remain fail-closed.
+    """
+    flag_measures, filter_bindings = [], {}
+    if not param_resolver:
+        return flag_measures, filter_bindings
+    reserved_lower = {(r or "").lower() for r in (reserved_names or set())}
+    skip_lower = {(s or "").lower() for s in (skip_lower or set())}
+    for calc in calcs or []:
+        name = calc.get("name")
+        formula = calc.get("formula")
+        if not name or not formula:
+            continue
+        cid = _calc_id_key(calc)
+        if name.lower() in skip_lower or (cid and cid in skip_lower):
+            continue
+        m = _SHEET_SELECTOR_EQ_RE.fullmatch(formula)
+        if not m:
+            continue
+        pid = (m.group(1) or m.group(6) or "").strip()
+        lit_val = m.group(2) if m.group(1) is not None else m.group(4)
+        if lit_val is None:
+            lit_val = m.group(3) if m.group(1) is not None else m.group(5)
+        if not pid or lit_val is None:
+            continue
+        resolved = param_resolver(pid)
+        if not resolved:
+            continue
+        pref, pdtype = (resolved[0], resolved[1]) if isinstance(resolved, (list, tuple)) else (resolved, "number")
+        if not pref or pdtype != "text":
+            continue
+        raw_cid = str(calc.get("internal_name") or "").strip().strip("[]").strip()
+        src_id = raw_cid or name
+        base_name = name if name.lower() not in reserved_lower else f"{name} Flag"
+        measure_name, i = base_name, 2
+        while measure_name.lower() in reserved_lower:
+            measure_name = f"{base_name} {i}"
+            i += 1
+        reserved_lower.add(measure_name.lower())
+        dax_lit = '"' + lit_val.replace('"', '""') + '"'
+        dax = f"IF(EXACT({pref}, {dax_lit}), 1, 0)"
+        translated_by = "deterministic (parameter-driven boolean selector)"
+        report_row = {
+            "measure": measure_name,
+            "status": "translated",
+            "reason": None,
+            "dax": dax,
+            "tableau_formula": formula,
+            "translated_by": translated_by,
+            "source": {
+                "kind": "calc_column",
+                "model_table": "_Measures",
+                "field_caption": name,
+                "calc_instance_token": src_id,
+                "intent": "measure",
+            },
+        }
+        flag_measures.append({
+            "measure": measure_name,
+            "dax": dax,
+            "tableau_formula": formula,
+            "translated_by": translated_by,
+            "source_calc_name": name,
+            "source_calc_id": src_id,
+            "report_row": report_row,
+        })
+        filter_bindings[name] = {
+            "model_table": "_Measures",
+            "measure_name": measure_name,
+            "status": "translated",
+            "predicate": {"op": "==", "value": 1},
+            "value": 1,
+            "calc_id": src_id,
+            "param_internal": f"[{pid}]",
+            "aggregate": True,
+            "pure_param_bool": True,
+        }
+    return flag_measures, filter_bindings
+
+
 _FILTER_TABLE_RE = re.compile(r"\bFILTER\(\s*'((?:[^']|'')+)'\s*,")
 _DIRECT_TABLE_REF_RE = re.compile(
     r"(?:'((?:[^']|'')+)'\[|\b(?:SUMX|AVERAGEX|MINX|MAXX|COUNTX|MEDIANX)\(\s*'((?:[^']|'')+)'\s*,)"
@@ -1764,6 +1857,37 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
     scalar_measure_refs = {}
     _PURE_PARAM_CALC_RE = re.compile(r"^\s*\[Parameters?\]\.\[[^\]]+\]\s*$", re.IGNORECASE)
 
+    def _is_table_scoped_lod_formula(formula):
+        """True iff the whole Tableau formula is a single 0-dimension table-scoped LOD
+        (``{ FIXED : ... }`` or ``{ AGG(...) }``). Under Tableau's LOD replication rule, a
+        0-dimension LOD is unconditionally coarser than or equal to every view grain, so
+        outer ``SUM``/``AVG``/``MIN``/``MAX``/``MEDIAN`` all replicate the exact same scalar."""
+        s = re.sub(r"//[^\n]*", "", formula or "").strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            return False
+        depth, in_str, quote = 0, False, None
+        for idx, ch in enumerate(s):
+            if in_str:
+                if ch == quote:
+                    in_str = False
+                continue
+            if ch in ("'", '"'):
+                in_str, quote = True, ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    return False
+        if depth != 0:
+            return False
+        inner = s[1:-1].strip()
+        if re.match(r"^FIXED\s*:", inner, re.IGNORECASE):
+            return True
+        if re.match(r"^(?:FIXED|INCLUDE|EXCLUDE)\b", inner, re.IGNORECASE):
+            return False
+        return bool(inner)
+
     def translate(calc):
         dax, reason, used, dtype = translate_tableau_calc_to_dax_typed(
             calc.get("formula", ""), _arc(calc), param_resolver=param_resolver,
@@ -1796,7 +1920,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 tid = calc.get("internal_name")
                 if tid:
                     measure_refs[str(tid).strip().lower()] = entry
-                if _PURE_PARAM_CALC_RE.fullmatch(calc.get("formula") or ""):
+                if (_PURE_PARAM_CALC_RE.fullmatch(calc.get("formula") or "")
+                        or _is_table_scoped_lod_formula(calc.get("formula") or "")):
                     scalar_measure_refs[cname.strip().lower()] = entry
                     if tid:
                         scalar_measure_refs[str(tid).strip().lower()] = entry
@@ -5761,6 +5886,18 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         skip_lower=_row_flag_sources, resolve_for=_raw_scoped_resolver)
     flag_measures.extend(_agg_flags)
     for _tok, _spec in _agg_bindings.items():
+        filter_bindings.setdefault(_tok, _spec)
+    _sel_skip = set(_row_flag_sources)
+    for _fm in _agg_flags:
+        for _k in (_fm.get("source_calc_name"), _fm.get("source_calc_id")):
+            if _k:
+                _sel_skip.add(_k)
+    _sel_flags, _sel_bindings = _param_sheet_selector_flags(
+        all_calcs, param_resolver,
+        reserved_names=reserved | {(fm.get("measure") or "").lower() for fm in flag_measures},
+        skip_lower=_sel_skip)
+    flag_measures.extend(_sel_flags)
+    for _tok, _spec in _sel_bindings.items():
         filter_bindings.setdefault(_tok, _spec)
     flag_source_names = set()
     for _fm in flag_measures:

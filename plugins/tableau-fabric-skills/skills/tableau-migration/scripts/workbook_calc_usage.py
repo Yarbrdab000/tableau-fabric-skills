@@ -188,6 +188,31 @@ def keeps_only_true(spec):
     return member.get("function") == "member" and (member.get("member") or "").strip().lower() == "true"
 
 
+def keeps_only_false(spec):
+    """Recognize an explicit single-member Boolean FALSE keep (either ``member='false'`` or
+    ``<groupfilter function='except'><level-members/><member member='true'/></groupfilter>``)."""
+    groups = _children_local(spec, "groupfilter")
+    if len(groups) != 1:
+        return False
+    node = groups[0]
+    fn = (node.get("function") or "").strip().lower()
+    if fn == "except":
+        sub = _children_local(node, "groupfilter")
+        if len(sub) == 2:
+            fns = [(s.get("function") or "").strip().lower() for s in sub]
+            if fns == ["level-members", "member"] and (sub[1].get("member") or "").strip().lower() == "true":
+                return True
+        return False
+    if fn == "union":
+        attrs = {_local(key): value for key, value in node.attrib.items()}
+        sub = _children_local(node, "groupfilter")
+        if len(sub) != 1 or (attrs.get("op") != "manual"
+                              and attrs.get("ui-enumeration") != "inclusive"):
+            return False
+        node = sub[0]
+    return (node.get("function") or "").strip().lower() == "member" and (node.get("member") or "").strip().lower() == "false"
+
+
 def related_fixed_lod_usage(root, datasource, calc_id, row_filter_field_references):
     """Return worksheet filter-order and rollup evidence for a relationship-backed FIXED."""
     sources = [d for ds in _children_local(root, "datasources")

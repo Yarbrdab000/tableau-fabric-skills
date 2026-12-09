@@ -551,6 +551,8 @@ class _Parser:
         self.pos = 0
         self.resolver = resolver
         self.tables_used = tables_used
+        self.cols_used = set()
+        self.non_idempotent_agg = False
         self.mode = mode          # "measure" (default) or "column" (row-level)
         self.null_safe_comparisons = bool(null_safe_comparisons)
         self.nullable_columns = {
@@ -1061,6 +1063,7 @@ class _Parser:
                     ref = self.measure_refs.get((v or "").strip().lower())
                     if ref is not None:
                         self._next()
+                        self.non_idempotent_agg = True
                         ref_name, ref_dtype = ref
                         return (f"[{ref_name.replace(']', ']]')}]", ref_dtype)
             raise _CalcError(f"unsupported function {v}")
@@ -1070,6 +1073,7 @@ class _Parser:
             ref = self.measure_refs.get((v or "").strip().lower())
             if ref is not None:
                 self._next()  # consume the field token
+                self.non_idempotent_agg = True
                 # Cross-calc reference: another calc became a named measure -> reference it by
                 # name (DAX measures are referenced bare, no table qualifier). Carry the
                 # referenced measure's real dtype so the enclosing expression's type checks
@@ -1295,6 +1299,8 @@ class _Parser:
         name = self._next()[1].upper()
         if name not in _AGG_MAP:
             raise _CalcError(f"unsupported function {name}")
+        if name not in ("MIN", "MAX"):
+            self.non_idempotent_agg = True
         self._expect_op("(")
         if self._peek() == ("op", "{"):
             node = self._fixed_lod_reagg(name)
@@ -1406,23 +1412,48 @@ class _Parser:
         return self._agg_iterator(name)
 
     def _in_row_context(self, parse_fn):
-        # Run *parse_fn* in ROW (column) context, isolating the tables it references so the
-        # caller can infer a single iteration table. The instance's table set is swapped for a
-        # fresh one during the sub-parse, then merged back into the shared set. Returns
-        # (node, tables_touched). Aggregations and LOD braces are illegal in column mode, so a
-        # nested aggregate inside the expression argument falls back cleanly.
+        # Run *parse_fn* in ROW (column) context, isolating the tables and columns it references so
+        # the caller can infer a single iteration table (or, for idempotent 2-table MIN/MAX, build a
+        # GENERATE domain over the exact referenced columns). The instance's table/column sets are
+        # swapped for fresh ones during the sub-parse, then merged back. Aggregations and LOD braces
+        # are illegal in column mode, so a nested aggregate inside the expression argument falls back
+        # cleanly.
         saved_mode = self.mode
         saved_tables = self.tables_used
+        saved_cols = self.cols_used
         inner_tables = set()
+        inner_cols = set()
         self.mode = "column"
         self.tables_used = inner_tables
+        self.cols_used = inner_cols
         try:
             node = parse_fn()
         finally:
             self.mode = saved_mode
             self.tables_used = saved_tables
+            self.cols_used = saved_cols
         self.tables_used |= inner_tables
+        self.cols_used |= inner_cols
+        self._last_row_cols = inner_cols
         return node, inner_tables
+
+    def _tables_connected(self, t1, t2):
+        """True when ``t1`` and ``t2`` lie in the same undirected connected component of
+        ``self.related_tables`` (excluding conformed hubs only as transit nodes when a direct entity
+        path exists; fail-closed when ``related_tables`` is empty)."""
+        if not self.related_tables or t1 == t2:
+            return bool(t1 == t2)
+        seen = {t1}
+        queue = [t1]
+        while queue:
+            cur = queue.pop(0)
+            for nb, _c1, _c2 in (self.related_tables.get(cur) or ()):
+                if nb == t2:
+                    return True
+                if nb not in seen and nb not in self.conformed_hubs:
+                    seen.add(nb)
+                    queue.append(nb)
+        return False
 
     def _agg_iterator(self, name):
         # AGG(<row expression>) -> AGGX('T', <expr>). The argument is parsed at row level so a
@@ -1435,15 +1466,30 @@ class _Parser:
         if name not in _AGG_X:
             raise _CalcError(f"{name} does not support an expression argument")
         inner, inner_tables = self._in_row_context(self._expr)
+        inner_cols = getattr(self, "_last_row_cols", set())
         self._expect_op(")")
+        if name in ("SUM", "AVG", "MEDIAN") and inner[1] != "number":
+            raise _CalcError(f"{name}(expr) requires a numeric expression")
+        if name in ("MIN", "MAX") and inner[1] not in ("number", "date", "text"):
+            raise _CalcError(f"{name}(expr) requires a numeric/date/text expression")
+        if len(inner_tables) == 2 and name in ("MIN", "MAX"):
+            t1, t2 = sorted(inner_tables)
+            if self._tables_connected(t1, t2):
+                c1 = sorted({c for t, c in inner_cols if t == t1})
+                c2 = sorted({c for t, c in inner_cols if t == t2})
+                if c1 and c2:
+                    def _dom(tbl, cols):
+                        tq = _dax_table(tbl)
+                        if len(cols) == 1:
+                            return f"VALUES({tq}{_dax_col(cols[0])})"
+                        col_args = ", ".join(f"{tq}{_dax_col(c)}" for c in cols)
+                        return f"SUMMARIZE({tq}, {col_args})"
+                    gen = f"GENERATE({_dom(t1, c1)}, CALCULATETABLE({_dom(t2, c2)}))"
+                    return (f"{_AGG_X[name]}({gen}, {inner[0]})", inner[1])
         if len(inner_tables) != 1:
             raise _CalcError(f"{name}(expr) must reference exactly one table")
         table = next(iter(inner_tables))
-        if name in ("SUM", "AVG", "MEDIAN") and inner[1] != "number":
-            raise _CalcError(f"{name}(expr) requires a numeric expression")
-        if name in ("MIN", "MAX") and inner[1] not in ("number", "date"):
-            raise _CalcError(f"{name}(expr) requires a numeric/date expression")
-        out_dtype = "date" if (name in ("MIN", "MAX") and inner[1] == "date") else "number"
+        out_dtype = inner[1] if name in ("MIN", "MAX") else "number"
         return (f"{_AGG_X[name]}({_dax_table(table)}, {inner[0]})", out_dtype)
 
     def _countd_if(self):
@@ -1869,6 +1915,7 @@ class _Parser:
                 dtype,
             )
         self.tables_used.add(table)
+        self.cols_used.add((table, col))
         return (f"{_dax_table(table)}{_dax_col(col)}", dtype)
 
     def _try_inline_calc(self, cap):
@@ -2265,6 +2312,7 @@ class _Parser:
         raise _CalcError(f"unsupported DATETRUNC part {part!r}")
 
     def _lod_core(self):
+        self.non_idempotent_agg = True
         # Parse an LOD body. Returns (kind, table, [clean_cols], inner_node, xgrain) where kind is one of
         # "FIXED" / "INCLUDE" / "EXCLUDE" and xgrain is None EXCEPT for a deferred cross-table FIXED LOD
         # in column mode, where it is a list of (kind, table, col) grain triples ("local"/"related") the
@@ -2851,17 +2899,25 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
     if not toks:
         return None, "empty formula", tables_used, None
     try:
-        dax, dtype = _Parser(
+        parser = _Parser(
             toks, resolver, tables_used, param_resolver=param_resolver,
             measure_refs=measure_refs, known_tables=known_tables,
             inline_calcs=inline_calcs, related_tables=related_tables,
             conformed_hubs=conformed_hubs, nullable_measures=nullable_measures,
             scalar_measure_refs=scalar_measure_refs,
-            nullable_columns=nullable_columns).parse()
-        # Single-table only: terms spanning >1 table fall back (a relationship path
-        # does not guarantee the DAX filter context reproduces Tableau's result).
+            nullable_columns=nullable_columns)
+        dax, dtype = parser.parse()
+        # Single-table only for multiplicity-sensitive aggregations (SUM/AVG/COUNT/COUNTD/LOD).
+        # Pure idempotent MIN/MAX measures spanning connected model tables (via related_tables)
+        # are mathematically invariant to join fan-out and evaluate faithfully in DAX.
         if len(tables_used) > 1:
-            return None, "cross-table terms (fields span multiple tables)", tables_used, None
+            if not (
+                not parser.non_idempotent_agg
+                and related_tables
+                and all(parser._tables_connected(a, b)
+                        for a in tables_used for b in tables_used if a < b)
+            ):
+                return None, "cross-table terms (fields span multiple tables)", tables_used, None
         leak = validate_dax(dax)
         if leak:
             return None, f"emit guardrail: {leak}", tables_used, None

@@ -3798,6 +3798,49 @@ def test_bare_include_lod_and_param_disagg_row_measure_translate_in_measures_par
     assert "SUMX('Orders', IF(EXACT('Orders'[Region], [Region Param Value]), 'Orders'[Sales]))" == by_name["Region Sales"]["dax"]
 
 
+def test_2409_table_scoped_lod_collapses_under_outer_sum_and_dim_lod_still_refuses():
+    fields = {
+        "Sales": ("Orders", "Sales", "double"),
+        "Month": ("Orders", "Order_Month", "dateTime"),
+        "Region": ("Orders", "Region", "string"),
+    }
+    calcs = [
+        {"name": "Avg Monthly LOD", "internal_name": "Calc_TableLOD",
+         "formula": "{ FIXED : AVG({ FIXED [Month] : SUM([Sales]) }) }"},
+        {"name": "Above Avg LOD", "internal_name": "Calc_Above",
+         "formula": "SUM([Sales]) > SUM([Calc_TableLOD])"},
+        {"name": "Regional LOD", "internal_name": "Calc_RegLOD",
+         "formula": "{ FIXED [Region] : SUM([Sales]) }"},
+        {"name": "Bad Reagg Dim LOD", "internal_name": "Calc_Bad",
+         "formula": "SUM([Sales]) > SUM([Calc_RegLOD])"},
+    ]
+    _tmdl, rep, _ = am._measures_part(calcs, fields.get, known_tables={"Orders"})
+    by_name = {r["measure"]: r for r in rep}
+    assert by_name["Avg Monthly LOD"]["status"] == "translated"
+    assert by_name["Above Avg LOD"]["status"] == "translated"
+    assert by_name["Above Avg LOD"]["dax"] == "SUM('Orders'[Sales]) > [Avg Monthly LOD]"
+    # 1+-dim FIXED LOD is NOT a universal scalar -> SUM([Calc_RegLOD]) stays fail-closed.
+    assert by_name["Regional LOD"]["status"] == "translated"
+    assert by_name["Bad Reagg Dim LOD"]["status"] != "translated"
+
+
+def test_2409_pure_param_boolean_selector_emits_1_0_flag_measure():
+    pres = lambda n: ("[Choose Chart Type Value]", "text") if "3" in (n or "") else None
+    calcs = [
+        {"name": "Show Chart Type", "internal_name": "Calculation_5731007105138888",
+         "role": "dimension", "formula": '[Parameters].[Parameter 3] = "Map"'},
+        # Numeric comparison stays ignored by _param_sheet_selector_flags (fail-closed).
+        {"name": "Numeric Gate", "internal_name": "Calculation_num",
+         "role": "dimension", "formula": "[Parameters].[Parameter 1] > 5"},
+    ]
+    fms, fbs = am._param_sheet_selector_flags(calcs, pres)
+    assert len(fms) == 1 and fms[0]["measure"] == "Show Chart Type"
+    assert fms[0]["dax"] == 'IF(EXACT([Choose Chart Type Value], "Map"), 1, 0)'
+    assert fbs["Show Chart Type"]["pure_param_bool"] is True
+    assert "row_filter" not in fbs["Show Chart Type"]
+
+
+
 
 
 

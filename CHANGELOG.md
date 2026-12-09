@@ -14,6 +14,27 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.408.0` -> `2.409.0`): calc coverage push (`11 -> 8` stubs, `30/34` workbooks at `0` stubs) — table-scoped LOD scalar collapse, connected 2-table idempotent `MIN`/`MAX`, and pure-parameter boolean sheet-selector flags.**
+  Register translated 0-dimension table-scoped LOD measures (`{ FIXED : ... }` / `{ AGG(...) }`)
+  into `scalar_measure_refs` (`assemble_model._measures_part`), matching Tableau's documented LOD
+  replication law that a 0-dim LOD replicates identically under any outer `SUM`/`AVG`/`MIN`/`MAX`/
+  `MEDIAN` while keeping 1+-dim FIXED LODs fail-closed (`0074_control_chart` `Above Avg? LOD` now
+  translates to `SUM('Orders$'[Sales]) > [Avg. Sales by Month LOD]`, `1 -> 0` stubs). Allow
+  `MIN`/`MAX` expression iterators in `calc_to_dax._agg_iterator` to accept `"text"` expressions
+  and connected 2-table expressions via `GENERATE(VALUES/SUMMARIZE, CALCULATETABLE(VALUES/SUMMARIZE))`
+  (relaxing the outer `_translate_measure_toks` single-table guard strictly for pure idempotent
+  `MIN`/`MAX` measures whose tables are connected in `related_tables`, while keeping cross-table
+  `SUM`/`AVG`/`COUNT`/`COUNTD`/LODs fail-closed — translating `0088` `Tooltip for Client Mix` and
+  live-verified on Analysis Services).   Route 0-table string-equality parameter sheet-selector calcs (e.g.
+  `[Parameters].[Parameter 3] = "Map"`) through a dedicated `assemble_model._param_sheet_selector_flags`
+  helper as explicit `IF(EXACT([<Param> Value], "..."), 1, 0)` flag measures paired with
+  `workbook_calc_usage.keeps_only_false` and per-worksheet `visual_values` (`1L` for `member='true'`,
+  `0L` for `member='false'` or `<except><level-members/><member member='true'/></except>`),
+  clearing `0061_chart_selector` (`1 -> 0` stubs) and wiring interactive sheet-selector switching
+  while keeping numeric parameter predicates strictly disjoint. Verified across all 34 pinned
+  corpus workbooks (`298/306` = `97.4%`, `8` stubs, `0` openability or `pbir_lint` regressions),
+  live ADOMD DAX, and `powerbi-report-author validate`.
+
 - **`tableau-migration` (skill `2.407.0` -> `2.408.0`): WCAG threshold heatmap `fontColor` DAX measures, restored legends for axis-promoted `Series` dimensions, and single-token dynamic label cards.**
   Replace continuous 3-stop `fontColor` FillRules on dark sequential `pivotTable` / `tableEx`
   heatmaps (which interpolated mid-high values like `84` through low-contrast mid-gray on magenta)

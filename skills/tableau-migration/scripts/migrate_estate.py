@@ -62,7 +62,7 @@ try:  # works whether imported as a package or run with scripts/ on sys.path
     from .workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from .workbook_calc_usage import (
         workbook_calc_usage, related_fixed_lod_usage, qualified_worksheet_filters, keeps_only_true,
-        _worksheet_views,
+        keeps_only_false, _worksheet_views,
     )
     from .calc_to_dax import related_fixed_lod_shape, row_filter_field_references
     from .tmdl_generate import tableau_measure_format_to_pbi
@@ -80,7 +80,7 @@ except ImportError:
     from workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from workbook_calc_usage import (
         workbook_calc_usage, related_fixed_lod_usage, qualified_worksheet_filters, keeps_only_true,
-        _worksheet_views,
+        keeps_only_false, _worksheet_views,
     )
     from calc_to_dax import related_fixed_lod_shape, row_filter_field_references
     from tmdl_generate import tableau_measure_format_to_pbi
@@ -4009,8 +4009,9 @@ def _scope_flag_visuals(twb_text, res_report):
     if not isinstance(fb, dict) or not fb:
         return
     specs = [spec for spec in fb.values() if isinstance(spec, dict)]
-    legacy = [spec for spec in specs if not spec.get("source_datasource")]
-    scoped = [spec for spec in specs if spec.get("source_datasource")]
+    pure_bools = [spec for spec in specs if spec.get("pure_param_bool")]
+    legacy = [spec for spec in specs if not spec.get("source_datasource") and not spec.get("pure_param_bool")]
+    scoped = [spec for spec in specs if spec.get("source_datasource") and not spec.get("pure_param_bool")]
     if legacy:
         try:
             calc_usage = (workbook_calc_usage(twb_text) or {}).get("calcs") or {}
@@ -4020,20 +4021,22 @@ def _scope_flag_visuals(twb_text, res_report):
             entry = calc_usage.get(spec.get("calc_id"))
             if isinstance(entry, dict) and entry.get("worksheets"):
                 spec["visuals"] = list(entry["worksheets"])
-    if not scoped:
+    if not scoped and not pure_bools:
         return
-    for spec in scoped:
+    for spec in scoped + pure_bools:
         spec["visuals"] = []
     try:
         root = ET.fromstring((twb_text or "").lstrip("\ufeff"))
     except ET.ParseError:
         return  # Empty scope is disclosed by the report emitter as unapplied.
     raw_by_label = {}
+    all_raw_ds = set()
     for ds_group in root:
         if _local(ds_group.tag) == "datasources":
             for ds in ds_group:
                 raw = ds.get("name")
                 if raw:
+                    all_raw_ds.add(raw)
                     raw_by_label.setdefault(ds.get("caption") or raw, set()).add(raw)
     views = list(_worksheet_views(root))
     for spec in scoped:
@@ -4046,6 +4049,27 @@ def _scope_flag_visuals(twb_text, res_report):
             for cid, filt in qualified_worksheet_filters(ws, view, raw)
             if cid == spec.get("calc_id") and keeps_only_true(filt)
         })
+    for spec in pure_bools:
+        if spec.get("source_datasource"):
+            raw_candidates = raw_by_label.get(spec["source_datasource"], set())
+        else:
+            raw_candidates = all_raw_ds
+        vis_vals = {}
+        for ws, view, _ in views:
+            wname = ws.get("name")
+            if not wname:
+                continue
+            for raw in raw_candidates:
+                for cid, filt in qualified_worksheet_filters(ws, view, raw):
+                    if cid != spec.get("calc_id"):
+                        continue
+                    if keeps_only_true(filt):
+                        vis_vals[wname] = 1
+                    elif keeps_only_false(filt):
+                        vis_vals[wname] = 0
+        if vis_vals:
+            spec["visuals"] = sorted(vis_vals)
+            spec["visual_values"] = vis_vals
 
 
 def _param_binding_from_model(res_report):
@@ -4149,6 +4173,8 @@ def _param_binding_from_model(res_report):
         }
         if spec.get("source_caption"):
             flags[token]["source_caption"] = spec["source_caption"]
+        if isinstance(spec.get("visual_values"), dict) and spec["visual_values"]:
+            flags[token]["visual_values"] = dict(spec["visual_values"])
 
     if not slicers and not flags and not values:
         return None

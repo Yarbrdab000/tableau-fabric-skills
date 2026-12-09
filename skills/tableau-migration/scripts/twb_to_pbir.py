@@ -7587,8 +7587,11 @@ def _resolve_visual_flags(param_binding, ws_by_name, warnings):
                     f"count does not)"))
                 continue
             name = _sanitize(f"flag-{ws_name}-{token}")
+            ws_val = (spec.get("visual_values") or {}).get(ws_name)
+            ws_lit = (_semantic_numeric_literal(str(ws_val))
+                      if ws_val is not None else literal) or literal
             by_ws.setdefault(ws_name, []).append(
-                _flag_filter_container(entity, measure, literal, name))
+                _flag_filter_container(entity, measure, ws_lit, name))
             resolved.append((ws_name, source_caption))
     if resolved:
         _drop_resolved_flag_warnings(warnings, resolved)

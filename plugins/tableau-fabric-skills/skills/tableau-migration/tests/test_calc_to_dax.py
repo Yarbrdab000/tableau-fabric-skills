@@ -3098,5 +3098,49 @@ def test_unbracketed_field_and_attr_exclude_lod_and_1hop_related_fixed_countd():
     assert "DISTINCTCOUNTNOBLANK('Assessment'[Id])" in rdax and "TREATAS({__key}, 'Assessment'[ClientId])" in rdax
 
 
+def test_2409_min_max_text_and_two_table_connected_generate_with_fail_closed_guards():
+    fields = {
+        "First": ("Contact", "FirstName", "string"),
+        "Last": ("Contact", "LastName", "string"),
+        "Program A": ("ProgramA", "Name", "string"),
+        "Program B": ("ProgramB", "Name", "string"),
+        "Amount A": ("ProgramA", "Amount", "double"),
+        "Amount B": ("ProgramB", "Amount", "double"),
+    }
+    connected = {
+        "ProgramA": [("Bridge", "Id", "ProgAId")],
+        "Bridge": [("ProgramA", "ProgAId", "Id"), ("ProgramB", "ProgBId", "Id")],
+        "ProgramB": [("Bridge", "Id", "ProgBId")],
+    }
+    # 1. Single-table MIN(text expr) succeeds via MINX.
+    d1, r1, _, dt1 = translate_tableau_calc_to_dax_typed(
+        'MIN([First] + " " + [Last])', fields.get)
+    assert r1 == "ok" and dt1 == "text" and d1.startswith("MINX('Contact', ")
+
+    # 2. Connected 2-table idempotent MIN/MAX measure (Tooltip for Client Mix shape).
+    formula = (
+        'IF MIN([Program A]) = MIN([Program B]) THEN " enrolled in " + MIN([Program A]) '
+        'ELSE " enrolled in " + MIN([Program A] + " and " + [Program B]) END'
+    )
+    d2, r2, t2, dt2 = translate_tableau_calc_to_dax_typed(
+        formula, fields.get, related_tables=connected)
+    assert r2 == "ok" and dt2 == "text" and t2 == {"ProgramA", "ProgramB"}
+    assert "MINX(GENERATE(VALUES('ProgramA'[Name]), CALCULATETABLE(VALUES('ProgramB'[Name])))," in d2
+
+    # 3. Fail-closed negative controls:
+    #    (a) Disconnected tables -> refused even for MIN.
+    d_disc, r_disc, _, _ = translate_tableau_calc_to_dax_typed(formula, fields.get, related_tables={})
+    assert d_disc is None and "exactly one table" in r_disc
+    #    (b) Non-idempotent SUM across 2 connected tables -> still refused.
+    d_sum, r_sum, _, _ = translate_tableau_calc_to_dax_typed(
+        "SUM([Amount A] + [Amount B])", fields.get, related_tables=connected)
+    assert d_sum is None and "exactly one table" in r_sum
+    #    (c) Mixed SUM(T1) + MIN(T2) across 2 connected tables -> still refused.
+    d_mix, r_mix, _, _ = translate_tableau_calc_to_dax_typed(
+        "SUM([Amount A]) + MIN([Amount B])", fields.get, related_tables=connected)
+    assert d_mix is None and "cross-table terms" in r_mix
+
+
+
 
 

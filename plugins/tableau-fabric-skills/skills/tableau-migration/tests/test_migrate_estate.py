@@ -5762,6 +5762,50 @@ def test_apply_dynamic_title_measures_binds_single_token_data_label_card():
     assert '__v & " per Client"' in out_m["definition/tables/_Measures.tmdl"]
 
 
+def test_2409_pure_param_bool_scopes_true_to_1_and_except_true_to_0():
+    import twb_to_pbir as ttp
+
+    xml = """<workbook><datasources>
+      <datasource name='ds1' caption='Orders'/>
+    </datasources><worksheets>
+      <worksheet name='Map'><table><view>
+        <datasource-dependencies datasource='ds1'>
+          <column-instance name='[none:Calc_Show:nk]' column='[Calc_Show]'/>
+        </datasource-dependencies>
+        <filter class='categorical' column='[ds1].[none:Calc_Show:nk]'>
+          <groupfilter function='member' member='true'/>
+        </filter>
+      </view></table></worksheet>
+      <worksheet name='Challenge'><table><view>
+        <datasource-dependencies datasource='ds1'>
+          <column-instance name='[none:Calc_Show:nk]' column='[Calc_Show]'/>
+        </datasource-dependencies>
+        <filter class='categorical' column='[ds1].[none:Calc_Show:nk]'>
+          <groupfilter function='except'>
+            <groupfilter function='level-members' level='[none:Calc_Show:nk]'/>
+            <groupfilter function='member' level='[none:Calc_Show:nk]' member='true'/>
+          </groupfilter>
+        </filter>
+      </view></table></worksheet>
+    </worksheets></workbook>"""
+    rr = {"filter_bindings": {"Show Chart Type": {
+        "model_table": "_Measures", "measure_name": "Show Chart Type Flag",
+        "status": "translated", "predicate": {"op": "==", "value": 1}, "value": 1,
+        "calc_id": "Calc_Show", "pure_param_bool": True,
+    }}}
+    me._scope_flag_visuals(xml, rr)
+    assert rr["filter_bindings"]["Show Chart Type"]["visual_values"] == {"Map": 1, "Challenge": 0}
+    pb = me._param_binding_from_model(rr)
+    assert pb["flags"]["Show Chart Type"]["visual_values"] == {"Map": 1, "Challenge": 0}
+
+    warnings = []
+    by_ws = ttp._resolve_visual_flags(pb, {"Map": {}, "Challenge": {}}, warnings)
+    map_lit = by_ws["Map"][0]["filter"]["Where"][0]["Condition"]["Comparison"]["Right"]["Literal"]["Value"]
+    ch_lit = by_ws["Challenge"][0]["filter"]["Where"][0]["Condition"]["Comparison"]["Right"]["Literal"]["Value"]
+    assert map_lit == "1L" and ch_lit == "0L"
+
+
+
 
 
 
