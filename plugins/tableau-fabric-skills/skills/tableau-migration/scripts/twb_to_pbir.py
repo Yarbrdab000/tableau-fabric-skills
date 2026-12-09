@@ -7593,13 +7593,15 @@ def _resolve_visual_flags(param_binding, ws_by_name, warnings):
             by_ws.setdefault(ws_name, []).append(
                 _flag_filter_container(entity, measure, ws_lit, name))
             resolved.append((ws_name, source_caption))
+            if token and token != source_caption:
+                resolved.append((ws_name, token))
     if resolved:
         _drop_resolved_flag_warnings(warnings, resolved)
     return by_ws
 
 
 def _drop_resolved_flag_warnings(warnings, resolved):
-    """Drop the now-obsolete parse-time "aggregate/measure filter on '<token>'" warnings for the
+    """Drop the now-obsolete parse-time filter and caption-fallback warnings for the
     ``(worksheet, token)`` pairs a model keep-flag rebuilt. Mutates ``warnings`` in place; every other
     warning is preserved (this only ever REMOVES an advisory the model superseded)."""
     obsolete = set(resolved)
@@ -7611,7 +7613,8 @@ def _drop_resolved_flag_warnings(warnings, resolved):
             for ws_name, token in obsolete:
                 if (w.get("name") == ws_name
                         and (f"aggregate/measure filter on '{token}'" in reason
-                             or f"table-calc filter on '{token}'" in reason)):
+                             or f"table-calc filter on '{token}'" in reason
+                             or f"field '{token}' bound by caption fallback" in reason)):
                     drop = True
                     break
         if not drop:
@@ -8201,11 +8204,24 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
             for _m in re.finditer(r'<Sheet\s+name="([^"]+)"', _run.text):
                 viz_in_tooltip_sheets.add(_m.group(1))
 
+    translated_measure_keys = set()
+    for _mk, _mv in (_measure_binding_entries(measure_binding) or {}).items():
+        if not isinstance(_mv, dict):
+            continue
+        if (_mv.get("status") or "").strip().lower() in ("translated", "assisted-approved"):
+            _k = str(_mk or "").strip().strip("[]").lower()
+            if _k:
+                translated_measure_keys.add(_k)
+            _mn = str(_mv.get("measure_name") or "").strip().lower()
+            if _mn:
+                translated_measure_keys.add(_mn)
+
     return {"worksheets": worksheets, "dashboards": dashboards,
             "sheet_swaps": sheet_swaps, "parameter_controls": parameter_controls,
             "worksheet_parameter_controls": worksheet_parameter_controls,
             "visual_flags": visual_flags, "parameter_values": parameter_values,
             "viz_in_tooltip_sheets": sorted(viz_in_tooltip_sheets),
+            "translated_measure_keys": sorted(translated_measure_keys),
             "warnings": warnings}
 
 
@@ -11224,7 +11240,7 @@ def _axis_value_field_names(ws):
 
 
 def _apply_formula_table_calc_chain(ws, state, chain_index, model_table, field_map, warnings,
-                                    param_values=None):
+                                    param_values=None, translated_measure_keys=None):
     """Rebuild a **nested** formula table-calc chain (a calc field that references another calc field)
     as nested Power BI Visual Calculations. Returns ``(handled, vc_fact_or_None)``.
 
@@ -11256,7 +11272,7 @@ def _apply_formula_table_calc_chain(ws, state, chain_index, model_table, field_m
     for usage in usages:
         handled, fact = _apply_one_formula_table_calc(
             ws, state, usage, value_key, model_table, field_map, warnings, param_values,
-            axis=axis)
+            axis=axis, translated_measure_keys=translated_measure_keys)
         if handled:
             emitted_facts.append(fact)
         elif fact is not None and review_fact is None:
@@ -11273,7 +11289,7 @@ def _apply_formula_table_calc_chain(ws, state, chain_index, model_table, field_m
 
 
 def _apply_one_formula_table_calc(ws, state, usage, value_key, model_table, field_map, warnings,
-                                  param_values=None, axis="ROWS"):
+                                  param_values=None, axis="ROWS", translated_measure_keys=None):
     """Rebuild ONE formula table-calc usage on ``ws`` as Visual Calculation(s).
 
     Returns ``(handled, fact)`` exactly as :func:`_apply_formula_table_calc_chain` does for a single
@@ -11378,6 +11394,19 @@ def _apply_one_formula_table_calc(ws, state, usage, value_key, model_table, fiel
         return nref
 
     def _review(reason):
+        # If the model already translated this exact formula table calc into a live DAX measure
+        # (recorded in ``measure_binding`` with status translated/assisted-approved), do not emit a
+        # stale "routed to review; emitted with the base value only" warning.
+        if translated_measure_keys:
+            _cand_keys = {
+                str(getattr(usage, "calc_id", "") or "").strip().strip("[]").lower(),
+                str(entry_caption or "").strip().lower(),
+            }
+            _cand_keys.discard("")
+            if _cand_keys & translated_measure_keys:
+                return False, {"kind": "visual_calculation", "worksheet": ws["name"], "role": "value",
+                               "status": "model_measure", "family": "FORMULA_TABLE_CALC",
+                               "entry": entry_caption}
         warnings.append(_warn(
             "worksheet", ws["name"],
             "nested formula table calc routed to review ({0}); the visual is emitted with the "
@@ -16257,6 +16286,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
     # :func:`build_ir`); ``{}`` for any IR built before this key existed, which simply means a
     # parameter operand does not resolve and the rule declines -- the pre-existing behaviour.
     _param_values = ir.get("parameter_values") or {}
+    _translated_measure_keys = set(ir.get("translated_measure_keys") or ())
 
     # Pre-pass: register every referenced-and-packaged dashboard image once, so report.json can list
     # it and each page's image visual can reference it by a stable RegisteredResources item name.
@@ -16447,6 +16477,19 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 if leg is not None:
                     visuals.append(leg)
                     placed.add(ws["name"])
+                    # Clear the parse-time "not supported -> no visual emitted" warning now that
+                    # this legend-only sheet was faithfully emitted as a colored PBIR bullet strip.
+                    for _wlist in (warnings, ir.get("warnings")):
+                        if isinstance(_wlist, list):
+                            _wlist[:] = [
+                                w for w in _wlist
+                                if not (
+                                    isinstance(w, dict)
+                                    and w.get("scope") == "worksheet"
+                                    and w.get("name") == ws["name"]
+                                    and "not supported -> no visual emitted" in (w.get("reason") or "")
+                                )
+                            ]
                     continue
                 # v2-3: a caption-only worksheet (a thin status / refresh / filter-breadcrumb bar
                 # whose only content is its -- often dynamic -- title, no plottable mark) is rebuilt
@@ -16501,7 +16544,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             vname = _sanitize(f"v-{page_name}-{i}-{ws['name']}")
             native_pct = _detect_native_pct_stacked(ws, state, vc_index)
             fchain_handled, fchain_fact = _apply_formula_table_calc_chain(
-                ws, state, chain_index, model_table, field_map, warnings, _param_values)
+                ws, state, chain_index, model_table, field_map, warnings, _param_values,
+                translated_measure_keys=_translated_measure_keys)
             _grouped_series = _is_grouped_series_bar(ws, state, model_table, field_map)
             _custom_kpi = bool((ws.get("custom_label_meta") or {}).get("has_customized_label"))
             if fchain_handled:
@@ -16972,7 +17016,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         vname = _sanitize("v-" + ws["name"])
         native_pct = _detect_native_pct_stacked(ws, state, vc_index)
         fchain_handled, fchain_fact = _apply_formula_table_calc_chain(
-            ws, state, chain_index, model_table, field_map, warnings, _param_values)
+            ws, state, chain_index, model_table, field_map, warnings, _param_values,
+            translated_measure_keys=_translated_measure_keys)
         _grouped_series = _is_grouped_series_bar(ws, state, model_table, field_map)
         if fchain_handled:
             # A nested formula table-calc chain rebuilt as nested Visual Calculations owns the

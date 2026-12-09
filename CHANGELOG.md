@@ -14,6 +14,23 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.409.0` -> `2.410.0`): prune verified stale pre-pass warnings (`visuals_warned` `113 -> 89`, `visuals_rebuilt` `68 -> 92`, zero PBIR byte diffs).**
+  Extend `twb_to_pbir._drop_resolved_flag_warnings` to also clear stale
+  `"field '<token>' bound by caption fallback"` warnings on the exact `(worksheet, token)` pairs
+  where `_resolve_visual_flags` bound a translated model keep-flag (eliminating all `37 -> 0`
+  false-alarm caption-fallback warnings across `0088`, `0134`, and `0061`, while keeping any
+  genuinely unresolved caption-fallback warning untouched). Pass translated `measure_binding` keys
+  (`status in ("translated", "assisted-approved")`, excluding stubs) into
+  `twb_to_pbir._apply_formula_table_calc_chain` so `_apply_one_formula_table_calc` records
+  `status: "model_measure"` instead of emitting a false `"nested formula table calc routed to
+  review; the visual is emitted with the base value only"` warning for formula table calcs already
+  translated as live DAX measures (clearing stale worklist noise across `0070`, `0074`, `0075`,
+  `0076`, `0077`, `0085`, `0088`, `0132`, `0133`). Also clear the parse-time `"not supported ->
+  no visual emitted"` warning for legend-only worksheets rebuilt as PBIR colored bullet-strip
+  textboxes (`_legend_only_textbox_visual`). Verified across all 34 pinned corpus workbooks
+  (`visuals_warned` `113 -> 89`, `0088` `44 -> 26` and worklist items `181 -> 138`, `0074` now
+  `0` stubs + `0` warned visuals, `0` PBIR `.json` byte diffs, `0` openability regressions).
+
 - **`tableau-migration` (skill `2.408.0` -> `2.409.0`): calc coverage push (`11 -> 8` stubs, `30/34` workbooks at `0` stubs) — table-scoped LOD scalar collapse, connected 2-table idempotent `MIN`/`MAX`, and pure-parameter boolean sheet-selector flags.**
   Register translated 0-dimension table-scoped LOD measures (`{ FIXED : ... }` / `{ AGG(...) }`)
   into `scalar_measure_refs` (`assemble_model._measures_part`), matching Tableau's documented LOD

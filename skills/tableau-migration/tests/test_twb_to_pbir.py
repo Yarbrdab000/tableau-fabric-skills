@@ -11651,6 +11651,55 @@ def test_2408_axis_promoted_series_restores_compact_top_legend_and_preserves_sin
     assert leg2[0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
 
 
+def test_2410_prune_stale_resolved_flag_and_model_measure_table_calc_warnings():
+    from types import SimpleNamespace
+    from twb_to_pbir import _drop_resolved_flag_warnings, _apply_one_formula_table_calc
+
+    # 1. _drop_resolved_flag_warnings clears caption-fallback warnings ONLY for the resolved
+    #    (worksheet, token) pair while keeping unrelated caption-fallback warnings untouched.
+    warnings = [
+        {"scope": "worksheet", "name": "Clients KPI",
+         "reason": "field 'Date FIlter' bound by caption fallback (no datasource metadata); verify it matches model table/column names"},
+        {"scope": "worksheet", "name": "Clients KPI",
+         "reason": "field 'Unresolved Mystery' bound by caption fallback (no datasource metadata); verify it matches model table/column names"},
+        {"scope": "worksheet", "name": "Other Sheet",
+         "reason": "field 'Date FIlter' bound by caption fallback (no datasource metadata); verify it matches model table/column names"},
+    ]
+    _drop_resolved_flag_warnings(warnings, [("Clients KPI", "Date FIlter")])
+    assert len(warnings) == 2
+    assert all(not (w["name"] == "Clients KPI" and "'Date FIlter'" in w["reason"]) for w in warnings)
+
+    # 2. _apply_one_formula_table_calc does not emit a stale "nested formula table calc routed to
+    #    review" warning when the calc was already translated as a live model measure in
+    #    translated_measure_keys, while still warning when it was NOT translated.
+    usage = SimpleNamespace(
+        caption="Total(Open Intakes)",
+        calc_id="Calculation_total_open",
+        scope_captions={"Calculation_total_open": "Total(Open Intakes)"},
+        scope_formulas={"Calculation_total_open": "TOTAL([Open Intakes])"},
+    )
+    ws = {"name": "Open Intakes", "visual_type": "column", "rows": [], "cols": [], "encodings": {}}
+    state = {"Y": {"projections": [{"nativeQueryRef": "Open Intakes", "queryRef": "_Measures.Open Intakes"}]}}
+
+    w_translated = []
+    handled_t, fact_t = _apply_one_formula_table_calc(
+        ws, state, usage, "Y", None, None, w_translated,
+        translated_measure_keys={"calculation_total_open"})
+    assert handled_t is False
+    assert fact_t["status"] == "model_measure"
+    assert w_translated == []
+
+    # Negative control: stubbed / unmodeled calc still emits the review warning.
+    w_stub = []
+    handled_s, fact_s = _apply_one_formula_table_calc(
+        ws, state, usage, "Y", None, None, w_stub,
+        translated_measure_keys=set())
+    assert handled_s is False
+    assert fact_s["status"] == "review"
+    assert len(w_stub) == 1 and "nested formula table calc routed to review" in w_stub[0]["reason"]
+
+
+
 
 
 
