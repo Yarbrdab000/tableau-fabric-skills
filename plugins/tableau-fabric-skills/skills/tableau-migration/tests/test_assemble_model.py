@@ -4038,27 +4038,41 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     assert "-- user's metric" not in _tmdl2
     assert "/* manager's selection */" not in _tmdl2
 
-    # 2c. Measure references inside comments must NOT contaminate transitive lineage.
+    # 2c. Measure references inside comments must NOT contaminate transitive lineage, while
+    #     keyword-preceded ``RETURN [Base]`` IS recognized as a bare measure reference.
     m_calcs3 = [
         {"name": "Fact2Only", "internal_name": "C_f2", "formula": "UNKNOWN_F2()"},
         {"name": "CommentedF1", "internal_name": "C_cf1", "formula": "UNKNOWN_CF1()"},
+        {"name": "VarReturnF1", "internal_name": "C_vrf1", "formula": "UNKNOWN_VRF1()"},
         {"name": "WinCleanF1", "internal_name": "C_wcf1", "formula": "WINDOW_SUM([CommentedF1])"},
+        {"name": "WinVarBad", "internal_name": "C_wvb", "formula": "WINDOW_SUM([VarReturnF1])"},
     ]
-    tc_usages3 = [TableCalcUsage(
-        worksheet="S3", instance="usr:C_wcf1:qk", column="C_wcf1", caption="WinCleanF1",
-        kind="field", formula="WINDOW_SUM([CommentedF1])", ordering_type="Field",
-        ordering_fields=("DimName",), rows=(Pill("none:DimName:nk", "DimName", "None"),),
-        cols=(),
-    )]
+    tc_usages3 = [
+        TableCalcUsage(
+            worksheet="S3", instance="usr:C_wcf1:qk", column="C_wcf1", caption="WinCleanF1",
+            kind="field", formula="WINDOW_SUM([CommentedF1])", ordering_type="Field",
+            ordering_fields=("DimName",), rows=(Pill("none:DimName:nk", "DimName", "None"),),
+            cols=(),
+        ),
+        TableCalcUsage(
+            worksheet="S4", instance="usr:C_wvb:qk", column="C_wvb", caption="WinVarBad",
+            kind="field", formula="WINDOW_SUM([VarReturnF1])", ordering_type="Field",
+            ordering_fields=("OtherKey",), rows=(Pill("none:OtherKey:nk", "OtherKey", "None"),),
+            cols=(),
+        ),
+    ]
     _tmdl3, mrep3, _ = am._measures_part(
         m_calcs3, f_res_q, known_tables={"Fact1", "Fact2", "Dim"},
         approved_calc_dax={
             "Fact2Only": "SUM('Fact2'[OtherKey])",
             "CommentedF1": "/* formerly [Fact2Only] */\nSUM('Fact1'[Value])",
+            "VarReturnF1": "VAR x = 1 RETURN [CommentedF1]",
         },
         table_calc_usages=tc_usages3, filter_graph=fg_q,
     )
-    assert {r["measure"]: r for r in mrep3}["WinCleanF1"]["status"] == "translated"
+    m3 = {r["measure"]: r for r in mrep3}
+    assert m3["WinCleanF1"]["status"] == "translated"
+    assert m3["WinVarBad"]["status"] == "stub"
 
     # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.
     fg_bidi = build_filter_propagation_graph([

@@ -1658,7 +1658,8 @@ def _dax_bare_measure_refs(dax_str):
             prev_sig = "'"
             continue
         if ch == "[":
-            is_qualified = prev_sig.isalnum() or prev_sig in ("_", "'", "]")
+            prev_ch = clean[i - 1] if i > 0 else ""
+            is_qualified = (prev_ch.isalnum() or prev_ch in ("_", "'", "]") or prev_sig == "'")
             i += 1
             buf = []
             while i < n:

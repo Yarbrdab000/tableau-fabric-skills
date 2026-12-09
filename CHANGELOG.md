@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.418.0` -> `2.419.0`): preserve keyword-preceded bare `[Measure]` lineage (e.g. `VAR ... RETURN [Base]`).**
+  Check immediate adjacency before `[` in `assemble_model._dax_bare_measure_refs` so whitespace-separated
+  DAX keywords like `RETURN [Base]` or `NOT [Flag]` are recognized as bare measure references rather
+  than misclassified as qualified `Table[Column]` references, preserving transitive `measure_tables`
+  lineage for `WINDOW_*` filter-propagation guards.
+
 - **`tableau-migration` (skill `2.417.0` -> `2.418.0`): bracket/comment-aware DAX call splitting, comment-safe single-line approved DAX emission, and comment-free transitive measure lineage.**
   Make `migrate_estate._dax_split_call` bracket- (`[...]`) and comment-aware so running-sum
   measures referencing bracketed names containing parentheses (e.g. `[CY)]`) are recognized cleanly
