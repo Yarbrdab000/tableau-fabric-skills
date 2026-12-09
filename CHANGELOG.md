@@ -14,6 +14,22 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.405.0` -> `2.406.0`): FillRule schema fix + R11 lint gate, single-key trellis sort (restoring Field Parameter + Sort By interactivity), stacked-bar `totals`, post-trim header refit, and single-select parameter slicers.**
+  Route the `pivotTable` dark-heatmap contrasting `fontColor` FillRule through `_gradient_color_stops`
+  so `nullColoringStrategy.strategy` emits `{"Literal": {"Value": "'asZero'"}}` rather than a bare
+  string (which caused Power BI Desktop to stall on "Visuals are loading..." for `Client Program Mix`),
+  and add `pbir_lint._lint_fill_rules` (R11) to mechanically reject malformed FillRule strategy
+  expressions across all emitted reports. Remove the 2.404.0 multi-key secondary sort from
+  `_emit_measure_trellis` so Power BI bar charts keep a valid single-key `sortDefinition` (fixing
+  `Sort By` and `Show by Dimension` Field Parameter interactivity on horizontal trellises), switch
+  stacked-bar total labels from unknown `"totalLabels"` to the valid PBIR `"totals"` object
+  (clearing the lone `PBIR_FORMATTING_OBJECT_UNKNOWN` finding in `powerbi-report-author validate`),
+  re-fit bold single-line header textboxes via `_refit_bold_header_textbox` after slicer-overlap
+  width trimming (`Program Engagement Stage` `12pt -> 10.5pt`), and enforce `singleSelect` /
+  `strictSingleSelect` on categorical/field-parameter dropdown slicers. Verified across all 34
+  corpus workbooks (`0` openability or `pbir_lint` regressions) and live Power BI Desktop across
+  all 5 Salesforce Nonprofit dashboards.
+
 - **`tableau-migration` (skill `2.404.0` -> `2.405.0`): vertical multi-KPI `cardVisual`, matrix grand-total & heatmap contrast fidelity, bounded `_deoverlap_captions`, lipstick per-series labels, narrow header auto-fit, and colored legend strips.**
   Promote dimension-free Measure Names/Values `tableEx` stacks inside narrow/portrait dashboard KPI
   zones (`w < 420` or `h >= 0.65w`) to vertical `cardVisual` (`orientation: '1'`, single-column

@@ -9472,16 +9472,6 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             _e, _q, _n = _field_expression(ws["sort"]["field"], model_table, field_map)
             if not _bind_sort_field(sub_state, _e, _q, _n, ws["visual_type"]):
                 sub_sort = None
-        # Deterministic tie-breaker on horizontal trellises: when categories tie on the primary sort
-        # measure (e.g. multiple rows with 0 Waitlisted Engagements), append Category ASC so every
-        # side-by-side pane orders tied rows identically instead of letting each pane pick its own
-        # engine tie-break.
-        if not stacked and sub_sort and isinstance(sub_sort.get("sort"), list) and sub_sort["sort"]:
-            cat_projs = (sub_state.get("Category") or {}).get("projections") or []
-            if cat_projs and cat_projs[0].get("field"):
-                cat_fld = cat_projs[0]["field"]
-                if not any(s.get("field") == cat_fld for s in sub_sort["sort"]):
-                    sub_sort["sort"].append({"field": cat_fld, "direction": "Ascending"})
         vtype = ("columnChart" if stacked else "barChart") if band_has_series else _pbir_vtype(ws["visual_type"], sub_state)
         vname_k = _sanitize(f"{vname_base}-mt{k}")
         pos = _position(xk, yk, wk, hk, tab=tab)
@@ -9530,9 +9520,8 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             if _series_dps:
                 sub_data_points = _series_dps
             band_labels = [{"properties": {"show": _bool_literal(False)}}]
-            extra["totalLabels"] = [{"properties": {
+            extra["totals"] = [{"properties": {
                 "show": _bool_literal(True),
-                "labelDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
                 "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
             }}]
         else:
@@ -10519,12 +10508,10 @@ def _conditional_format(ws, state, model_table, field_map, warnings):
             if _lum < 0.28 and "linearGradient2" in stops:
                 val_props["fontColor"] = {"solid": {"color": {"expr": {"FillRule": {
                     "Input": driver_expr,
-                    "FillRule": {"linearGradient3": {
-                        "min": {"color": {"Literal": {"Value": "'#222222'"}}},
-                        "mid": {"color": {"Literal": {"Value": "'#222222'"}}},
-                        "max": {"color": {"Literal": {"Value": "'#FFFFFF'"}}},
-                        "nullColoringStrategy": {"strategy": "asZero"},
-                    }}}}}}}
+                    "FillRule": _gradient_color_stops({
+                        "colors": ["#222222", "#222222", "#FFFFFF"],
+                        "palette_type": "ordered-diverging",
+                    })}}}}}
         except ValueError:
             pass
     value_objects = [{
@@ -15009,6 +14996,48 @@ def _textbox_min_height(font_pt=None, pad_top=None, pad_bottom=None):
     return max(_TEXTBOX_MIN_H, _textbox_text_height(font_pt) + pad)
 
 
+def _refit_bold_header_textbox(visual, position):
+    """Step down a narrow single-line bold header textbox's font size (floor 9.5pt) whenever its
+    width (initial or post-trim) would wrap onto a clipped 2nd line."""
+    if not (isinstance(visual, dict) and isinstance(position, dict)):
+        return
+    try:
+        paras = (visual.get("objects") or {}).get("general", [{}])[0].get("properties", {}).get("paragraphs") or []
+    except Exception:
+        return
+    nonempty = []
+    for p in paras:
+        runs = p.get("textRuns") or []
+        txt = "".join(str(r.get("value") or "") for r in runs)
+        if txt.strip():
+            nonempty.append((txt, runs))
+    if len(nonempty) != 1:
+        return
+    txt, runs = nonempty[0]
+    if not runs or not isinstance(runs[0].get("textStyle"), dict):
+        return
+    st = runs[0]["textStyle"]
+    if st.get("fontWeight") != "bold":
+        return
+    fs_str = str(st.get("fontSize") or "")
+    try:
+        eff_pt = float(fs_str[:-2]) if fs_str.endswith("pt") else 10.0
+    except ValueError:
+        return
+    pw = float(position.get("width") or 0.0)
+    ph = float(position.get("height") or 0.0)
+    if pw > 40.0 and ph > 0.0 and ph < 2 * _textbox_text_height(eff_pt) + 4.0:
+        char_k = 0.80
+        est_w = len(txt.strip()) * eff_pt * char_k
+        if est_w > pw - 16.0 and eff_pt > 10.0:
+            new_pt = max(9.5, round((pw - 16.0) / (len(txt.strip()) * char_k) * 2.0) / 2.0)
+            new_fs = "%gpt" % new_pt
+            for r in runs:
+                if isinstance(r.get("textStyle"), dict):
+                    r["textStyle"]["fontSize"] = new_fs
+            _fit_textbox_padding(visual, position, new_pt)
+
+
 def _text_object_textbox_visual(name, position, tob):
     """A general dashboard text object -> a schema-valid PBIR ``textbox`` ``visual.json`` dict.
 
@@ -17350,8 +17379,9 @@ def _build_param_control_slicer(pc, res, pos, page_name, idx, scope_kind, scope_
     is_native_calendar = slicer_mode in ("Before", "After")
     return _slicer_json(
         vname, field, pos, None, None, mode=slicer_mode, warnings=warnings,
-        single_select=bool(input_style and res.get("single_select")
-                           and pre_obj and slicer_mode != "Single" and not is_native_calendar),
+        single_select=bool(res.get("single_select")
+                           and slicer_mode in ("Dropdown", "Basic")
+                           and not is_native_calendar),
         numeric_start=numeric_start, date_bounds=date_bounds, hide_slider=hide_slider,
         responsive_off=(slicer_mode == "Single"))
 
@@ -17485,6 +17515,7 @@ def _resolve_slicer_visual_overlaps(visuals, *, max_intrusion=18.0, gap=2.0, min
                 vp["width"] = round((vx + vw) - new_x, 2)
                 vp["x"] = new_x
                 vx, vw = new_x, vp["width"]
+                _refit_bold_header_textbox(v.get("visual"), vp)
 
 
 def _reflow_worksheets_below_slicers(visuals, page_h, *, gap=8.0, tol=1.0):

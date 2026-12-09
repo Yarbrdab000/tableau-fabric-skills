@@ -925,6 +925,36 @@ def _lint_scatter_grouping(parts):
     return problems
 
 
+def _lint_fill_rules(parts):
+    """Validity R11: every FillRule ``nullColoringStrategy.strategy`` must be a semantic-query
+    ``{"Literal": {"Value": ...}}`` expression, never a bare string (a bare string causes Power BI
+    Desktop to silently fail visual rendering and leave the visual stuck on "Visuals are loading").
+    """
+    problems = []
+
+    def _walk(node, path):
+        if isinstance(node, dict):
+            if "nullColoringStrategy" in node and isinstance(node["nullColoringStrategy"], dict):
+                strat = node["nullColoringStrategy"].get("strategy")
+                if strat is not None and not (isinstance(strat, dict) and "Literal" in strat):
+                    problems.append(
+                        "%s: FillRule nullColoringStrategy.strategy must be a {'Literal': {'Value': ...}} "
+                        "expression, got %r (Power BI Desktop fails to render the visual)" % (path, strat))
+            for v in node.values():
+                _walk(v, path)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v, path)
+
+    for path in sorted(parts):
+        if not path.endswith("visual.json"):
+            continue
+        doc = _load_json(parts, path)
+        if isinstance(doc, dict):
+            _walk(doc, path)
+    return problems
+
+
 def lint_pbir_parts(parts, model_surface=None):
     """Return a list of PBIR validity violations for an emitted ``{path: content}`` parts dict.
 
@@ -943,6 +973,7 @@ def lint_pbir_parts(parts, model_surface=None):
             + _lint_scatter_grouping(parts)
             + _lint_dangling_select_refs(parts)
             + _lint_invisible_ink(parts)
+            + _lint_fill_rules(parts)
             + lint_visual_model_bindings(parts, model_surface))
 
 

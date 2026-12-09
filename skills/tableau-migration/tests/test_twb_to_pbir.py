@@ -11400,15 +11400,15 @@ def test_2404_trellis_pane_series_row_sync_and_hidden_tooltip_pages():
     v0, v1 = visuals[0]["visual"], visuals[1]["visual"]
     assert v0["visualType"] == "barChart"
     assert v0["query"]["queryState"]["Series"]["projections"][0]["queryRef"] == "PE.Stage"
-    assert v0["objects"]["totalLabels"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "true"
+    assert v0["objects"]["totals"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "true"
     assert v1["visualType"] == "clusteredBarChart"
-    # Sibling measures synced into Tooltips on both bands + secondary Category ASC tie-breaker
+    # Sibling measures synced into Tooltips on both bands; single-key sortDefinition preserved
+    # (multi-key sort breaks Power BI bar charts and Field Parameter Category axes).
     tt0 = {p["queryRef"] for p in v0["query"]["queryState"]["Tooltips"]["projections"]}
     tt1 = {p["queryRef"] for p in v1["query"]["queryState"]["Tooltips"]["projections"]}
     assert "_Measures.Avg Days" in tt0
     assert "_Measures.Count of Engagements" in tt1
-    assert len(v0["query"]["sortDefinition"]["sort"]) == 2
-    assert v0["query"]["sortDefinition"]["sort"][1]["direction"] == "Ascending"
+    assert len(v0["query"]["sortDefinition"]["sort"]) == 1
 
     # 2. Standalone viz-in-tooltip helper sheets emit HiddenInViewMode on page.json while
     # dashboard pages remain visible.
@@ -11558,6 +11558,53 @@ def test_2405_matrix_subtotals_contrast_lipstick_labels_deoverlap_and_legend_str
     }
     _compact_card_chrome(v_card, vertical_kpi=True)
     assert v_card["objects"]["layout"][0]["properties"]["orientation"]["expr"]["Literal"]["Value"] == "'1'"
+
+
+def test_2406_fill_rule_literal_strategy_lint_refit_after_trim_and_param_single_select():
+    from twb_to_pbir import (
+        _conditional_format, _refit_bold_header_textbox, _text_object_textbox_visual,
+        VT_MATRIX,
+    )
+    import pbir_lint
+
+    # 1. Dark heatmap fontColor FillRule uses {'Literal': {'Value': "'asZero'"}} and passes pbir_lint.
+    ws_hm = {
+        "name": "Program Mix", "visual_type": VT_MATRIX,
+        "color_gradient": {"palette_type": "ordered-sequential", "center": None,
+                           "colors": ["#f8f0f4", "#ac145a"], "is_table_calc": False},
+        "encodings": {
+            "color": {"entity": "T", "property": "C", "binding": "aggregation",
+                      "aggregation": "CountD", "kind": "value", "caption": "Clients"},
+            "label": None,
+        },
+    }
+    proj = {"field": {"Aggregation": {"Expression": {"Column": {"Expression": {"SourceRef": {"Entity": "T"}}, "Property": "C"}}, "Function": 2}},
+            "queryRef": "CountD(T.C)", "nativeQueryRef": "Clients"}
+    vo, _ = _conditional_format(ws_hm, {"Values": {"projections": [proj]}}, None, None, [])
+    fc_strat = vo[0]["properties"]["fontColor"]["solid"]["color"]["expr"]["FillRule"]["FillRule"]["linearGradient3"]["nullColoringStrategy"]["strategy"]
+    assert fc_strat == {"Literal": {"Value": "'asZero'"}}
+
+    # Positive control: pbir_lint._lint_fill_rules catches a bare string strategy.
+    bad_parts = {"definition/pages/p1/visuals/v1/visual.json": json.dumps({
+        "visual": {"objects": {"values": [{"properties": {"fontColor": {"solid": {"color": {"expr": {
+            "FillRule": {"FillRule": {"linearGradient3": {"nullColoringStrategy": {"strategy": "asZero"}}}}
+        }}}}}}]}}
+    })}
+    assert len(pbir_lint._lint_fill_rules(bad_parts)) == 1
+    good_parts = {"definition/pages/p1/visuals/v1/visual.json": json.dumps({"visual": {"objects": {"values": vo}}})}
+    assert pbir_lint._lint_fill_rules(good_parts) == []
+
+    # 2. Post-trim header textbox refit steps 12pt bold down when width narrows after creation.
+    tb = _text_object_textbox_visual(
+        "hdr", {"x": 300.0, "y": 517.0, "width": 304.6, "height": 39.5, "z": 900},
+        {"text": "Program Engagement Stage", "font_size": 12.0, "bold": True},
+    )
+    assert tb["visual"]["objects"]["general"][0]["properties"]["paragraphs"][0]["textRuns"][0]["textStyle"]["fontSize"] == "12pt"
+    tb["position"]["width"] = 218.7
+    _refit_bold_header_textbox(tb["visual"], tb["position"])
+    fs = tb["visual"]["objects"]["general"][0]["properties"]["paragraphs"][0]["textRuns"][0]["textStyle"]["fontSize"]
+    assert float(fs.replace("pt", "")) < 12.0
+
 
 
 
