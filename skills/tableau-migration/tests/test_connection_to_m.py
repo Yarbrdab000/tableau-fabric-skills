@@ -3950,3 +3950,53 @@ def test_the_needs_decision_message_distinguishes_cannot_see_from_will_not_choos
     rationale = select_storage_mode(seen_but_undecided)["rationale"]
     assert "schema IS readable" in rationale
     assert "storage-mode" in rationale
+
+
+def test_worksheet_text_format_fallback_populates_physical_column_default_format():
+    # Physical columns without a datasource-level default-format inherit unanimous worksheet
+    # <format attr='text-format'> (including bracketed [ds].[agg:col:qk] datasource prefixes),
+    # and fail closed when worksheets disagree on the format.
+    wb_unanimous = """<?xml version='1.0' encoding='utf-8'?>
+<workbook>
+  <datasources>
+    <datasource name='federated.ds1' caption='Assessments'>
+      <connection class='textscan' directory='C:/d' filename='SD.csv'>
+        <relation name='SD' table='[SD#csv]' type='table'/>
+        <metadata-records>
+          <metadata-record class='column'>
+            <remote-name>Quantity</remote-name>
+            <local-name>[Quantity]</local-name>
+            <parent-name>[SD]</parent-name>
+            <local-type>real</local-type>
+          </metadata-record>
+        </metadata-records>
+      </connection>
+      <column name='[Quantity]' caption='Quantity' datatype='real' role='measure'/>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name='Efficacy'>
+      <table><style><style-rule element='cell'>
+        <format attr='text-format' field='[federated.ds1].[avg:Quantity:qk]' value='n#,##0;-#,##0'/>
+      </style-rule></style></table>
+    </worksheet>
+  </worksheets>
+</workbook>"""
+    d = parse_tds(wb_unanimous)
+    qty = next(c for c in d["relations"][0]["columns"] if c["remote_name"] == "Quantity")
+    assert qty.get("format_string") == "#,##0;-#,##0"
+
+    # Conflicting formats across two worksheets -> fail closed (no guessed format).
+    wb_conflict = wb_unanimous.replace(
+        "</worksheets>",
+        """    <worksheet name='Detail'>
+      <table><style><style-rule element='cell'>
+    <format attr='text-format' field='[federated.ds1].[avg:Quantity:qk]' value='p0.00%'/>
+      </style-rule></style></table>
+    </worksheet>
+  </worksheets>""",
+    )
+    d2 = parse_tds(wb_conflict)
+    qty2 = next(c for c in d2["relations"][0]["columns"] if c["remote_name"] == "Quantity")
+    assert qty2.get("format_string") is None
+

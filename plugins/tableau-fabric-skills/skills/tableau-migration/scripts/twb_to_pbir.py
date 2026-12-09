@@ -3364,6 +3364,38 @@ def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
     return filters, swap_controls
 
 
+def _parse_column_sort(view, cols, ds_default, base_cols, instances, index, ds_caption,
+                       worksheet, internal_fields=None):
+    """Parse a matrix ``<computed-sort>`` targeting a Columns-shelf dimension (e.g. Program Mix's
+    column header sorted DESC by ``COUNTD(Client)``). Returns ``{"column": col_field, "using":
+    using_field, "direction": "Descending"|"Ascending"}`` or ``None``."""
+    col_dims = [f for f in (cols or []) if isinstance(f, dict) and f.get("kind") == "category"]
+    if not col_dims:
+        return None
+    col_by_inst = {(f.get("instance") or "").strip().lower(): f for f in col_dims if f.get("instance")}
+    for cs in _findall_local(view, "computed-sort"):
+        ctok = _attr_local(cs, "column")
+        using = _attr_local(cs, "using")
+        if not (ctok and using):
+            continue
+        _cds, cfid = _split_token_attr(ctok)
+        if not cfid:
+            continue
+        target = col_by_inst.get(cfid.strip().lower())
+        if target is None:
+            continue
+        parsed = _sort_from_measure_token(
+            using, _attr_local(cs, "direction"), ds_default, base_cols, instances, index,
+            ds_caption, worksheet, [], internal_fields)
+        if parsed and parsed.get("field"):
+            return {
+                "column": target,
+                "using": parsed["field"],
+                "direction": parsed["direction"],
+            }
+    return None
+
+
 def _parse_sort(view, ds_default, base_cols, instances, index, ds_caption, worksheet, warnings,
                 internal_fields=None):
     """Parse a worksheet ``<computed-sort>`` (sort a dimension by a measure) into an IR directive.
@@ -5483,12 +5515,32 @@ def _parse_customized_label_meta(all_panes):
             cleaned = _strip_label_control(stripped)
             if cleaned:
                 static_template = cleaned
+        # Extract dynamic single-token header from the line(s) preceding the first Æ break or
+        # blank line (e.g. "<[UOM]> Delivered", "Clients Receiving <[UOM]>", "Avg. <[UOM]> per Client")
+        # so multi-KPI cards can bind a live DAX title measure.
+        dynamic_header = None
+        if len(tokens_in_order) >= 2:
+            head_part = re.split(r"\u00c6|\n\s*\n", full, maxsplit=1)[0]
+            head_toks = list(_LABEL_TOKEN_REF_RE.finditer(head_part))
+            if len(head_toks) == 1:
+                m_h = head_toks[0]
+                htok = _split_token(m_h.group(1))
+                if htok != headline_token:
+                    pref = re.sub(r"\s+", " ", _strip_label_control(head_part[:m_h.start()])).strip()
+                    suff = re.sub(r"\s+", " ", _strip_label_control(head_part[m_h.end():])).strip()
+                    if pref or suff:
+                        dynamic_header = {
+                            "prefix": (pref + " ") if pref else "",
+                            "token": htok,
+                            "suffix": (" " + suff) if suff else "",
+                        }
         return {
             "has_customized_label": True,
             "tokens_in_order": tokens_in_order,
             "headline_token": headline_token,
             "static_header": static_header,
             "static_template": static_template,
+            "dynamic_header": dynamic_header,
         }
     return None
 
@@ -5837,6 +5889,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                             non_null_measure_filters=_nn_measure_filters)
     sort = _parse_sort(view, ds_default, base_cols, instances, index,
                        ds_caption, name, warnings, internal_fields=internal_fields)
+    column_sort = _parse_column_sort(view, cols, ds_default, base_cols, instances, index,
+                                     ds_caption, name, internal_fields=internal_fields)
 
     # Series colours: when a worksheet colours its marks by measure identity -- either by Measure
     # Names (the member measures become the colour series) or directly by a measure value -- the
@@ -6445,6 +6499,45 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         dynamic_title_raw = title_text
         title_text = None
 
+    dynamic_title_spec = None
+    if (visual_type == VT_CARD and not header_label_card
+            and custom_label_meta and custom_label_meta.get("dynamic_header")):
+        _dh = custom_label_meta["dynamic_header"]
+        _tds, _tfid = _dh["token"]
+        if _tfid and (_tds or "").strip().lower() != "parameters":
+            _df = _resolve_field(_tds or ds_default, _tfid, base_cols, instances, index,
+                                 ds_caption, name, [], warn_special=False,
+                                 internal_fields=internal_fields, date_binding=date_binding,
+                                 row_count_binding=row_count_binding, measure_binding=measure_binding,
+                                 column_binding=column_binding)
+            if _df and _df.get("kind") == "category" and _df.get("binding") == "column":
+                dynamic_title_spec = {
+                    "prefix": _dh["prefix"],
+                    "field": _df,
+                    "suffix": _dh["suffix"],
+                    "fallback": (_dh["prefix"] + _dh["suffix"]).strip() or name,
+                }
+    elif dynamic_title_raw and not dynamic_title_spec:
+        _dt_toks = list(_LABEL_TOKEN_REF_RE.finditer(dynamic_title_raw))
+        if len(_dt_toks) == 1:
+            _m_dt = _dt_toks[0]
+            _tds, _tfid = _split_token(_m_dt.group(1))
+            if _tfid and (_tds or "").strip().lower() != "parameters":
+                _df = _resolve_field(_tds or ds_default, _tfid, base_cols, instances, index,
+                                     ds_caption, name, [], warn_special=False,
+                                     internal_fields=internal_fields, date_binding=date_binding,
+                                     row_count_binding=row_count_binding, measure_binding=measure_binding,
+                                     column_binding=column_binding)
+                if _df and _df.get("kind") == "category" and _df.get("binding") == "column":
+                    _pref = re.sub(r"\s+", " ", _strip_label_control(dynamic_title_raw[:_m_dt.start()])).strip()
+                    _suff = re.sub(r"\s+", " ", _strip_label_control(dynamic_title_raw[_m_dt.end():])).strip()
+                    dynamic_title_spec = {
+                        "prefix": (_pref + " ") if _pref else "",
+                        "field": _df,
+                        "suffix": (" " + _suff) if _suff else "",
+                        "fallback": name,
+                    }
+
     title_style = (_parse_title_style(ws, static_only=bool(kpi_title_card))
                    if (title_text or dynamic_title_raw) else None)
 
@@ -6679,6 +6772,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "shelf_measure_instances": shelf_measure_instances,
         "mark_transparency": _mark_transparency_pct(table),
         "sort": sort,
+        "column_sort": column_sort if visual_type == VT_MATRIX else None,
+        "dynamic_title_spec": dynamic_title_spec,
         "kpi_title_card": kpi_title_card,
         "kpi_title_cards": kpi_title_cards,
     }
@@ -16118,6 +16213,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
     page_order = []
     placed = set()
     dashboard_swap_pairs = []
+    dynamic_title_bindings = []
+    matrix_column_sorts = []
 
     global _PAGE_H_OVERRIDE, _PAGE_W_OVERRIDE, _LAYOUT_PLAN, _ZONE_PAD_SCALE, _REGION_BINDING
     # The model's normalising region columns, for a choropleth Location bind. Scoped to the whole
@@ -16557,6 +16654,47 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 header_label_card=bool(ws.get("header_label_card")),
                 vertical_kpi=_vertical_kpi))
             ws_visual_names.setdefault(ws["name"], []).append(vname)
+            _dts = ws.get("dynamic_title_spec")
+            if _dts and _dts.get("field") and not show_title:
+                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+                if _dt_b == "column" and _dt_ent and _dt_prop:
+                    dynamic_title_bindings.append({
+                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                        "worksheet": ws["name"],
+                        "entity": _dt_ent,
+                        "property": _dt_prop,
+                        "prefix": _dts.get("prefix") or "",
+                        "suffix": _dts.get("suffix") or "",
+                        "fallback": _dts.get("fallback") or ws["name"],
+                    })
+            elif _dts and _dts.get("field") and ws.get("dynamic_title_raw") and not ws.get("title"):
+                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+                if _dt_b == "column" and _dt_ent and _dt_prop:
+                    dynamic_title_bindings.append({
+                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                        "worksheet": ws["name"],
+                        "entity": _dt_ent,
+                        "property": _dt_prop,
+                        "prefix": _dts.get("prefix") or "",
+                        "suffix": _dts.get("suffix") or "",
+                        "fallback": _dts.get("fallback") or ws["name"],
+                    })
+            if vtype == "pivotTable" and ws.get("column_sort"):
+                _cs = ws["column_sort"]
+                _ce, _cp, _cb = _apply_override(_cs["column"], model_table, field_map)
+                _ue, _up, _ub = _apply_override(_cs["using"], model_table, field_map)
+                if _cb == "column" and _ce and _cp and _ue and _up:
+                    matrix_column_sorts.append({
+                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                        "worksheet": ws["name"],
+                        "dim_entity": _ce,
+                        "dim_property": _cp,
+                        "using_entity": _ue,
+                        "using_property": _up,
+                        "using_binding": _ub,
+                        "using_aggregation": _cs["using"].get("aggregation"),
+                        "direction": _cs.get("direction") or "Descending",
+                    })
             rec = _candidate_record(page_name, vname, ws, vtype, state, pos,
                                     page_display=db["name"] or page_name,
                                     model_table=model_table, field_map=field_map)
@@ -16925,6 +17063,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
     ir["warnings"] = _reconcile_caption_fallback(ir["warnings"], field_map)
     ir["candidate_records"] = records
     ir["dashboard_swap_pairs"] = dashboard_swap_pairs
+    ir["dynamic_title_bindings"] = dynamic_title_bindings
+    ir["matrix_column_sorts"] = matrix_column_sorts
     return parts
 
 

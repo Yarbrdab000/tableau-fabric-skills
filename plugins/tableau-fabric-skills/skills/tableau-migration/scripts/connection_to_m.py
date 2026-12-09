@@ -818,17 +818,80 @@ def _geo_categories_by_physical(datasource):
     return out
 
 
-def _columns_by_parent(datasource):
+def _worksheet_text_formats_by_physical(root, datasource):
+    """Fallback ``(table, model_col) -> Power BI formatString`` from worksheet-level
+    ``<format attr='text-format' field='[ds].[agg:col:qk]' value='...'/>`` declarations.
+
+    Tableau authors frequently set number precision on a worksheet's pane rather than on the
+    datasource's ``default-format``. Only unanimous formats across all worksheets referencing that
+    ``(table, model_col)`` in this datasource are returned (fail-closed on conflict), and callers
+    always let an explicit datasource ``default-format`` win.
+    """
+    if root is None or datasource is None:
+        return {}
+    ds_name = (datasource.get("name") or "").strip()
+    if not ds_name:
+        return {}
+    # Build logical-id / caption -> unique (table, model_col) lookup covering both live <cols/map>
+    # and extract <metadata-record> schemas.
+    lid_to_phys = {}
+    for cols in _findall_local(datasource, "cols"):
+        for m in _children_local(cols, "map"):
+            key = _strip_brackets((m.get("key") or "").strip())
+            _cat, table, col = _parse_table_name((m.get("value") or "").strip())
+            if key and table and col:
+                lid_to_phys.setdefault(key.lower(), set()).add((table, clean_col(col)))
+    meta_idx = _metadata_identity_index(datasource)
+    for k, ident in meta_idx.items():
+        if k and ident:
+            lid_to_phys.setdefault(k.lower(), set()).add(ident)
+    for col_el in _children_local(datasource, "column"):
+        cap = (col_el.get("caption") or "").strip()
+        lid = _strip_brackets((col_el.get("name") or "").strip())
+        if cap and lid and lid.lower() in lid_to_phys:
+            lid_to_phys.setdefault(cap.lower(), set()).update(lid_to_phys[lid.lower()])
+    # Scan worksheet <format attr='text-format'> rules targeting this datasource.
+    seen_fmts = {}
+    for ws in _findall_local(root, "worksheet"):
+        for fmt_el in _findall_local(ws, "format"):
+            if (fmt_el.get("attr") or "").strip().lower() != "text-format":
+                continue
+            fld = (fmt_el.get("field") or "").strip()
+            val = (fmt_el.get("value") or "").strip()
+            if not (fld and val) or "].[" not in fld:
+                continue
+            ds_part, inst_part = fld.split("].[", 1)
+            if ds_part.strip().lstrip("[") != ds_name:
+                continue
+            inst = inst_part.strip().rstrip("]")
+            parts = inst.split(":")
+            col_id = parts[1] if len(parts) >= 2 else inst
+            if not col_id or col_id.startswith("Calculation_") or col_id.startswith(":"):
+                continue
+            pbi_fmt = tableau_default_format_to_pbi(val)
+            if not pbi_fmt:
+                continue
+            phys = lid_to_phys.get(col_id.lower())
+            if not phys or len(phys) != 1:
+                continue
+            target = next(iter(phys))
+            seen_fmts.setdefault(target, set()).add(pbi_fmt)
+    return {k: next(iter(v)) for k, v in seen_fmts.items() if len(v) == 1}
+
+
+def _columns_by_parent(datasource, root=None):
     """Map relation item-name -> [ {remote_name, model_name, tmdl_type, local_name} ].
 
     Built from ``<metadata-record class='column'>`` entries, grouped by ``<parent-name>``.
     Columns whose Tableau type is unsupported are dropped (None tmdl_type). A column that
     carries an author's explicit ``default-format`` (joined via ``_default_formats_by_physical``)
-    additionally gets a ``format_string`` key; the key is simply absent otherwise.
+    or a unanimous worksheet ``text-format`` fallback additionally gets a ``format_string`` key;
+    the key is simply absent otherwise.
     """
     out = {}
     seen = {}  # (parent, model_name) -> col dict already emitted, for twin-record dedup
     fmt_by_physical = _default_formats_by_physical(datasource)
+    ws_fmt_by_physical = _worksheet_text_formats_by_physical(root, datasource) if root is not None else {}
     geo_by_physical = _geo_categories_by_physical(datasource)
     integer_dims = _integer_dimensions_by_physical(datasource)
     for rec in _findall_local(datasource, "metadata-record"):
@@ -859,7 +922,7 @@ def _columns_by_parent(datasource):
                 col["ordinal"] = int(str(ordinal).strip())
             except (TypeError, ValueError):
                 pass
-        fmt = fmt_by_physical.get((parent, model_name))
+        fmt = fmt_by_physical.get((parent, model_name)) or ws_fmt_by_physical.get((parent, model_name))
         identity = (_strip_oid_hash(parent), model_name)
         if tmdl_type == "int64" and identity in integer_dims:
             col["summarize_by"] = "none"
@@ -2601,7 +2664,7 @@ def parse_tds(xml_text, select=None):
     _resolve_fcp_attributes(datasource)
 
     cls, server, dbname, warehouse, http_path, auth_method, nconns = _live_connection(datasource)
-    cols_by_parent = _columns_by_parent(datasource)
+    cols_by_parent = _columns_by_parent(datasource, root=root)
     nc_map = _named_connection_map(datasource)
     # Non-secret ODBC facts from the primary connection (all-None for non-ODBC sources). A real
     # generic-ODBC .tds is single-named-connection, so _effective_connection returns the descriptor

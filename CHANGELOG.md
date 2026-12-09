@@ -14,6 +14,29 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.406.0` -> `2.407.0`): worksheet `text-format` fallback, native measure-bound dynamic PBIR titles, acyclic `pivotTable` column-header `sortByColumn` DAG, and `FillRule.Input` wrapper sync.**
+  Fall back to unanimous worksheet `<format attr='text-format'>` strings when datasource-level
+  `default-format` is absent, for both physical columns (`connection_to_m._worksheet_text_formats_by_physical`,
+  stripping bracketed `[ds].[agg:col:qk]` prefixes so `pmdm__Quantity__c` inherits `#,##0;-#,##0`)
+  and calculated measures (`migrate_estate.extract_calcs`, formatting `Avg. Days in Program` as
+  `800` instead of `799.88` and `Service Efficacy` labels as `9, 9, 12, 9, 11, 8`), failing closed
+  when worksheets disagree. Extract dynamic field-token headers from multi-KPI `<customized-label>`
+  and single-token worksheet `<title>` templates (`twb_to_pbir` `ir["dynamic_title_bindings"]`) and
+  synthesize native DAX title measures in `_Measures.tmdl` bound to
+  `visualContainerObjects.title[0].properties.text.expr.Measure` (`_apply_dynamic_title_measures`,
+  rendering live dynamic titles such as `Grocery Bags Delivered` and `Grocery Bags by State (select
+  to filter)` and clearing resolved dynamic-title warnings). Support `pivotTable` `Columns`-shelf
+  `<computed-sort>` via an acyclic 2-column DAG (`_apply_matrix_column_sorts`: untouched physical
+  `[Col]` -> hidden `[Col Sort]` grouped across all rows matching `[Col]` to guarantee 1-to-1
+  functional dependency even when multiple dimension keys share a display name -> hidden
+  `[Col (Sorted)] = [Col]` with `sortByColumn: [Col Sort]`, rebinding the `pivotTable` `Columns`
+  projection with zero Tabular circular dependency). Synchronize conditional-formatting
+  `FillRule.Input` expressions inside `_apply_row_predicate_wrapped_measures` alongside
+  `sortDefinition` so date-filtered heatmap matrices color cells proportionally to their displayed
+  filtered values rather than unfiltered totals. Verified live in Power BI Desktop, `powerbi-report-author validate`,
+  and across all 34 pinned corpus workbooks (`visuals_warned` `114 -> 113`, `0` openability or
+  `pbir_lint` regressions).
+
 - **`tableau-migration` (skill `2.405.0` -> `2.406.0`): FillRule schema fix + R11 lint gate, single-key trellis sort (restoring Field Parameter + Sort By interactivity), stacked-bar `totals`, post-trim header refit, and single-select parameter slicers.**
   Route the `pivotTable` dark-heatmap contrasting `fontColor` FillRule through `_gradient_color_stops`
   so `nullColoringStrategy.strategy` emits `{"Literal": {"Value": "'asZero'"}}` rather than a bare

@@ -5476,4 +5476,189 @@ def test_parameter_sheet_swap_merges_kpi_and_cumulative_goal_line_plus_nonnull_w
     assert bar_out["visual"]["objects"]["y1AxisReferenceLine"][0]["properties"]["value"]["expr"]["Measure"]["Property"].endswith("(Swap)")
 
 
+def test_extract_calcs_falls_back_to_unanimous_worksheet_text_format():
+    # Measures lacking a datasource-level default-format inherit unanimous worksheet
+    # <format attr='text-format'>, and stay unformatted when worksheets disagree.
+    xml = """<workbook><datasources>
+      <datasource name='ds1' caption='Clients'>
+        <column name='[Calc_Days]' caption='Avg. Days in Program' role='measure' datatype='real'>
+          <calculation class='tableau' formula='AVG([Days])'/>
+        </column>
+      </datasource>
+    </datasources><worksheets>
+      <worksheet name='KPI'><table><style><style-rule element='cell'>
+        <format attr='text-format' field='[ds1].[usr:Calc_Days:qk]' value='n#,##0;-#,##0'/>
+      </style-rule></style></table></worksheet>
+    </worksheets></workbook>"""
+    calcs, _, _ = me.extract_calculations(xml, include_dimensions=True)
+    by_name = {c["name"]: c for c in calcs}
+    assert by_name["Avg. Days in Program"].get("format_string") == "#,##0;-#,##0"
+
+    xml_conflict = xml.replace(
+        "</worksheets>",
+        "<worksheet name='Other'><table><style><style-rule element='cell'>"
+        "<format attr='text-format' field='[ds1].[usr:Calc_Days:qk]' value='p0.0%'/>"
+        "</style-rule></style></table></worksheet></worksheets>",
+    )
+    calcs2, _, _ = me.extract_calculations(xml_conflict, include_dimensions=True)
+    by_name2 = {c["name"]: c for c in calcs2}
+    assert by_name2["Avg. Days in Program"].get("format_string") is None
+
+
+def test_apply_dynamic_title_measures_binds_measure_and_prunes_warning():
+    vp_ok = "definition/pages/p1/visuals/v-kpi/visual.json"
+    vp_miss = "definition/pages/p1/visuals/v-miss/visual.json"
+    vis_ok = {"name": "v-kpi", "visual": {"visualType": "cardVisual", "query": {"queryState": {}}}}
+    vis_miss = {"name": "v-miss", "visual": {"visualType": "cardVisual", "query": {"queryState": {}}}}
+    model_parts = {
+        "definition/tables/_Measures.tmdl":
+            "table _Measures\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Service.tmdl":
+            "table Service\n\tcolumn UnitOfMeasurement\n\t\tdataType: string\n",
+    }
+    rebuilt = {
+        "warnings": [
+            {"scope": "worksheet", "name": "Units Map",
+             "reason": "dynamic title (embeds a field/parameter reference) — not reproduced as static text"},
+            {"scope": "worksheet", "name": "Other Sheet", "reason": "unrelated warning"},
+        ],
+        "ir": {
+            "dynamic_title_bindings": [
+                {"visual_path": vp_ok, "worksheet": "Units Map", "entity": "Service",
+                 "property": "UnitOfMeasurement", "prefix": "", "suffix": " by State",
+                 "fallback": "Units by State"},
+                # Fail-closed: column does not exist in model_parts -> must be skipped
+                {"visual_path": vp_miss, "worksheet": "Ghost", "entity": "Service",
+                 "property": "NoSuchCol", "prefix": "", "suffix": " Delivered",
+                 "fallback": "Delivered"},
+            ],
+        },
+    }
+    out_r, out_m, bound = me._apply_dynamic_title_measures(
+        {vp_ok: json.dumps(vis_ok), vp_miss: json.dumps(vis_miss)}, model_parts, rebuilt)
+    assert len(bound) == 1 and bound[0]["worksheet"] == "Units Map"
+    mname = bound[0]["measure"]
+    mt = out_m["definition/tables/_Measures.tmdl"]
+    assert f"measure '{mname}' =" in mt
+    assert "COALESCE(SELECTEDVALUE('Service'[UnitOfMeasurement]), MIN('Service'[UnitOfMeasurement]))" in mt
+    assert '" by State"' in mt
+    j_ok = json.loads(out_r[vp_ok])
+    t_props = j_ok["visual"]["visualContainerObjects"]["title"][0]["properties"]
+    assert t_props["text"]["expr"]["Measure"]["Property"] == mname
+    # Missing-column visual untouched; stale dynamic-title warning pruned, unrelated kept.
+    assert out_r[vp_miss] == json.dumps(vis_miss)
+    assert len(rebuilt["warnings"]) == 1 and rebuilt["warnings"][0]["name"] == "Other Sheet"
+
+
+def test_apply_matrix_column_sorts_builds_acyclic_dag_and_rebinds_projection():
+    vp = "definition/pages/p1/visuals/v-mat/visual.json"
+    mat = {
+        "name": "v-mat",
+        "visual": {
+            "visualType": "pivotTable",
+            "query": {"queryState": {
+                "Columns": {"projections": [{
+                    "field": {"Column": {"Expression": {"SourceRef": {"Entity": "Program1"}},
+                                         "Property": "Name"}},
+                    "queryRef": "Program1.Name",
+                    "nativeQueryRef": "Name (Program1)",
+                }]},
+            }},
+        },
+    }
+    model_parts = {
+        "definition/tables/Program1.tmdl":
+            "table Program1\n\tcolumn Id\n\t\tdataType: string\n\tcolumn Name\n\t\tdataType: string\n"
+            "\tpartition Program1 = m\n\t\tmode: import\n",
+        "definition/tables/Engagement1.tmdl":
+            "table Engagement1\n\tcolumn ProgramId\n\t\tdataType: string\n\tcolumn ContactId\n\t\tdataType: string\n",
+        "definition/relationships.tmdl":
+            "relationship r1\n\tfromColumn: Engagement1.ProgramId\n\ttoColumn: Program1.Id\n",
+    }
+    rebuilt = {"ir": {"matrix_column_sorts": [{
+        "visual_path": vp, "worksheet": "Program Mix",
+        "dim_entity": "Program1", "dim_property": "Name",
+        "using_entity": "Engagement1", "using_property": "ContactId",
+        "using_aggregation": "countd", "direction": "Descending",
+    }]}}
+    out_r, out_m, applied = me._apply_matrix_column_sorts({vp: json.dumps(mat)}, model_parts, rebuilt)
+    assert len(applied) == 1
+    pt = out_m["definition/tables/Program1.tmdl"]
+    # Physical [Name] stays untouched (no sortByColumn on it -> zero circular dependency).
+    name_block = pt.split("\tcolumn Name\n")[1].split("\tcolumn 'Name Sort'")[0]
+    assert "sortByColumn" not in name_block
+    # [Name Sort] groups across ALL rows sharing [Name] (handles duplicate display names across Ids).
+    assert "VAR __nm = 'Program1'[Name]" in pt
+    assert "FILTER('Program1', 'Program1'[Name] = __nm)" in pt
+    assert "column 'Name (Sorted)' = 'Program1'[Name]" in pt
+    assert "sortByColumn: 'Name Sort'" in pt
+    # Visual Columns projection rebound to [Name (Sorted)] with original displayName preserved.
+    col_proj = json.loads(out_r[vp])["visual"]["query"]["queryState"]["Columns"]["projections"][0]
+    assert col_proj["field"]["Column"]["Property"] == "Name (Sorted)"
+    assert col_proj["queryRef"] == "Program1.Name (Sorted)"
+    assert col_proj["displayName"] == "Name"
+
+
+def test_row_predicate_wrapper_remaps_conditional_formatting_fill_rules():
+    # Conditional formatting FillRule.Input on a row-predicate-wrapped visual (e.g. a date-filtered
+    # heatmap matrix) must point at the wrapped filtered measure, not the unwrapped aggregation.
+    agg_field = {"Aggregation": {"Function": 2, "Expression": {"Column": {
+        "Expression": {"SourceRef": {"Entity": "Orders"}}, "Property": "CustomerId"}}}}
+    model_parts = {
+        "definition/tables/_Measures.tmdl":
+            "table _Measures\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Orders.tmdl":
+            "table Orders\n\tcolumn CustomerId\n\t\tdataType: string\n",
+    }
+    vis = {
+        "name": "mat1",
+        "visual": {
+            "visualType": "pivotTable",
+            "query": {"queryState": {"Values": {"projections": [{
+                "field": agg_field, "queryRef": "CountD(Orders.CustomerId)",
+                "nativeQueryRef": "Clients",
+            }]}}},
+            "objects": {"values": [{"properties": {
+                "backColor": {"solid": {"color": {"expr": {"FillRule": {
+                    "Input": dict(agg_field),
+                    "FillRule": {"linearGradient2": {
+                        "min": {"color": {"Literal": {"Value": "'#f1f1f1'"}}},
+                        "max": {"color": {"Literal": {"Value": "'#ac145a'"}}},
+                        "nullColoringStrategy": {"strategy": {"Literal": {"Value": "'asZero'"}}},
+                    }},
+                }}}}},
+                "fontColor": {"solid": {"color": {"expr": {"FillRule": {
+                    "Input": dict(agg_field),
+                    "FillRule": {"linearGradient3": {
+                        "min": {"color": {"Literal": {"Value": "'#222222'"}}},
+                        "mid": {"color": {"Literal": {"Value": "'#222222'"}}},
+                        "max": {"color": {"Literal": {"Value": "'#FFFFFF'"}}},
+                        "nullColoringStrategy": {"strategy": {"Literal": {"Value": "'asZero'"}}},
+                    }},
+                }}}}},
+            }}]},
+        },
+    }
+    vp = "definition/pages/p/visuals/mat1/visual.json"
+    result = {"candidate_records": [{"visual": "mat1", "worksheet": "Mix"}]}
+    res_report = {"filter_bindings": {"Date Filter": {
+        "measure_name": "Date Filter Flag", "status": "translated",
+        "visuals": ["Mix"],
+        "row_filter": {"table": "Orders", "predicate_dax": "'Orders'[OrderDate] >= [Start Date Value]"},
+    }}}
+    out_r, _out_m, wrapped = me._apply_row_predicate_wrapped_measures(
+        {vp: json.dumps(vis)}, model_parts, result, res_report)
+    assert wrapped and wrapped[0]["wrapped"] == 1
+    j = json.loads(out_r[vp])
+    wname = j["visual"]["query"]["queryState"]["Values"]["projections"][0]["field"]["Measure"]["Property"]
+    vprops = j["visual"]["objects"]["values"][0]["properties"]
+    assert vprops["backColor"]["solid"]["color"]["expr"]["FillRule"]["Input"] == {
+        "Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": wname}
+    }
+    assert vprops["fontColor"]["solid"]["color"]["expr"]["FillRule"]["Input"] == {
+        "Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": wname}
+    }
+
+
+
 

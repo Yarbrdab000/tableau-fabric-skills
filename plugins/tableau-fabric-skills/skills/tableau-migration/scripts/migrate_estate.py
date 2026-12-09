@@ -588,12 +588,55 @@ def extract_calculations(xml_text, *, include_dimensions=False):
     # for the whole function, so id(col) below matches id(c) here. A None value (column under no
     # <datasource>, or single-datasource run) degrades to global resolution -- byte-identical.
     col_ds = {}
+    ds_id_to_cap = {}
     for ds_el in (e for e in root.iter() if _local(e.tag) == "datasource"):
-        ds_name = ds_el.get("caption") or ds_el.get("name")
+        ds_id = (ds_el.get("name") or "").strip()
+        ds_name = ds_el.get("caption") or ds_id
         if not ds_name:
             continue
+        if ds_id and ds_id not in ds_id_to_cap:
+            ds_id_to_cap[ds_id] = ds_name
         for c in (x for x in ds_el.iter() if _local(x.tag) == "column"):
             col_ds.setdefault(id(c), ds_name)
+
+    # Fallback worksheet-level <format attr='text-format' field='[ds].[usr:id:qk]' value='...'/>
+    # for calculated fields that have no datasource-level default-format. Unanimous per island only.
+    _ws_fmt_by_key = {}
+    for _ws in (e for e in root.iter() if _local(e.tag) == "worksheet"):
+        for _fmt in (x for x in _ws.iter() if _local(x.tag) == "format"):
+            if (_fmt.get("attr") or "").strip().lower() != "text-format":
+                continue
+            _fld = (_fmt.get("field") or "").strip()
+            _val = (_fmt.get("value") or "").strip()
+            if not (_fld and _val) or "].[" not in _fld:
+                continue
+            _dsp, _instp = _fld.split("].[", 1)
+            _ds_raw = _dsp.strip().strip("[]")
+            _ds_cap = ds_id_to_cap.get(_ds_raw, _ds_raw)
+            _inst = _instp.strip().rstrip("]")
+            _parts = _inst.split(":")
+            _fid = (_parts[1] if len(_parts) >= 2 else _inst).strip()
+            if not _fid or _fid.startswith(":"):
+                continue
+            _pbi = tableau_measure_format_to_pbi(_val)
+            if not _pbi:
+                continue
+            _ws_fmt_by_key.setdefault(((_ds_cap or "").lower(), _fid.lower()), set()).add(_pbi)
+            _ws_fmt_by_key.setdefault((None, _fid.lower()), set()).add(_pbi)
+
+    def _ws_calc_fmt(ds_cap, *ids):
+        for _id in ids:
+            _k = (str(_id or "").strip().strip("[]")).lower()
+            if not _k:
+                continue
+            if ds_cap:
+                _s = _ws_fmt_by_key.get((ds_cap.lower(), _k))
+                if _s and len(_s) == 1:
+                    return next(iter(_s))
+            _s2 = _ws_fmt_by_key.get((None, _k))
+            if _s2 and len(_s2) == 1:
+                return next(iter(_s2))
+        return None
 
     def _claim(caption, formula, col_el, *, row_filter=False):
         """Reserve an emitted name for this calc, or ``None`` when it is a true duplicate.
@@ -692,7 +735,8 @@ def extract_calculations(xml_text, *, include_dimensions=False):
         # <column @default-format>. Conservatively decoded (explicit c/n/p/* codes only; the
         # ambiguous built-in C<lcid>% form is declined) so the measure keeps the author's format
         # instead of degrading to the raw number. Additive: absent when there is no decodable code.
-        fmt = tableau_measure_format_to_pbi(col.get("default-format"))
+        fmt = (tableau_measure_format_to_pbi(col.get("default-format"))
+               or _ws_calc_fmt(entry.get("datasource"), internal_name, caption))
         if fmt:
             entry["format_string"] = fmt
         calcs.append(entry)
@@ -2363,6 +2407,25 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                     if s_key in field_remap:
                         s_entry["field"] = dict(field_remap[s_key])
 
+        # Keep conditional-formatting FillRule.Input expressions synchronized with wrapped
+        # projections (e.g. heatmap backColor / fontColor on a row-predicate-filtered matrix):
+        # leaving FillRule.Input on the unwrapped aggregation/measure colors cells by unfiltered
+        # totals while displaying filtered values.
+        if field_remap and isinstance(vis.get("objects"), dict):
+            def _remap_fill_rules(node):
+                if isinstance(node, dict):
+                    fr = node.get("FillRule")
+                    if isinstance(fr, dict) and isinstance(fr.get("Input"), dict):
+                        ikey = json.dumps(fr["Input"], sort_keys=True)
+                        if ikey in field_remap:
+                            fr["Input"] = dict(field_remap[ikey])
+                    for v in node.values():
+                        _remap_fill_rules(v)
+                elif isinstance(node, list):
+                    for item in node:
+                        _remap_fill_rules(item)
+            _remap_fill_rules(vis["objects"])
+
         # Also wrap any visual-level ``wsfilter-nonnull-*`` measure filter with the same
         # row-predicate / parameter-bucket filters so "is not blank" filters (e.g. Service
         # Efficacy's non-null ``% Change in Score``) evaluate inside the visual's active window.
@@ -2788,6 +2851,310 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
     except AttributeError:
         pass
     return out_report, out_model, merged
+
+
+def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
+    """Synthesize DAX dynamic title measures in ``_Measures.tmdl`` for visuals carrying
+    ``ir["dynamic_title_bindings"]`` (e.g. ``<[Unit of Measurement]> Delivered`` or
+    ``<[Unit of Measurement]> by State``) and bind ``visualContainerObjects.title[0].properties.text``
+    natively to ``{"expr": {"Measure": ...}}``.
+
+    Fail-closed: skips any binding whose ``(entity, property)`` does not exist in ``model_parts``
+    or whose visual JSON is missing, leaving unmodified artifacts byte-identical.
+    """
+    ir = rebuilt.get("ir") if isinstance(rebuilt, dict) else None
+    bindings = list((ir or {}).get("dynamic_title_bindings") or [])
+    if not (bindings and isinstance(report_parts, dict) and isinstance(model_parts, dict)):
+        return report_parts, model_parts, []
+    measures_tmdl = model_parts.get("definition/tables/_Measures.tmdl")
+    if not isinstance(measures_tmdl, str):
+        return report_parts, model_parts, []
+    try:
+        from . import tmdl_generate as _tg
+    except ImportError:
+        import tmdl_generate as _tg
+
+    # Verify each target (entity, property) exists as a real column in model_parts.
+    def _col_exists(ent, prop):
+        tmdl = model_parts.get(f"definition/tables/{ent}.tmdl")
+        if not isinstance(tmdl, str):
+            return False
+        pq = f"'{prop}'" if any(ch in prop for ch in " ()[]'") else prop
+        for ln in tmdl.splitlines():
+            s = ln.strip()
+            if s == f"column {prop}" or s == f"column {pq}" or s.startswith(f"column {prop} =") or s.startswith(f"column {pq} ="):
+                return True
+        return False
+
+    existing_measures, _ = _model_object_names(model_parts)
+    reserved_lower = set(existing_measures or ())
+    out_report = dict(report_parts)
+    out_model = dict(model_parts)
+    measure_blocks = []
+    meas_by_key = {}
+    bound = []
+    bound_worksheets = set()
+
+    def _dax_str(s):
+        return '"' + str(s).replace('"', '""') + '"'
+
+    for b in bindings:
+        vpath = b.get("visual_path")
+        ent = b.get("entity")
+        prop = b.get("property")
+        if not (vpath and ent and prop and vpath in out_report and _col_exists(ent, prop)):
+            continue
+        try:
+            j = json.loads(out_report[vpath])
+        except Exception:
+            continue
+        vis = j.get("visual")
+        if not isinstance(vis, dict):
+            continue
+        pref = b.get("prefix") or ""
+        suff = b.get("suffix") or ""
+        fb = b.get("fallback") or b.get("worksheet") or ""
+        key = (ent, prop, pref, suff)
+        mname = meas_by_key.get(key)
+        if mname is None:
+            t_dax = "'" + ent.replace("'", "''") + "'"
+            c_dax = "[" + prop.replace("]", "]]") + "]"
+            parts_concat = []
+            if pref:
+                parts_concat.append(_dax_str(pref))
+            parts_concat.append("__v")
+            if suff:
+                parts_concat.append(_dax_str(suff))
+            expr_body = " & ".join(parts_concat)
+            dax = (f"VAR __v = COALESCE(SELECTEDVALUE({t_dax}{c_dax}), MIN({t_dax}{c_dax})) "
+                   f"RETURN IF(ISBLANK(__v), {_dax_str(fb)}, {expr_body})")
+            base_label = (b.get("worksheet") or fb or "Dynamic").strip()
+            mname = _unique_swap_measure_name(f"{base_label} Title", "", reserved_lower)
+            measure_blocks.append(_tg.generate_measure_tmdl(
+                mname,
+                f"dynamic title for '{b.get('worksheet')}'",
+                dax,
+                translated_by="deterministic (dynamic visual title)"))
+            meas_by_key[key] = mname
+        vcobjs = vis.setdefault("visualContainerObjects", {})
+        # Preserve existing title styling (fontSize/bold/alignment) when present; default to
+        # compact 11pt bold for multi-KPI card titles.
+        title_props = {
+            "show": {"expr": {"Literal": {"Value": "true"}}},
+            "text": {
+                "expr": {
+                    "Measure": {
+                        "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                        "Property": mname,
+                    }
+                }
+            },
+        }
+        if vis.get("visualType") == "cardVisual":
+            title_props["fontSize"] = {"expr": {"Literal": {"Value": "11D"}}}
+            title_props["bold"] = {"expr": {"Literal": {"Value": "true"}}}
+            title_props["alignment"] = {"expr": {"Literal": {"Value": "'center'"}}}
+        vcobjs["title"] = [{"properties": title_props}]
+        out_report[vpath] = json.dumps(j, indent=2)
+        bound.append({"worksheet": b.get("worksheet"), "measure": mname})
+        if b.get("worksheet"):
+            bound_worksheets.add(b["worksheet"])
+
+    if not measure_blocks:
+        return report_parts, model_parts, []
+    out_model["definition/tables/_Measures.tmdl"] = _append_measure_blocks_to_measures_table(
+        measures_tmdl, measure_blocks)
+    # Clear stale "dynamic title ... not reproduced as static text" warnings for bound worksheets.
+    if bound_worksheets and isinstance(rebuilt, dict):
+        for wlist in (rebuilt.get("warnings"), (ir or {}).get("warnings")):
+            if isinstance(wlist, list):
+                wlist[:] = [
+                    w for w in wlist
+                    if not (
+                        isinstance(w, dict)
+                        and w.get("scope") == "worksheet"
+                        and w.get("name") in bound_worksheets
+                        and "dynamic title (embeds a field/parameter reference)" in (w.get("reason") or "")
+                    )
+                ]
+    try:
+        _tg.stabilize_lineage_tags(out_model)
+    except AttributeError:
+        pass
+    return out_report, out_model, bound
+
+
+def _apply_matrix_column_sorts(report_parts, model_parts, rebuilt):
+    """Apply authored ``pivotTable`` column-header ``<computed-sort>`` directives via an acyclic
+    2-column DAG on the column dimension table:
+
+    ``physical [Col]`` (untouched) -> ``[Col Sort]`` (aggregates across ALL rows of ``dim`` sharing
+    the same ``[Col]`` value, guaranteeing a strict 1-to-1 functional dependency even when multiple
+    dimension keys share a display name) + ``[Col (Sorted)] = [Col]`` with ``sortByColumn: [Col Sort]``.
+    The ``pivotTable`` visual's ``Columns`` projection is then rebound to ``[Col (Sorted)]`` with
+    the original display name. Acyclic by construction (zero Tabular circular dependency) and
+    fail-closed when no 1-hop relationship connects the dimension to the sort fact table.
+    """
+    ir = rebuilt.get("ir") if isinstance(rebuilt, dict) else None
+    specs = list((ir or {}).get("matrix_column_sorts") or [])
+    if not (specs and isinstance(report_parts, dict) and isinstance(model_parts, dict)):
+        return report_parts, model_parts, []
+    rels_tmdl = model_parts.get("definition/relationships.tmdl") or ""
+    if not isinstance(rels_tmdl, str):
+        return report_parts, model_parts, []
+    try:
+        from . import tmdl_generate as _tg
+    except ImportError:
+        import tmdl_generate as _tg
+
+    # Parse direct relationships from relationships.tmdl: list of (from_tbl, from_col, to_tbl, to_col).
+    edges = []
+    cur_from, cur_to = None, None
+    for ln in rels_tmdl.splitlines() + [""]:
+        s = ln.strip()
+        if s.startswith("fromColumn:"):
+            cur_from = s.split(":", 1)[1].strip()
+        elif s.startswith("toColumn:"):
+            cur_to = s.split(":", 1)[1].strip()
+        elif not s or s.startswith("relationship "):
+            if cur_from and cur_to and "." in cur_from and "." in cur_to:
+                ft, fc = cur_from.rsplit(".", 1)
+                tt, tc = cur_to.rsplit(".", 1)
+                edges.append((ft.strip().strip("'"), fc.strip().strip("'"),
+                              tt.strip().strip("'"), tc.strip().strip("'")))
+            cur_from, cur_to = None, None
+
+    def _table_has_col(tmdl, col):
+        pq = f"'{col}'" if any(ch in col for ch in " ()[]'") else col
+        for ln in tmdl.splitlines():
+            s = ln.strip()
+            if s == f"column {col}" or s == f"column {pq}" or s.startswith(f"column {col} =") or s.startswith(f"column {pq} ="):
+                return True
+        return False
+
+    out_report = dict(report_parts)
+    out_model = dict(model_parts)
+    applied = []
+    sorted_col_by_key = {}
+    for sp in specs:
+        vpath = sp.get("visual_path")
+        dim_t = sp.get("dim_entity")
+        dim_c = sp.get("dim_property")
+        using_c = sp.get("using_property")
+        agg = (sp.get("using_aggregation") or "").strip().lower()
+        direction = sp.get("direction") or "Descending"
+        if not (vpath and vpath in out_report and dim_t and dim_c and using_c
+                and agg in ("countd", "cntd", "count", "cnt", "sum")):
+            continue
+        tpath = f"definition/tables/{dim_t}.tmdl"
+        dim_tmdl = out_model.get(tpath)
+        if not isinstance(dim_tmdl, str) or not _table_has_col(dim_tmdl, dim_c):
+            continue
+        key = (dim_t.lower(), dim_c.lower(), using_c.lower(), agg, direction)
+        sorted_col = sorted_col_by_key.get(key)
+        if sorted_col is None:
+            sort_col = f"{dim_c} Sort"
+            sorted_col = f"{dim_c} (Sorted)"
+            if _table_has_col(dim_tmdl, sort_col) or _table_has_col(dim_tmdl, sorted_col):
+                continue
+            fact_match = None
+            for ft, fc, tt, tc in edges:
+                cand = None
+                if tt == dim_t and tc != dim_c:
+                    cand = (tc, ft, fc)
+                elif ft == dim_t and fc != dim_c:
+                    cand = (fc, tt, tc)
+                if cand is None:
+                    continue
+                pk, f_tbl, fk = cand
+                f_tmdl = out_model.get(f"definition/tables/{f_tbl}.tmdl")
+                if not isinstance(f_tmdl, str) or not _table_has_col(f_tmdl, using_c):
+                    continue
+                if f_tbl == sp.get("using_entity"):
+                    fact_match = cand
+                    break
+                if fact_match is None:
+                    fact_match = cand
+            if fact_match is None:
+                continue
+            pk, f_tbl, fk = fact_match
+            dt_q = "'" + dim_t.replace("'", "''") + "'"
+            dc_q = "[" + dim_c.replace("]", "]]") + "]"
+            pk_q = "[" + pk.replace("]", "]]") + "]"
+            ft_q = "'" + f_tbl.replace("'", "''") + "'"
+            fk_q = "[" + fk.replace("]", "]]") + "]"
+            uc_q = "[" + using_c.replace("]", "]]") + "]"
+            sign = "-" if direction == "Descending" else ""
+            # Group across ALL rows of dim sharing the same display value `[dim_c]` so duplicate
+            # dimension keys (e.g. two Salesforce Program IDs both named "Job Training") receive
+            # the exact same sort value -> guaranteed 1-to-1 sortByColumn with zero column split.
+            ids_var = (f"VAR __nm = {dt_q}{dc_q} "
+                       f"VAR __ids = SELECTCOLUMNS(FILTER({dt_q}, {dt_q}{dc_q} = __nm), \"__k\", {dt_q}{pk_q}) ")
+            if agg in ("countd", "cntd"):
+                sort_dax = (ids_var
+                            + f"VAR __n = COUNTROWS(DISTINCT(SELECTCOLUMNS("
+                              f"FILTER({ft_q}, {ft_q}{fk_q} IN __ids && NOT ISBLANK({ft_q}{uc_q})), "
+                              f"\"__v\", {ft_q}{uc_q}))) "
+                              f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
+            elif agg in ("count", "cnt"):
+                sort_dax = (ids_var
+                            + f"VAR __n = COUNTROWS(FILTER({ft_q}, {ft_q}{fk_q} IN __ids)) "
+                              f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
+            else:
+                sort_dax = (ids_var
+                            + f"VAR __n = SUMX(FILTER({ft_q}, {ft_q}{fk_q} IN __ids), {ft_q}{uc_q}) "
+                              f"RETURN IF(ISBLANK(__n), 999999999, {sign}__n)")
+            sort_block = _tg.generate_calc_column_tmdl(
+                sort_col,
+                f"matrix column computed-sort key for '{sp.get('worksheet')}'",
+                dax=sort_dax,
+                tmdl_type="int64",
+                is_hidden=True,
+            )
+            sorted_block = _tg.generate_calc_column_tmdl(
+                sorted_col,
+                f"sorted matrix column alias for '{sp.get('worksheet')}'",
+                dax=f"{dt_q}{dc_q}",
+                tmdl_type="string",
+                is_hidden=True,
+            )
+            sort_col_q = f"'{sort_col}'" if any(ch in sort_col for ch in " ()[]'") else sort_col
+            sb_lines = sorted_block.splitlines()
+            for idx_s, sline in enumerate(sb_lines):
+                if sline.strip().startswith("summarizeBy:"):
+                    sb_lines.insert(idx_s + 1, f"\t\tsortByColumn: {sort_col_q}")
+                    break
+            sorted_block = "\n".join(sb_lines) + "\n"
+            out_model[tpath] = _tg.enrich_table_tmdl(dim_tmdl, calc_columns=sort_block + "\n" + sorted_block)
+            sorted_col_by_key[key] = sorted_col
+
+        # Rebind the pivotTable's Columns projection from dim_c -> sorted_col (keeping displayName).
+        try:
+            j = json.loads(out_report[vpath])
+        except Exception:
+            continue
+        col_projs = ((((j.get("visual") or {}).get("query") or {}).get("queryState") or {}).get("Columns") or {}).get("projections") or []
+        rebound_any = False
+        for p in col_projs:
+            col_expr = (p.get("field") or {}).get("Column")
+            if (isinstance(col_expr, dict)
+                    and ((col_expr.get("Expression") or {}).get("SourceRef") or {}).get("Entity") == dim_t
+                    and col_expr.get("Property") == dim_c):
+                col_expr["Property"] = sorted_col
+                p["queryRef"] = f"{dim_t}.{sorted_col}"
+                p.setdefault("displayName", dim_c)
+                rebound_any = True
+        if rebound_any:
+            out_report[vpath] = json.dumps(j, indent=2)
+            applied.append({"table": dim_t, "column": dim_c, "sorted_column": sorted_col, "sort_column": f"{dim_c} Sort"})
+
+    if not applied:
+        return report_parts, model_parts, []
+    try:
+        _tg.stabilize_lineage_tags(out_model)
+    except AttributeError:
+        pass
+    return out_report, out_model, applied
 
 
 def _date_binding_from_model(res_report):
@@ -4989,6 +5356,18 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                         "visuals": len(swap_merges),
                         "pairs": [f"{m['active_ws']} <-> {m['collapsed_ws']}" for m in swap_merges],
                     }
+                    _recheck_openability_after_wrap(res_report, wrapped_model_parts)
+                report_parts, wrapped_model_parts, dyn_titles = _apply_dynamic_title_measures(
+                    report_parts, res.get("parts"), rebuilt)
+                if dyn_titles:
+                    res["parts"] = wrapped_model_parts
+                    entry["dynamic_titles"] = dyn_titles
+                    _recheck_openability_after_wrap(res_report, wrapped_model_parts)
+                report_parts, wrapped_model_parts, col_sorts = _apply_matrix_column_sorts(
+                    report_parts, res.get("parts"), rebuilt)
+                if col_sorts:
+                    res["parts"] = wrapped_model_parts
+                    entry["matrix_column_sorts"] = col_sorts
                     _recheck_openability_after_wrap(res_report, wrapped_model_parts)
                 if date_binding:
                     entry["date_rebind"] = {"date_table": date_binding["date_table"],
