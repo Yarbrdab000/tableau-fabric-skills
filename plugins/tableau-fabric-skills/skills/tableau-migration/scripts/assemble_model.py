@@ -1821,47 +1821,89 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if _k and _k in base_datatype_lookup:
                 r["datatype"] = base_datatype_lookup[_k]
                 break
+    direct_measure_tables = {}
     measure_tables = {}
     lineage_sources = {}  # {measure_name_lower: (tableau_formula, dax_str)}
     _known_t_lower = {str(t).lower(): t for t in (known_tables or ())}
-    _UNQUOTED_TBL_COL_RE = re.compile(r"(?<![A-Za-z0-9_'])\b([A-Za-z_][A-Za-z0-9_]*)\[")
     _BARE_DAX_MEAS_RE = re.compile(r"(?<![A-Za-z0-9_'\])])\[([^\]]+)\]")
-    _DAX_STR_RE = re.compile(r'"(?:[^"]|"")*"')
-    _QUOTED_TBL_RE = re.compile(r"'((?:[^']|'')+)'")
-    _TABLE_FN_BARE_RE = re.compile(
-        r"\b(?:COUNTROWS|FILTER|ALL|ALLSELECTED|ALLEXCEPT|VALUES|DISTINCT|SUMMARIZE|"
-        r"RELATEDTABLE|ISEMPTY|SUMX|AVERAGEX|MINX|MAXX|COUNTX|MEDIANX)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b",
-        re.IGNORECASE,
-    )
-    _TABLE_FN_QUOTED_RE = re.compile(
-        r"\b(?:COUNTROWS|FILTER|ALL|ALLSELECTED|ALLEXCEPT|VALUES|DISTINCT|SUMMARIZE|"
-        r"RELATEDTABLE|ISEMPTY|SUMX|AVERAGEX|MINX|MAXX|COUNTX|MEDIANX)\s*\(\s*'((?:[^']|'')+)'",
-        re.IGNORECASE,
-    )
 
     def _tables_from_dax(dax_str):
+        """Quote-aware single-pass extractor for DAX table references.
+
+        Skips double-quoted string literals (``"..."``) and bracketed identifiers (``[...]``),
+        collects single-quoted table names (``'Fact "A"'`` with ``''`` escapes intact), and
+        collects unquoted bare identifiers matching ``known_tables`` that are not function calls
+        (catching ``COUNTROWS(CALCULATETABLE(Fact1))``, ``Fact1[Col]``, etc.).
+        """
         if not isinstance(dax_str, str) or not dax_str:
             return set()
-        stripped = _DAX_STR_RE.sub('""', dax_str)
-        found = {
-            (m.group(1) or m.group(2)).replace("''", "'")
-            for m in _DIRECT_TABLE_REF_RE.finditer(stripped)
-        }
-        for m in _TABLE_FN_QUOTED_RE.finditer(stripped):
-            found.add(m.group(1).replace("''", "'"))
-        if _known_t_lower:
-            for m in _QUOTED_TBL_RE.finditer(stripped):
-                hit = _known_t_lower.get(m.group(1).replace("''", "'").lower())
-                if hit:
-                    found.add(hit)
-            for m in _UNQUOTED_TBL_COL_RE.finditer(stripped):
-                hit = _known_t_lower.get(m.group(1).lower())
-                if hit:
-                    found.add(hit)
-            for m in _TABLE_FN_BARE_RE.finditer(stripped):
-                hit = _known_t_lower.get(m.group(1).lower())
-                if hit:
-                    found.add(hit)
+        found = set()
+        n = len(dax_str)
+        i = 0
+        while i < n:
+            ch = dax_str[i]
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if dax_str[i] == '"':
+                        if i + 1 < n and dax_str[i + 1] == '"':
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "'":
+                i += 1
+                buf = []
+                while i < n:
+                    if dax_str[i] == "'":
+                        if i + 1 < n and dax_str[i + 1] == "'":
+                            buf.append("'")
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    buf.append(dax_str[i])
+                    i += 1
+                tname = "".join(buf)
+                if tname:
+                    if _known_t_lower:
+                        hit = _known_t_lower.get(tname.lower())
+                        if hit:
+                            found.add(hit)
+                    else:
+                        found.add(tname)
+                continue
+            if ch == "[":
+                i += 1
+                while i < n:
+                    if dax_str[i] == "]":
+                        if i + 1 < n and dax_str[i + 1] == "]":
+                            i += 2
+                            continue
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch.isalpha() or ch == "_":
+                start = i
+                i += 1
+                while i < n and (dax_str[i].isalnum() or dax_str[i] == "_"):
+                    i += 1
+                ident = dax_str[start:i]
+                # Skip function names (immediately followed by '(' modulo whitespace).
+                j = i
+                while j < n and dax_str[j].isspace():
+                    j += 1
+                if j < n and dax_str[j] == "(":
+                    continue
+                if _known_t_lower:
+                    hit = _known_t_lower.get(ident.lower())
+                    if hit:
+                        found.add(hit)
+                continue
+            i += 1
         return found
 
     for r in tablecalc_rows:
@@ -1872,7 +1914,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             measure_refs[cid] = entry
         _td = _tables_from_dax(r.get("dax"))
         if _td:
-            measure_tables[entry[0].lower()] = set(_td)
+            direct_measure_tables[entry[0].lower()] = set(_td)
         lineage_sources[entry[0].lower()] = (r.get("tableau_formula") or "", r.get("dax") or "")
     # Seed measure_refs with HUMAN-APPROVED / second-compiler keystones (``approved_calc_dax``)
     # BEFORE the deterministic fix-point below, so authoring an IRREDUCIBLE base -- e.g. a
@@ -1915,7 +1957,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 if _r and _r[0]:
                     _atabs.add(_r[0])
         if _atabs:
-            measure_tables[_aentry[0].lower()] = _atabs
+            direct_measure_tables[_aentry[0].lower()] = set(_atabs)
         lineage_sources[_aentry[0].lower()] = (_ac.get("formula") or "", _adax)
     pending = [c for c in (calcs or [])
                if (c.get("name") or "").lower() not in consumed_lower
@@ -1969,19 +2011,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 return match, bool(match[0])
         return (dax, reason, used, dtype), False
 
-    def _transitive_measure_tables(formula_text, direct_tables=None, calc_resolver=None):
+    def _direct_formula_tables(formula_text, direct_tables=None, calc_resolver=None):
         out_t = set(direct_tables or ())
-        for fr in field_references(formula_text or ""):
-            if fr["qualified"]:
-                continue
-            key_l = fr["caption"].strip().lower()
-            ref_ent = measure_refs.get(key_l)
-            if ref_ent:
-                out_t |= measure_tables.get(ref_ent[0].lower(), set())
-            elif calc_resolver is not None:
-                res = calc_resolver(fr["caption"])
-                if res and res[0]:
-                    out_t.add(res[0])
+        if calc_resolver is not None:
+            for fr in field_references(formula_text or ""):
+                if not fr["qualified"] and fr["caption"].strip().lower() not in measure_refs:
+                    res = calc_resolver(fr["caption"])
+                    if res and res[0]:
+                        out_t.add(res[0])
         return out_t
 
     changed = True
@@ -1994,13 +2031,13 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if cdax:
                 # The reference must name the measure as EMITTED, not as Tableau captioned it.
                 entry = (dax_safe_measure_name(cname), cdtype or "number")
-                t_lineage = _transitive_measure_tables(calc.get("formula", ""), _t) | _tables_from_dax(cdax)
-                # Deterministic translation overrides any pre-seeded approved_calc_dax entry, so
-                # REPLACE (never merge into) measure_tables so unused approval DAX cannot leak.
-                if t_lineage:
-                    measure_tables[entry[0].lower()] = set(t_lineage)
+                d_tables = set(_t or ()) | _tables_from_dax(cdax)
+                # Record ONLY direct source tables here; transitive closure is computed from final
+                # emitted expressions below so declaration/approval order can never leak stale lineage.
+                if d_tables:
+                    direct_measure_tables[entry[0].lower()] = d_tables
                 else:
-                    measure_tables.pop(entry[0].lower(), None)
+                    direct_measure_tables.pop(entry[0].lower(), None)
                 lineage_sources[entry[0].lower()] = (calc.get("formula", ""), cdax)
                 if cdtype == "number" and (is_related_fixed or (
                         nullable_measures and any(
@@ -2041,20 +2078,22 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 filter_graph=filter_graph, measure_tables=measure_tables)
             if _fdax:
                 entry = (dax_safe_measure_name(cname), _tableau_dtype(calc.get("datatype")))
-                f_lineage = _transitive_measure_tables(
+                f_tables = _direct_formula_tables(
                     calc.get("formula", ""), calc_resolver=_arc(calc)) | _tables_from_dax(_fdax)
-                if f_lineage:
-                    measure_tables[entry[0].lower()] = set(f_lineage)
+                if f_tables:
+                    direct_measure_tables[entry[0].lower()] = f_tables
                 else:
-                    measure_tables.pop(entry[0].lower(), None)
+                    direct_measure_tables.pop(entry[0].lower(), None)
                 lineage_sources[entry[0].lower()] = (calc.get("formula", ""), _fdax)
                 measure_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
                 if tid:
                     measure_refs[str(tid).strip().lower()] = entry
-    # Propagate measure source-table lineage to a full transitive fix-point across all
-    # deterministic, flag-gated, pass-1 table-calc, and pre-seeded approved_calc_dax measures so
-    # declaration/approval ordering can never leave a dependent measure missing its ancestor tables.
+    # Rebuild ``measure_tables`` from scratch from each measure's FINAL direct source tables, then
+    # propagate to a transitive fix-point across all deterministic, flag-gated, pass-1 table-calc,
+    # and surviving approved_calc_dax measures. Rebuilding from final direct tables guarantees that
+    # declaration order and overridden pre-seeded approvals can never leak stale tables downstream.
+    measure_tables = {m: set(direct_measure_tables.get(m, ())) for m in lineage_sources}
     if lineage_sources:
         _lin_changed = True
         while _lin_changed:

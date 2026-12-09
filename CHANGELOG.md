@@ -14,6 +14,19 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.415.0` -> `2.416.0`): quote-aware DAX table-lineage scanner, order-independent final-expression lineage rebuild, and top-level running-sum expression parsing.**
+  Replace regex string-stripping in `assemble_model._measures_part._tables_from_dax` with a
+  single-pass quote-aware DAX scanner that skips double-quoted string literals and `[...]`
+  identifiers, preserves single-quoted table names containing double quotes (`'Fact "A"'`), and
+  extracts unquoted bare table references in any table expression (e.g.
+  `COUNTROWS(CALCULATETABLE(Fact1))`). Record only direct source tables during translation and
+  rebuild `measure_tables` from scratch via transitive fix-point over final emitted expressions so
+  declaration order and overridden `approved_calc_dax` entries can never leak stale lineage into
+  downstream dependents. Validate top-level expression structure (`_dax_split_call` /
+  `_dax_is_top_level_running_sum`) in `migrate_estate._running_total_measure_names` so nested
+  running-sum ratios (`DIVIDE(SUMX(WINDOW(...)), SUMX(WINDOW(...)))`) are not misclassified as
+  running sums while direct and `IF`-guarded `SUMX(WINDOW(1, ABS, 0, REL, ...))` measures are.
+
 - **`tableau-migration` (skill `2.414.0` -> `2.415.0`): table-only DAX lineage, non-contaminating approval overrides, and running-sum-only window detection.**
   Extend `assemble_model._measures_part`'s `_tables_from_dax` to extract table-only DAX arguments
   (`COUNTROWS('Fact1')`, `FILTER`/`ALL`/`SUMMARIZE`/`VALUES`/iterators, quoted or bare known table

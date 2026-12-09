@@ -6030,17 +6030,22 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
     assert 'VAR __v = IF(ISBLANK(__raw), "", "" & __raw)' in mt_yr
     assert 'ISBLANK(__v) || __v = ""' not in mt_yr
 
-    # 6. Running-sum detection (2.414.0/2.415.0): detects SUMX(WINDOW(1, ABS, 0, REL, ...)) without
-    #    misclassifying ordinary <= MAX(...) date measures OR non-sum MAXX(WINDOW(...)) running max.
+    # 6. Running-sum detection (2.416.0): detects top-level SUMX(WINDOW(1, ABS, 0, REL)) and
+    #    IF-guarded forms without misclassifying nested ratios, MAXX(WINDOW), or ordinary <= MAX.
     rt_names = me._running_total_measure_names({
         "definition/tables/_Measures.tmdl": (
             "table _Measures\n"
             "\tmeasure 'WinRun' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
+            "\tmeasure 'GuardedRun' = IF(NOT(ISBLANK([Sales])), SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])), 0)\n"
+            "\tmeasure 'RunRatio' = DIVIDE(SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])), SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Goal])))\n"
+            "\tmeasure 'RunDiv' = SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales])) / SUMX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Goal]))\n"
             "\tmeasure 'RunMax' = MAXX(WINDOW(1, ABS, 0, REL, ORDERBY('D'[M], ASC)), CALCULATE([Sales]))\n"
             "\tmeasure 'OrdMax' = CALCULATE(SUM('F'[Amt]), 'F'[Dt] <= MAX('F'[Dt]))\n"
         )
     })
-    assert "winrun" in rt_names and "runmax" not in rt_names and "ordmax" not in rt_names
+    assert "winrun" in rt_names and "guardedrun" in rt_names
+    assert "runratio" not in rt_names and "rundiv" not in rt_names
+    assert "runmax" not in rt_names and "ordmax" not in rt_names
 
     # 7. Identical-measure card swap emits SWITCH when ONLY collapsed_ws has a row-predicate filter.
     vp_id = "definition/pages/p1/visuals/idcard/visual.json"

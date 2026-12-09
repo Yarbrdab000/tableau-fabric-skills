@@ -3976,13 +3976,29 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     assert m_by_name["WinGood"]["status"] == "translated"
     assert m_by_name["WinBad"]["status"] == "stub"
 
-    # 2b. Table-only DAX (COUNTROWS('Fact1')) is tracked in lineage, and unused stale
-    #     approved_calc_dax never contaminates a deterministically translated measure's lineage.
+    # 2b. Table-only DAX (COUNTROWS(CALCULATETABLE(Fact1))), quoted table names containing double
+    #     quotes ('Fact "A"'), and downstream dependent declared BEFORE its deterministically
+    #     translated base with a stale unused Fact2 approval.
+    fg_q = build_filter_propagation_graph([
+        {"from_table": "Fact1", "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
+        {"from_table": "Fact2", "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
+        {"from_table": 'Fact "A"', "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
+    ])
+    f_res_q = lambda k: {
+        "Value": ("Fact1", "Value", "double"),
+        "DimName": ("Dim", "DimName", "string"),
+        "OtherKey": ("Fact2", "OtherKey", "string"),
+        "QuotedVal": ('Fact "A"', "Val", "double"),
+    }.get(k)
     m_calcs2 = [
         {"name": "RowCnt", "internal_name": "C_rc", "formula": "UNKNOWN_FN()"},
+        {"name": "QuotedM", "internal_name": "C_qm", "formula": "UNKNOWN_Q()"},
+        # Dependent declared BEFORE DetF1 while DetF1 carries a stale Fact2 approval!
+        {"name": "DepBeforeBase", "internal_name": "C_dbb", "formula": "[DetF1] * 2"},
         {"name": "DetF1", "internal_name": "C_df1", "formula": "SUM([Value])"},
         {"name": "WinRowBad", "internal_name": "C_wrb", "formula": "WINDOW_SUM([RowCnt])"},
-        {"name": "WinDetOk", "internal_name": "C_wdo", "formula": "WINDOW_SUM([DetF1])"},
+        {"name": "WinQuotedBad", "internal_name": "C_wqb", "formula": "WINDOW_SUM([QuotedM])"},
+        {"name": "WinDepOk", "internal_name": "C_wdo", "formula": "WINDOW_SUM([DepBeforeBase])"},
     ]
     tc_usages2 = [
         TableCalcUsage(
@@ -3992,23 +4008,31 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
             cols=(),
         ),
         TableCalcUsage(
-            worksheet="S2", instance="usr:C_wdo:qk", column="C_wdo", caption="WinDetOk",
-            kind="field", formula="WINDOW_SUM([DetF1])", ordering_type="Field",
+            worksheet="S1b", instance="usr:C_wqb:qk", column="C_wqb", caption="WinQuotedBad",
+            kind="field", formula="WINDOW_SUM([QuotedM])", ordering_type="Field",
+            ordering_fields=("OtherKey",), rows=(Pill("none:OtherKey:nk", "OtherKey", "None"),),
+            cols=(),
+        ),
+        TableCalcUsage(
+            worksheet="S2", instance="usr:C_wdo:qk", column="C_wdo", caption="WinDepOk",
+            kind="field", formula="WINDOW_SUM([DepBeforeBase])", ordering_type="Field",
             ordering_fields=("DimName",), rows=(Pill("none:DimName:nk", "DimName", "None"),),
             cols=(),
         ),
     ]
     _tmdl2, mrep2, _ = am._measures_part(
-        m_calcs2, f_res, known_tables={"Fact1", "Fact2", "Dim"},
+        m_calcs2, f_res_q, known_tables={"Fact1", "Fact2", "Dim", 'Fact "A"'},
         approved_calc_dax={
-            "RowCnt": "COUNTROWS('Fact1')",
+            "RowCnt": "COUNTROWS(CALCULATETABLE(Fact1))",
+            "QuotedM": 'SUM(\'Fact "A"\'[Val])',
             "DetF1": "SUM('Fact2'[OtherKey])",  # stale unused approval referencing Fact2
         },
-        table_calc_usages=tc_usages2, filter_graph=fg,
+        table_calc_usages=tc_usages2, filter_graph=fg_q,
     )
     m2 = {r["measure"]: r for r in mrep2}
     assert m2["WinRowBad"]["status"] == "stub"
-    assert m2["WinDetOk"]["status"] == "translated"
+    assert m2["WinQuotedBad"]["status"] == "stub"
+    assert m2["WinDepOk"]["status"] == "translated"
 
     # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.
     fg_bidi = build_filter_propagation_graph([

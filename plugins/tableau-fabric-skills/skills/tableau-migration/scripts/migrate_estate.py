@@ -2733,8 +2733,100 @@ def _unique_swap_measure_name(base_label, suffix, reserved_lower):
     return out
 
 
+def _dax_split_call(expr):
+    """If ``expr`` is a single top-level call ``FN(arg1, arg2, ...)`` spanning the entire string,
+    return ``(FN_UPPER, [arg1, arg2, ...])``; otherwise ``None``."""
+    s = (expr or "").strip()
+    while s.startswith("(") and s.endswith(")"):
+        # Peel matching outer parentheses only if they span the entire expression.
+        depth = 0
+        in_dq = in_sq = False
+        wraps = True
+        for i, ch in enumerate(s):
+            if in_dq:
+                if ch == '"':
+                    in_dq = False
+            elif in_sq:
+                if ch == "'":
+                    in_sq = False
+            elif ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(s) - 1:
+                    wraps = False
+                    break
+        if wraps and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)\s*\(", s)
+    if not m or not s.endswith(")"):
+        return None
+    fn = m.group(1).upper()
+    inner_start = m.end()
+    args = []
+    depth = 1
+    in_dq = in_sq = False
+    arg_start = inner_start
+    for i in range(inner_start, len(s)):
+        ch = s[i]
+        if in_dq:
+            if ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        elif ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                if i != len(s) - 1:
+                    return None  # trailing operator/tokens after call, e.g. SUMX(...) / SUMX(...)
+                args.append(s[arg_start:i].strip())
+                return fn, args
+        elif ch == "," and depth == 1:
+            args.append(s[arg_start:i].strip())
+            arg_start = i + 1
+    return None
+
+
+def _dax_is_top_level_running_sum(expr):
+    """True iff the whole DAX expression is a top-level cumulative SUM (or a single ``IF`` guard
+    wrapping one with a ``0`` / ``BLANK()`` fallback), never a nested ratio like ``DIVIDE(SUMX, SUMX)``."""
+    call = _dax_split_call(expr)
+    if not call:
+        return False
+    fn, args = call
+    if fn == "SUMX" and len(args) == 2:
+        tbl_call = _dax_split_call(args[0])
+        if tbl_call:
+            tfn, targs = tbl_call
+            if tfn == "WINDOW" and len(targs) >= 4:
+                if [a.upper() for a in targs[:4]] == ["1", "ABS", "0", "REL"]:
+                    return True
+            if tfn == "FILTER" and len(targs) == 2:
+                if targs[0].strip().upper().startswith("ALLSELECTED("):
+                    return True
+    if fn == "IF" and len(args) in (2, 3):
+        if len(args) == 3 and args[2].strip().upper() not in ("0", "BLANK()"):
+            return False
+        return _dax_is_top_level_running_sum(args[1])
+    return False
+
+
 def _running_total_measure_names(model_parts):
-    """Return lowercased names of ``_Measures`` measures that already compute a running total."""
+    """Return lowercased names of ``_Measures`` measures whose overall expression already computes
+    a cumulative running sum."""
     tmdl = (model_parts or {}).get("definition/tables/_Measures.tmdl")
     if not isinstance(tmdl, str):
         return set()
@@ -2745,23 +2837,16 @@ def _running_total_measure_names(model_parts):
     def _flush():
         if not cur_name:
             return
-        expr_upper = "\n".join(
+        expr_lines = [
             ln for ln in cur_lines
             if not ln.upper().startswith(("ANNOTATION ", "FORMATSTRING:", "LINEAGETAG:", "DISPLAYFOLDER:"))
-        ).upper()
-        tform_upper = "\n".join(
-            ln for ln in cur_lines[1:] if ln.upper().startswith("ANNOTATION TABLEAUFORMULA")
-        ).upper()
+        ]
+        raw_expr = "\n".join(expr_lines)
+        rhs = raw_expr.split("=", 1)[1].strip() if "=" in raw_expr else ""
         tby_upper = "\n".join(
             ln for ln in cur_lines[1:] if ln.upper().startswith("ANNOTATION TRANSLATEDBY")
         ).upper()
-        has_running_formula = "RUNNING_SUM(" in tform_upper
-        has_running_window_dax = (
-            "SUMX(FILTER(ALLSELECTED(" in expr_upper
-            or bool(re.search(r"\bSUMX\s*\(\s*WINDOW\s*\(\s*1\s*,\s*ABS\s*,\s*0\s*,\s*REL\b", expr_upper))
-        )
-        has_running_tby = ("RUNNING TOTAL" in tby_upper or "RUNNING_SUM" in tby_upper)
-        if has_running_formula or has_running_window_dax or has_running_tby:
+        if _dax_is_top_level_running_sum(rhs) or "RUNNING TOTAL" in tby_upper or "RUNNING_SUM" in tby_upper:
             out.add(cur_name.lower())
 
     for ln in tmdl.splitlines():
