@@ -2880,7 +2880,7 @@ def find_related_home(tables_used, relationships):
 
 def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measure_refs=None,
                                   known_tables=None, inline_calcs=None, related_tables=None,
-                                  conformed_hubs=None):
+                                  conformed_hubs=None, filter_graph=None, measure_tables=None):
     """Translate a SAFE-subset Tableau calc to DAX. Returns (dax|None, reason, tables_used).
 
     dax is None on any unsupported construct -> caller keeps the inert `= 0` stub.
@@ -2910,11 +2910,17 @@ def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measur
     generated ``Date`` calendar) excluded as TRANSIT nodes in the cross-table COUNTD-IF path search,
     so a spurious same-calendar-date co-occurrence path never masks the single faithful FK path.
     Default None -> byte-identical prior output.
+    filter_graph({src_table: set(dst_tables)}) | None: directed active filter-propagation graph
+    (build_filter_propagation_graph) enabling connected 2-table idempotent MIN/MAX iterators over
+    ``GENERATE(VALUES(...), CALCULATETABLE(...))``. Default None -> single-table-only MIN/MAX.
+    measure_tables({measure_name_lower: set(tables)}) | None: transitive source-table lineage of
+    referenced measures, propagated into ``_Parser.measure_ref_tables``.
     """
     dax, reason, tables_used, _dtype = translate_tableau_calc_to_dax_typed(
         formula, resolver, param_resolver=param_resolver, measure_refs=measure_refs,
         known_tables=known_tables, inline_calcs=inline_calcs, related_tables=related_tables,
-        conformed_hubs=conformed_hubs)
+        conformed_hubs=conformed_hubs, filter_graph=filter_graph,
+        measure_tables=measure_tables)
     return dax, reason, tables_used
 
 
@@ -3488,7 +3494,7 @@ def is_param_dispatcher_calc(formula):
 def translate_param_dispatcher_calc(formula, resolver, param_resolver=None, measure_refs=None,
                                     known_tables=None, inline_calcs=None, related_tables=None,
                                     conformed_hubs=None, stub_measure_refs=None,
-                                    exclude_keys=None):
+                                    exclude_keys=None, filter_graph=None, measure_tables=None):
     """Rescue a PARAMETER DISPATCHER that stubs wholesale because ONE branch will not translate.
 
     ``CASE [Parameters].[P] WHEN 1 THEN <a> WHEN 2 THEN <b> WHEN 3 THEN <c> END`` is a dashboard's
@@ -3547,7 +3553,8 @@ def translate_param_dispatcher_calc(formula, resolver, param_resolver=None, meas
         return _translate_measure_toks(
             stream, resolver, param_resolver=param_resolver, measure_refs=refs,
             known_tables=known_tables, inline_calcs=inline_calcs,
-            related_tables=related_tables, conformed_hubs=conformed_hubs)
+            related_tables=related_tables, conformed_hubs=conformed_hubs,
+            filter_graph=filter_graph, measure_tables=measure_tables)
 
     skip = {str(k or "").strip().lower() for k in (exclude_keys or ())}
     pool = {str(k or "").strip().lower(): v for k, v in (stub_measure_refs or {}).items()}

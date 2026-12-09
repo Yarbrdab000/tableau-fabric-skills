@@ -3896,6 +3896,83 @@ def test_2411_island_isolation_escaping_helper_collision_and_bucket_filename_san
     assert fbs["Is Map"]["source_datasource"] == "Sales"
 
 
+def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_filter_graph():
+    """2.413.0 rubber-duck round-2 hardening:
+    1. _calc_columns_part enforces multi-island isolation during final column emission (including
+       row-invariant inline refs) so island A never binds to an unresolved id from island B.
+    2. _measures_part propagates measure_tables transitively (Base -> Dependent -> WINDOW_SUM) so
+       an unrelated fact table addressing Dependent is rejected.
+    3. translate_flag_gated_measure forwards filter_graph into the THEN body.
+    """
+    from calc_to_dax import build_filter_propagation_graph
+
+    # 1. Final column emission isolation across islands (physical AND row-invariant refs).
+    dim_calcs = [
+        {"name": "Score B", "internal_name": "C_only_b", "datasource": "IslandB",
+         "formula": "[ValB] + 1"},
+        {"name": "Const B", "internal_name": "C_const_b", "datasource": "IslandB",
+         "formula": "42"},
+        {"name": "Bad A Ref Physical", "internal_name": "C_bad_a1", "datasource": "IslandA",
+         "formula": "[C_only_b] + [ValA]"},
+        {"name": "Bad A Ref Const", "internal_name": "C_bad_a2", "datasource": "IslandA",
+         "formula": "[C_const_b] + [ValA]"},
+    ]
+    res_map = {
+        "IslandA": lambda k: {"ValA": ("FactA", "ValA", "double")}.get(k),
+        "IslandB": lambda k: {"ValB": ("FactB", "ValB", "double")}.get(k),
+    }
+    by_tbl, rep, _ = am._calc_columns_part(
+        dim_calcs, lambda _k: None, "FactA", known_tables={"FactA", "FactB"},
+        resolve_for=res_map.get,
+    )
+    by_name = {r["column"]: r for r in rep}
+    assert by_name["Score B"]["status"] == "translated"
+    assert by_name["Bad A Ref Physical"]["status"] == "stub"
+    assert by_name["Bad A Ref Const"]["status"] == "stub"
+    assert "'FactB'" not in (by_tbl.get("FactA") or "")
+
+    # 2. Transitive measure lineage blocks WINDOW_SUM over Dependent addressed by unrelated Fact2.
+    fg = build_filter_propagation_graph([
+        {"from_table": "Fact1", "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
+        {"from_table": "Fact2", "from_col": "DimId", "to_table": "Dim", "to_col": "Id"},
+    ])
+    f_res = lambda k: {
+        "Value": ("Fact1", "Value", "double"),
+        "OtherKey": ("Fact2", "OtherKey", "string"),
+    }.get(k)
+    m_calcs = [
+        {"name": "Base", "internal_name": "C_base", "formula": "SUM([Value])"},
+        {"name": "Dependent", "internal_name": "C_dep", "formula": "[Base] * 2"},
+        {"name": "WinBad", "internal_name": "C_win", "formula": "WINDOW_SUM([Dependent])"},
+    ]
+    tc_usages = [{
+        "calc_type": "window_sum", "calc_id": "C_win", "field_caption": "WinBad",
+        "formula": "WINDOW_SUM([Dependent])",
+        "addressing": ["OtherKey"], "partitioning": [],
+        "worksheet": "Sheet1", "calc_instance_token": "usr:C_win:qk",
+    }]
+    _tmdl, mrep, _ = am._measures_part(
+        m_calcs, f_res, known_tables={"Fact1", "Fact2", "Dim"},
+        table_calc_usages=tc_usages, filter_graph=fg,
+    )
+    m_by_name = {r["measure"]: r for r in mrep}
+    assert m_by_name["Base"]["status"] == "translated"
+    assert m_by_name["Dependent"]["status"] == "translated"
+    assert m_by_name["WinBad"]["status"] == "stub"
+
+    # 3. translate_flag_gated_measure forwards filter_graph into the THEN body.
+    fg_bidi = build_filter_propagation_graph([
+        {"from_table": "T1", "from_col": "Id", "to_table": "T2", "to_col": "Id", "cross_filter": "both"},
+    ])
+    t_res = lambda k: {"A": ("T1", "A", "string"), "B": ("T2", "B", "string")}.get(k)
+    fdax, freason = am.translate_flag_gated_measure(
+        'IF MAX([Date Flag]) THEN MIN([A] + " " + [B]) END',
+        t_res, {"date flag": "Date Flag"}, known_tables={"T1", "T2"},
+        filter_graph=fg_bidi,
+    )
+    assert freason == "ok" and fdax and "GENERATE(" in fdax
+
+
 
 
 

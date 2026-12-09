@@ -14,6 +14,26 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.412.0` -> `2.413.0`): second-pass rubber-duck hardening of 3-way chart swaps, non-doubled running totals, bucket-filtered swaps & dimension-only visuals, multi-island final column emission, transitive window lineage, numeric dynamic titles, and `filter_graph` forwarding.**
+  Emit explicit `SWITCH` branches for every collapsed state in 3-way+ cartesian chart swaps in
+  `migrate_estate._apply_parameter_sheet_swap_merges`, detect already-accumulated running-total
+  measures via `_running_total_measure_names` so collapsed running-sum charts never double-wrap in
+  a second `SUMX(FILTER(ALLSELECTED(...)))`, and propagate disconnected `param_buckets` + collapsed
+  row-predicate `FILTER(...)` clauses onto collapsed swap branches. Attach a visual-level keep-flag
+  measure filter (`COUNTROWS(FILTER(...)) > 0`) to dimension-only visuals on pages with disconnected
+  `param_bucket` slicers in `_apply_row_predicate_wrapped_measures`. Coerce dynamic title
+  `SELECTEDVALUE` via `"" & __raw` in `_apply_dynamic_title_measures` so numeric/date columns never
+  hit a DAX Integer-vs-Text comparison error. Tighten `twb_to_pbir._collect_dashboard_swap_pairs`
+  `can_merge_chart` to require 2-series active charts and <=1-series collapsed charts before marking
+  a collapsed sheet placed. Enforce multi-island isolation during final calc-column emission and
+  row-invariant inline refs in `assemble_model` (preserving exact declaring `datasources` lists on
+  deduplicated zero-field constants in `migrate_estate`), propagate `measure_tables` transitively
+  across dependent measures (`Base -> Dependent -> WINDOW_*`), and forward `filter_graph` /
+  `measure_tables` through public `calc_to_dax.translate_tableau_calc_to_dax`,
+  `translate_param_dispatcher_calc`, and `assemble_model.translate_flag_gated_measure`. Verified
+  across all 34 pinned corpus workbooks (`298/306`, `8` stubs, `91` rebuilt / `90` warned visuals)
+  and full pytest suite (`5,855 passed`).
+
 - **`tableau-migration` (skill `2.411.0` -> `2.412.0`): rubber-duck hardening of PBIR sheet-swap merges, page bucket slicers, KPI label filtering, dynamic titles, matrix sort keys, and warning verification.**
   Propagate disconnected `param_buckets` slicers to sibling data visuals on the same report page in
   `migrate_estate._apply_row_predicate_wrapped_measures`. Group dashboard sheet-swap pairs by

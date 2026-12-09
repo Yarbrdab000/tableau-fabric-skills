@@ -5540,7 +5540,8 @@ def test_apply_dynamic_title_measures_binds_measure_and_prunes_warning():
     mname = bound[0]["measure"]
     mt = out_m["definition/tables/_Measures.tmdl"]
     assert f"measure '{mname}' =" in mt
-    assert "VAR __v = SELECTEDVALUE('Service'[UnitOfMeasurement])" in mt
+    assert "VAR __raw = SELECTEDVALUE('Service'[UnitOfMeasurement])" in mt
+    assert 'VAR __v = IF(ISBLANK(__raw), "", "" & __raw)' in mt
     assert "MIN(" not in mt
     assert '" by State"' in mt
     j_ok = json.loads(out_r[vp_ok])
@@ -5900,6 +5901,134 @@ def test_2412_three_way_swap_escaping_page_bucket_slicer_and_matrix_sort_types()
     assert len(applied) == 2 and all(a.get("static_refresh_sort") is True for a in applied)
     assert "NOT ISBLANK('F'[Score])" in mm["definition/tables/DimCnt.tmdl"]
     assert "dataType: double" in mm["definition/tables/DimSum.tmdl"].split("column 'Name Sort'")[1]
+
+
+def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
+    """2.413.0 rubber-duck round-2 hardening:
+    1. 3-way chart swap keeps explicit SWITCH branch for state B matching active y1_dax.
+    2. Chart swap does NOT double-accumulate a collapsed projection already binding a running total.
+    3. Card swap preserves disconnected page-level param_bucket FILTER(...) on collapsed branches.
+    4. Dimension-only visual on a page with a param_bucket slicer gets a visual-level keep-flag filter.
+    5. Numeric dynamic title coerces SELECTEDVALUE via ``"" & __raw`` instead of int-vs-text compare.
+    """
+    # 1 & 2. 3-way chart swap + non-doubled running total measure.
+    vp_c = "definition/pages/p1/visuals/chart1/visual.json"
+    ch = {"name": "chart1", "visual": {"visualType": "clusteredColumnChart", "query": {"queryState": {
+        "Category": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Date"}}, "Property": "Month"}}}]},
+        "Y": {"projections": [
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "PY"}}, "nativeQueryRef": "PY"},
+            {"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CY"}}, "nativeQueryRef": "CY"},
+        ]},
+    }}}}
+    m_ch = {
+        "definition/tables/_Measures.tmdl": (
+            "table _Measures\n"
+            "\tmeasure PY = SUM('F'[PY])\n"
+            "\tmeasure CY = SUM('F'[CY])\n"
+            "\tmeasure 'CY Running' = SUMX(FILTER(ALLSELECTED('Date'[Month]), 'Date'[Month] <= MAX('Date'[Month])), CALCULATE([CY]))\n"
+            "\t\tannotation TranslatedBy = deterministic (table calculation)\n"
+            "\tmeasure Goal = 50\n"
+            "\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n"
+        ),
+        "definition/tables/Date.tmdl": "table Date\n\tcolumn Month\n\t\tdataType: string\n",
+        "definition/tables/ViewParam.tmdl": "table ViewParam\n\tcolumn ViewParam\n\t\tdataType: string\n",
+    }
+    rl_obj = {"y1AxisReferenceLine": [{"properties": {
+        "displayName": {"expr": {"Literal": {"Value": "'Goal'"}}},
+        "value": {"expr": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Goal"}}},
+    }}]}
+    rebuilt_ch = {"ir": {"dashboard_swap_pairs": [
+        {
+            "param_id": "P", "param_caption": "View", "active_ws": "A", "collapsed_ws": "B",
+            "active_val": "StateA", "collapsed_val": "StateB", "active_visuals": ["chart1"],
+            "collapsed_visual_type": "column", "collapsed_has_running_sum": False,
+            "collapsed_state": {"Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CY"}}}]}},
+            "collapsed_ref_lines": rl_obj, "collapsed_extra_filters": [],
+        },
+        {
+            "param_id": "P", "param_caption": "View", "active_ws": "A", "collapsed_ws": "C",
+            "active_val": "StateA", "collapsed_val": "StateC", "active_visuals": ["chart1"],
+            "collapsed_visual_type": "column", "collapsed_has_running_sum": True,
+            "collapsed_state": {"Y": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "CY Running"}}}]}},
+            "collapsed_ref_lines": rl_obj, "collapsed_extra_filters": [],
+        },
+    ]}}
+    _r_ch, out_m_ch, _ = me._apply_parameter_sheet_swap_merges(
+        {vp_c: json.dumps(ch)}, m_ch, rebuilt_ch,
+        {"values": {"P": {"table": "ViewParam", "measure": "ViewParam Value", "caption": "View"}}},
+    )
+    mt_ch = out_m_ch["definition/tables/_Measures.tmdl"]
+    assert '"StateA", [CY], "StateB", [CY], "StateC", [CY Running]' in mt_ch
+    # Must NOT double-wrap [CY Running] in a second SUMX(FILTER(ALLSELECTED(...))).
+    assert mt_ch.count("SUMX(FILTER(ALLSELECTED(") == 1
+
+    # 3 & 4. Bucket slicer propagates to BOTH collapsed swap branch AND dimension-only tableEx.
+    vp_sl = "definition/pages/p1/visuals/sl1/visual.json"
+    vp_card = "definition/pages/p1/visuals/card1/visual.json"
+    vp_dim = "definition/pages/p1/visuals/dim1/visual.json"
+    sl_j = {"name": "sl1", "visual": {"visualType": "slicer", "query": {"queryState": {
+        "Values": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "GoalBucket"}}, "Property": "GoalBucket"}}}]}
+    }}}}
+    card_j = {"name": "card1", "visual": {"visualType": "multiRowCard", "query": {"queryState": {
+        "Values": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Sales"}}, "nativeQueryRef": "Sales"}]}
+    }}}}
+    dim_j = {"name": "dim1", "visual": {"visualType": "tableEx", "query": {"queryState": {
+        "Values": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Fact"}}, "Property": "Customer"}}}]}
+    }}}}
+    m_bd = {
+        "definition/tables/_Measures.tmdl": "table _Measures\n\tmeasure Sales = SUM('Fact'[Amt])\n\tmeasure Profit = SUM('Fact'[Prof])\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Fact.tmdl": "table Fact\n\tcolumn Customer\n\t\tdataType: string\n\tcolumn Amt\n\t\tdataType: double\n\tcolumn Prof\n\t\tdataType: double\n",
+        "definition/tables/ViewParam.tmdl": "table ViewParam\n\tcolumn ViewParam\n\t\tdataType: string\n",
+    }
+    res_rep = {"param_buckets": [{
+        "calc_name": "GoalBucket", "table": "GoalBucket", "column": "GoalBucket",
+        "source_table": "Fact", "bucket_dax": 'IF(\'Fact\'[Amt] >= 10, "Above", "Below")',
+    }]}
+    rebuilt_bd = {
+        "candidate_records": [
+            {"visual": "card1", "worksheet": "CardA"},
+            {"visual": "dim1", "worksheet": "CustTable"},
+        ],
+        "ir": {"dashboard_swap_pairs": [{
+            "param_id": "P", "param_caption": "View", "active_ws": "CardA", "collapsed_ws": "CardB",
+            "active_val": "Sales", "collapsed_val": "Profit", "active_visuals": ["card1"],
+            "collapsed_visual_type": "card", "collapsed_has_running_sum": False,
+            "collapsed_state": {"Values": {"projections": [{"field": {"Measure": {"Expression": {"SourceRef": {"Entity": "_Measures"}}, "Property": "Profit"}}}]}},
+            "collapsed_ref_lines": {}, "collapsed_extra_filters": [],
+        }]},
+    }
+    rp1, mp1, wraps1 = me._apply_row_predicate_wrapped_measures(
+        {vp_sl: json.dumps(sl_j), vp_card: json.dumps(card_j), vp_dim: json.dumps(dim_j)},
+        m_bd, rebuilt_bd, res_rep,
+    )
+    dim_after = json.loads(rp1[vp_dim])
+    assert any(f.get("name", "").startswith("parambucket-flag-") for f in (dim_after.get("filterConfig") or {}).get("filters") or [])
+    assert "COUNTROWS(FILTER('Fact'," in mp1["definition/tables/_Measures.tmdl"]
+
+    rp2, mp2, _ = me._apply_parameter_sheet_swap_merges(
+        rp1, mp1, rebuilt_bd,
+        {"values": {"P": {"table": "ViewParam", "measure": "ViewParam Value", "caption": "View"}}},
+        res_report=res_rep,
+    )
+    mt_bd = mp2["definition/tables/_Measures.tmdl"]
+    assert 'CALCULATE([Profit], FILTER(\'Fact\', NOT ISFILTERED(\'GoalBucket\'[GoalBucket])' in mt_bd
+
+    # 5. Numeric dynamic title uses text coercion ("" & __raw) so integer Year never compares to "".
+    vp_t = "definition/pages/p1/visuals/v_yr/visual.json"
+    m_yr = {
+        "definition/tables/_Measures.tmdl": "table _Measures\n\tpartition _Measures = calculated\n\t\tsource = Row(\"Value\", BLANK())\n",
+        "definition/tables/Date.tmdl": "table Date\n\tcolumn Year\n\t\tdataType: int64\n",
+    }
+    _rt, out_m_yr, _ = me._apply_dynamic_title_measures(
+        {vp_t: json.dumps({"name": "v_yr", "visual": {"visualType": "barChart"}})}, m_yr,
+        {"ir": {"dynamic_title_bindings": [{
+            "visual_path": vp_t, "worksheet": "Annual", "entity": "Date", "property": "Year",
+            "prefix": "Sales ", "suffix": "", "fallback": "All Years",
+        }]}},
+    )
+    mt_yr = out_m_yr["definition/tables/_Measures.tmdl"]
+    assert 'VAR __v = IF(ISBLANK(__raw), "", "" & __raw)' in mt_yr
+    assert 'ISBLANK(__v) || __v = ""' not in mt_yr
 
 
 

@@ -667,6 +667,7 @@ def extract_calculations(xml_text, *, include_dimensions=False):
         used.add(alt.lower())
         return alt
 
+    dim_by_sig = {}
     for col in (e for e in root.iter() if _local(e.tag) == "column"):
         calc_el = next((c for c in list(col) if _local(c.tag) == "calculation"), None)
         if calc_el is None:
@@ -700,7 +701,17 @@ def extract_calculations(xml_text, *, include_dimensions=False):
             # Zero-field constants like ``TODAY()`` stay single-copy.
             per_island_dim = ("[" in formula)
             emitted = _claim(caption, formula, col, row_filter=per_island_dim)
+            cur_ds = col_ds.get(id(col))
             if emitted is None:
+                # When a zero-field constant (e.g. ``TODAY()``) is declared identically in multiple
+                # datasources, record every declaring datasource on the kept single-copy entry so
+                # multi-island ref isolation makes it visible ONLY to the islands that declared it.
+                if not per_island_dim and cur_ds:
+                    prev = dim_by_sig.get((caption.lower(), formula.strip()))
+                    if prev is not None:
+                        dss = prev.setdefault("datasources", [prev["datasource"]] if prev.get("datasource") else [])
+                        if cur_ds not in dss:
+                            dss.append(cur_ds)
                 skipped.append({"name": caption, "reason": "duplicate calculated-field name"})
                 continue
             dim_entry = {"name": emitted, "formula": formula, "role": role}
@@ -708,7 +719,9 @@ def extract_calculations(xml_text, *, include_dimensions=False):
                 dim_entry["internal_name"] = internal_name
             if emitted != caption:
                 dim_entry["base_name"] = caption
-            dim_entry["datasource"] = col_ds.get(id(col))
+            dim_entry["datasource"] = cur_ds
+            if not per_island_dim:
+                dim_by_sig[(caption.lower(), formula.strip())] = dim_entry
             dim_calcs.append(dim_entry)
             continue
         emitted = _claim(caption, formula, col)
@@ -2386,7 +2399,86 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                 pending.append((proj, key, base_dax))
             if failed:
                 break
-        if failed or not pending:
+        if failed:
+            continue
+        if not pending:
+            # Dimension-only visual (e.g. a tableEx showing only Customer) on a page carrying a
+            # disconnected param_bucket slicer: attach a visual-level keep-flag measure filter so
+            # selecting a bucket still filters the visual's rows.
+            has_col_proj = any(
+                isinstance(proj, dict) and isinstance(proj.get("field"), dict)
+                and "Column" in proj["field"]
+                for role_spec in qs.values() if isinstance(role_spec, dict)
+                for proj in (role_spec.get("projections") or [])
+            )
+            if not (active_buckets and has_col_proj):
+                continue
+            b_rf_key = ("__dim_keep_flag__", tuple((rf["table"], rf["predicate_dax"]) for rf in row_filters))
+            f_wrap = wrap_cache.get(b_rf_key)
+            if f_wrap is None:
+                srcs = sorted(
+                    {s.get("token") for s in (specs or []) if s.get("token")}
+                    | {b.get("calc_name") for b in active_buckets if b.get("calc_name")}
+                )
+                base_fname = f"{srcs[0] if srcs else 'Bucket'} Keep Flag"
+                fname, fidx = base_fname, 2
+                while fname.lower() in reserved_lower:
+                    fname = f"{base_fname} {fidx}"
+                    fidx += 1
+                reserved_lower.add(fname.lower())
+                checks = " && ".join(
+                    f"COUNTROWS(FILTER({_dax_table_ref(rf['table'])}, {rf['predicate_dax']})) > 0"
+                    for rf in row_filters
+                )
+                fdax = f"IF({checks}, 1)"
+                fblock = _tg.generate_measure_tmdl(
+                    fname,
+                    "filtered by %s" % ", ".join(srcs) if srcs else "",
+                    fdax,
+                    translated_by="deterministic (dynamic parameter-bucket visual keep-flag)")
+                f_wrap = {"name": fname, "block": fblock, "dax": fdax}
+                wrap_cache[b_rf_key] = f_wrap
+                measure_blocks.append(fblock)
+            fc = j.setdefault("filterConfig", {})
+            flist = fc.setdefault("filters", [])
+            already = any(
+                isinstance(it, dict)
+                and (((it.get("field") or {}).get("Measure") or {}).get("Property") == f_wrap["name"])
+                for it in flist
+            )
+            if not already:
+                f_alias = "m"
+                flist.append({
+                    "name": f"parambucket-flag-{len(flist)}",
+                    "field": {
+                        "Measure": {
+                            "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                            "Property": f_wrap["name"],
+                        }
+                    },
+                    "type": "Advanced",
+                    "filter": {
+                        "Version": 2,
+                        "From": [{"Name": f_alias, "Entity": "_Measures", "Type": 0}],
+                        "Where": [{"Condition": {"Comparison": {
+                            "ComparisonKind": 0,
+                            "Left": {
+                                "Measure": {
+                                    "Expression": {"SourceRef": {"Source": f_alias}},
+                                    "Property": f_wrap["name"],
+                                }
+                            },
+                            "Right": {"Literal": {"Value": "1L"}},
+                        }}}],
+                    },
+                    "howCreated": "User",
+                })
+                out_report[path] = json.dumps(j, indent=2)
+                wrapped.append({
+                    "visual": vis_name,
+                    "worksheet": ws_name,
+                    "wrapped": 1,
+                })
             continue
 
         field_remap = {}
@@ -2628,7 +2720,116 @@ def _unique_swap_measure_name(base_label, suffix, reserved_lower):
     return out
 
 
-def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param_binding):
+def _running_total_measure_names(model_parts):
+    """Return lowercased names of ``_Measures`` measures that already compute a running total."""
+    tmdl = (model_parts or {}).get("definition/tables/_Measures.tmdl")
+    if not isinstance(tmdl, str):
+        return set()
+    out = set()
+    cur_name = None
+    cur_lines = []
+
+    def _flush():
+        if not cur_name:
+            return
+        body = "\n".join(cur_lines)
+        upper = body.upper()
+        if ("SUMX(FILTER(ALLSELECTED" in upper
+                or "<= MAX(" in upper
+                or "<= _CUR" in upper
+                or "<= __" in upper
+                or "RUNNING_SUM(" in upper
+                or "TRANSLATEDBY = DETERMINISTIC (TABLE CALC" in upper
+                or "TRANSLATEDBY = DETERMINISTIC (RUNNING" in upper):
+            out.add(cur_name.lower())
+
+    for ln in tmdl.splitlines():
+        s = ln.strip()
+        if s.startswith("measure "):
+            _flush()
+            rest = s[len("measure "):]
+            if rest.startswith("'"):
+                end = rest.find("'", 1)
+                cur_name = rest[1:end].replace("''", "'") if end > 0 else None
+            else:
+                cur_name = rest.split("=", 1)[0].strip() or None
+            cur_lines = [s]
+        elif cur_name is not None:
+            cur_lines.append(s)
+    _flush()
+    return out
+
+
+def _extract_wrapper_filter_clauses(model_parts, measure_name):
+    """Extract trailing ``FILTER(...)`` clauses from an existing parameter-bucket wrapper measure."""
+    if not measure_name:
+        return []
+    tmdl = (model_parts or {}).get("definition/tables/_Measures.tmdl")
+    if not isinstance(tmdl, str):
+        return []
+    target_l = measure_name.strip().lower()
+    cur_name = None
+    expr_line = None
+    is_bucket_wrap = False
+
+    def _parse_filters(expr):
+        # Match CALCULATE(<arg0>, <arg1>, ...) at top level and return FILTER(...) args.
+        s = (expr or "").strip()
+        if not s.upper().startswith("CALCULATE(") or not s.endswith(")"):
+            return []
+        inner = s[len("CALCULATE("):-1]
+        args = []
+        depth = 0
+        in_sq = False
+        in_dq = False
+        start = 0
+        for idx, ch in enumerate(inner):
+            if in_dq:
+                if ch == '"':
+                    in_dq = False
+            elif in_sq:
+                if ch == "'":
+                    in_sq = False
+            elif ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                args.append(inner[start:idx].strip())
+                start = idx + 1
+        args.append(inner[start:].strip())
+        return [a for a in args[1:] if a.upper().startswith("FILTER(")]
+
+    for ln in tmdl.splitlines():
+        s = ln.strip()
+        if s.startswith("measure "):
+            if cur_name and cur_name.lower() == target_l and is_bucket_wrap and expr_line:
+                return _parse_filters(expr_line)
+            rest = s[len("measure "):]
+            if rest.startswith("'"):
+                end = rest.find("'", 1)
+                cur_name = rest[1:end].replace("''", "'") if end > 0 else None
+                eq_part = rest[end + 1:] if end > 0 else ""
+            else:
+                parts = rest.split("=", 1)
+                cur_name = parts[0].strip() or None
+                eq_part = "=" + parts[1] if len(parts) > 1 else ""
+            expr_line = eq_part.split("=", 1)[1].strip() if "=" in eq_part else ""
+            is_bucket_wrap = False
+        elif cur_name is not None:
+            if "dynamic parameter-bucket visual wrapper" in s.lower() or "row-predicate visual wrapper" in s.lower():
+                is_bucket_wrap = True
+    if cur_name and cur_name.lower() == target_l and is_bucket_wrap and expr_line:
+        return _parse_filters(expr_line)
+    return []
+
+
+def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param_binding,
+                                       res_report=None):
     """Synthesize live ``SWITCH([<Param> Value], ...)`` measures and conditional reference lines
     for paired dashboard sheet-swap zones (where a collapsed ``w=0``/``h=0`` worksheet swaps in for
     its active partner in the same container).
@@ -2642,7 +2843,8 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
          sheet uses ``RUNNING_SUM``, and attaches a conditional ``y1AxisReferenceLine`` that shows
          only in the collapsed sheet's parameter state.
     """
-    pairs = ((rebuilt or {}).get("ir") or {}).get("dashboard_swap_pairs") or []
+    ir = (rebuilt or {}).get("ir") or {}
+    pairs = ir.get("dashboard_swap_pairs") or []
     if not (pairs and isinstance(report_parts, dict) and isinstance(model_parts, dict)
             and isinstance(param_binding, dict)):
         return report_parts, model_parts, []
@@ -2683,6 +2885,58 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
     out_model = dict(model_parts)
     measure_blocks = []
     merged = []
+    running_total_measures = _running_total_measure_names(model_parts)
+
+    # Collect page-level disconnected param_buckets and per-worksheet row-predicate bindings when
+    # ``res_report`` is supplied so collapsed swap branches receive the same bucket / row filters
+    # that ``_apply_row_predicate_wrapped_measures`` already applied to the active projection.
+    swap_ws_bindings = {}
+    swap_bucket_by_col = {}
+    swap_page_buckets = {}
+    if isinstance(res_report, dict):
+        rb_fb = ((res_report.get("filter_bindings") or {})
+                 or ((res_report.get("model_manifest") or {}).get("filter_bindings") or {}))
+        rf_by_tok = {}
+        for tok, spec in (rb_fb.items() if isinstance(rb_fb, dict) else []):
+            rf = (spec or {}).get("row_filter") if isinstance(spec, dict) else None
+            if isinstance(rf, dict) and rf.get("table") and rf.get("predicate_dax"):
+                rf_by_tok[str(tok).strip().lower()] = {
+                    "table": rf["table"], "predicate_dax": rf["predicate_dax"], "token": tok,
+                }
+        if rf_by_tok:
+            for ws_nm, fc_list in ((ir or {}).get("visual_flags") or {}).items():
+                ws_list = []
+                for it in (fc_list or []):
+                    mprop = (((it or {}).get("field") or {}).get("Measure") or {}).get("Property")
+                    for tok, spec in (rb_fb.items() if isinstance(rb_fb, dict) else []):
+                        if isinstance(spec, dict) and (spec.get("measure_name") or spec.get("measure")) == mprop:
+                            hit = rf_by_tok.get(str(tok).strip().lower())
+                            if hit and hit not in ws_list:
+                                ws_list.append(hit)
+                if ws_list:
+                    swap_ws_bindings[ws_nm] = ws_list
+        p_buckets = (res_report.get("param_buckets")
+                     or (res_report.get("model_manifest") or {}).get("param_buckets") or [])
+        for b in p_buckets:
+            if isinstance(b, dict) and b.get("table") and b.get("column") and b.get("source_table") and b.get("bucket_dax"):
+                swap_bucket_by_col[(b["table"].lower(), b["column"].lower())] = b
+        if swap_bucket_by_col:
+            for _vn, _vp in visual_paths.items():
+                _pp = _vp.replace("\\", "/").split("/")
+                _pk = _pp[2] if len(_pp) >= 5 and _pp[1] == "pages" else None
+                if not _pk:
+                    continue
+                try:
+                    _vj = json.loads(out_report[_vp])
+                except (TypeError, ValueError):
+                    continue
+                if ((_vj.get("visual") or {}).get("visualType") or "") not in ("slicer", "listSlicer"):
+                    continue
+                for _bs in _visual_param_buckets(_vj, swap_bucket_by_col):
+                    _lst = swap_page_buckets.setdefault(_pk, [])
+                    if not any(x["table"].lower() == _bs["table"].lower()
+                               and x["column"].lower() == _bs["column"].lower() for x in _lst):
+                        _lst.append(_bs)
 
     def _dax_col_ref(col_name):
         return "[" + str(col_name).replace("]", "]]") + "]"
@@ -2698,6 +2952,40 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
             elit = _dax_param_literal(ev, edt)
             args.append(f"{_dax_table_ref(ee)}{_dax_col_ref(ep)} = {elit}")
         return args
+
+    def _collapsed_row_filter_args(pair_obj, vis_json, vpath, active_field):
+        by_table = {}
+        cws_nm = pair_obj.get("collapsed_ws")
+        for s in (swap_ws_bindings.get(cws_nm) or []):
+            by_table.setdefault(s["table"], []).append(s["predicate_dax"])
+        if swap_bucket_by_col:
+            ab = _visual_param_buckets(vis_json, swap_bucket_by_col)
+            _pp = vpath.replace("\\", "/").split("/")
+            _pk = _pp[2] if len(_pp) >= 5 and _pp[1] == "pages" else None
+            if _pk and _pk in swap_page_buckets:
+                _seen = {(b["table"].lower(), b["column"].lower()) for b in ab}
+                for _pb in swap_page_buckets[_pk]:
+                    _bk = (_pb["table"].lower(), _pb["column"].lower())
+                    if _bk not in _seen:
+                        _seen.add(_bk)
+                        ab.append(_pb)
+            for b in ab:
+                bref = f"{_dax_table_ref(b['table'])}{_dax_col_ref(b['column'])}"
+                bpred = f"NOT ISFILTERED({bref}) || ({b['bucket_dax']}) IN VALUES({bref})"
+                by_table.setdefault(b["source_table"], []).append(bpred)
+        if by_table:
+            out_args = []
+            for tbl in sorted(by_table):
+                preds = list(dict.fromkeys(by_table[tbl]))
+                combined = preds[0] if len(preds) == 1 else " && ".join(f"({p})" for p in preds)
+                out_args.append(f"FILTER({_dax_table_ref(tbl)}, {combined})")
+            return out_args
+        # 4-arg direct callers (res_report omitted) after _apply_row_predicate_wrapped_measures:
+        # preserve any FILTER(...) clauses already applied to the active projection's wrapper.
+        if res_report is None and isinstance(active_field, dict) and "Measure" in active_field:
+            aprop = (active_field.get("Measure") or {}).get("Property")
+            return _extract_wrapper_filter_clauses(model_parts, aprop)
+        return []
 
     # Group swap pairs by (active visual, param_id) so 3-way+ swaps emit ONE flat SWITCH per slot
     # instead of nesting 2-way SWITCH measures that blank out intermediate states.
@@ -2780,8 +3068,10 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             if not c_dax:
                                 state_branches = []
                                 break
-                            if ef_args:
-                                c_dax = f"CALCULATE({c_dax}, {', '.join(ef_args)})"
+                            rf_args = _collapsed_row_filter_args(_cp, j, vpath, af)
+                            calc_args = list(ef_args) + list(rf_args)
+                            if calc_args:
+                                c_dax = f"CALCULATE({c_dax}, {', '.join(calc_args)})"
                             if json.dumps(cf, sort_keys=True) != af_key or ef_args:
                                 any_diff = True
                             if fmt is None:
@@ -2837,15 +3127,28 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                         changed = True
                     if y1_dax:
                         y1_branches = []
+                        any_y1_diff = False
                         for cp_pair in chart_pairs:
                             clit = _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype)
                             ef_args = _extra_filters_dax(cp_pair)
+                            rf_args = _collapsed_row_filter_args(cp_pair, j, vpath, y_projs[1].get("field"))
                             cy_projs = (((cp_pair.get("collapsed_state") or {}).get("Y") or {}).get("projections") or [])
-                            cy_base = _projection_base_dax(cy_projs[0].get("field")) if len(cy_projs) == 1 else None
+                            cy_field = cy_projs[0].get("field") if len(cy_projs) == 1 else None
+                            cy_base = _projection_base_dax(cy_field) if cy_field else None
                             src_dax = cy_base or y1_dax
-                            if ef_args:
-                                src_dax = f"CALCULATE({src_dax}, {', '.join(ef_args)})"
-                            if cp_pair.get("collapsed_has_running_sum") and cat_projs:
+                            # When falling back to y1_dax, active_ws's row/bucket wrapper is already
+                            # baked into y1_dax; only apply collapsed row/bucket filters to cy_base.
+                            calc_args = list(ef_args) + (list(rf_args) if cy_base else [])
+                            if calc_args:
+                                src_dax = f"CALCULATE({src_dax}, {', '.join(calc_args)})"
+                            cy_is_running = (
+                                isinstance(cy_field, dict)
+                                and "Measure" in cy_field
+                                and str((cy_field.get("Measure") or {}).get("Property") or "").strip().lower()
+                                in running_total_measures
+                            )
+                            branch_dax = src_dax
+                            if cp_pair.get("collapsed_has_running_sum") and cat_projs and not cy_is_running:
                                 ccol = ((cat_projs[0].get("field") or {}).get("Column")) or {}
                                 cat_ent = ((ccol.get("Expression") or {}).get("SourceRef") or {}).get("Entity")
                                 cat_prop = ccol.get("Property")
@@ -2857,14 +3160,14 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                                     s_ref = f"{ctref}{_dax_col_ref(sort_col)}"
                                     allsel = (f"ALLSELECTED({c_ref}, {s_ref})"
                                               if sort_col != cat_prop else f"ALLSELECTED({c_ref})")
-                                    cum_dax = (
+                                    branch_dax = (
                                         f"IF(NOT ISBLANK({src_dax}), "
                                         f"SUMX(FILTER({allsel}, {s_ref} <= MAX({s_ref})), CALCULATE({src_dax})))"
                                     )
-                                    y1_branches.append((clit, cum_dax))
-                            elif src_dax != y1_dax:
-                                y1_branches.append((clit, src_dax))
-                        if y1_branches:
+                            if branch_dax != y1_dax:
+                                any_y1_diff = True
+                            y1_branches.append((clit, branch_dax))
+                        if y1_branches and any_y1_diff:
                             sw1_args = [f"{active_lit}, {y1_dax}"] + [f"{cl}, {cd}" for cl, cd in y1_branches]
                             sw1_dax = f"SWITCH({p_ref}, {', '.join(sw1_args)})"
                             m1 = _unique_swap_measure_name(
@@ -3020,8 +3323,11 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
             expr_body = " & ".join(parts_concat)
             # Use SELECTEDVALUE without a MIN() fallback so multi-value / unfiltered views render
             # the explicit fallback title rather than fabricating an arbitrary single member name.
-            dax = (f"VAR __v = SELECTEDVALUE({t_dax}{c_dax}) "
-                   f"RETURN IF(ISBLANK(__v) || __v = \"\", {_dax_str(fb)}, {expr_body})")
+            # Coerce scalar values (int/double/date/text) to text via ``"" & __raw`` so numeric
+            # columns (e.g. Year) never hit a DAX Integer-vs-Text comparison error on ``__v = ""``.
+            dax = (f"VAR __raw = SELECTEDVALUE({t_dax}{c_dax}) "
+                   f"VAR __v = IF(ISBLANK(__raw), \"\", \"\" & __raw) "
+                   f"RETURN IF(__v = \"\", {_dax_str(fb)}, {expr_body})")
             base_label = (b.get("worksheet") or fb or "Dynamic").strip()
             mname = _unique_swap_measure_name(f"{base_label} Title", "", reserved_lower)
             measure_blocks.append(_tg.generate_measure_tmdl(
@@ -5705,7 +6011,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                     }
                     _recheck_openability_after_wrap(res_report, wrapped_model_parts)
                 report_parts, wrapped_model_parts, swap_merges = _apply_parameter_sheet_swap_merges(
-                    report_parts, res.get("parts"), rebuilt, param_binding)
+                    report_parts, res.get("parts"), rebuilt, param_binding, res_report=res_report)
                 if swap_merges:
                     res["parts"] = wrapped_model_parts
                     entry["sheet_swap_merge"] = {

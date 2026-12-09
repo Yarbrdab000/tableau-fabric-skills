@@ -3164,6 +3164,11 @@ def test_2409_min_max_text_and_two_table_connected_generate_with_fail_closed_gua
     assert extract_literal_string_buckets('IF [x] > [Parameters].[P] THEN "High" ELSE "high" END') is None
     assert extract_literal_string_buckets('IF [x] > [Parameters].[P] THEN "High" ELSE "Low" END') == ["High", "Low"]
 
+    # 5. Public translate_tableau_calc_to_dax forwards filter_graph (2.413.0).
+    d_pub, r_pub, t_pub = translate_tableau_calc_to_dax(
+        'MIN([Program A] + " " + [Program B])', fields.get, filter_graph=fg_bidi)
+    assert r_pub == "ok" and t_pub == {"ProgramA", "ProgramB"} and "GENERATE(" in d_pub
+
 
 
 

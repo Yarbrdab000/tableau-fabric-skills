@@ -1098,7 +1098,7 @@ def _find_kw(s, kw, last=False):
 
 def translate_flag_gated_measure(formula, resolver, flag_ref_lookup, *, param_resolver=None,
                                  measure_refs=None, known_tables=None, related_tables=None,
-                                 conformed_hubs=None):
+                                 conformed_hubs=None, filter_graph=None, measure_tables=None):
     """Translate ``IF <agg-of-date-filter> THEN <measure> END`` -> ``IF([Flag]=1, <measure DAX>)``.
 
     A measure calc that gates an inner aggregate on ``MAX([<date-filter calc>])`` (Tableau's "is any
@@ -1149,7 +1149,8 @@ def translate_flag_gated_measure(formula, resolver, flag_ref_lookup, *, param_re
 
     body_dax, breason, _bt = translate_tableau_calc_to_dax(
         body, resolver, param_resolver=param_resolver, measure_refs=measure_refs,
-        known_tables=known_tables, related_tables=related_tables, conformed_hubs=conformed_hubs)
+        known_tables=known_tables, related_tables=related_tables, conformed_hubs=conformed_hubs,
+        filter_graph=filter_graph, measure_tables=measure_tables)
     if not body_dax:
         return None, f"THEN body did not translate ({breason})"
     return f"IF({cond_dax}, {body_dax})", "ok"
@@ -1913,6 +1914,21 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 return match, bool(match[0])
         return (dax, reason, used, dtype), False
 
+    def _transitive_measure_tables(formula_text, direct_tables=None, calc_resolver=None):
+        out_t = set(direct_tables or ())
+        for fr in field_references(formula_text or ""):
+            if fr["qualified"]:
+                continue
+            key_l = fr["caption"].strip().lower()
+            ref_ent = measure_refs.get(key_l)
+            if ref_ent:
+                out_t |= measure_tables.get(ref_ent[0].lower(), set())
+            elif calc_resolver is not None:
+                res = calc_resolver(fr["caption"])
+                if res and res[0]:
+                    out_t.add(res[0])
+        return out_t
+
     changed = True
     while changed and pending:
         changed = False
@@ -1923,8 +1939,9 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             if cdax:
                 # The reference must name the measure as EMITTED, not as Tableau captioned it.
                 entry = (dax_safe_measure_name(cname), cdtype or "number")
-                if _t:
-                    measure_tables[entry[0].lower()] = set(_t)
+                t_lineage = _transitive_measure_tables(calc.get("formula", ""), _t)
+                if t_lineage:
+                    measure_tables[entry[0].lower()] = t_lineage
                 if cdtype == "number" and (is_related_fixed or (
                         nullable_measures and any(
                             measure_refs.get(f["caption"].strip().lower(), (None,))[0] in nullable_measures
@@ -1960,9 +1977,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             _fdax, _ = translate_flag_gated_measure(
                 calc.get("formula", ""), _arc(calc), refs, param_resolver=param_resolver,
                 measure_refs=measure_refs, known_tables=known_tables,
-                related_tables=related_tables, conformed_hubs=conformed_hubs)
+                related_tables=related_tables, conformed_hubs=conformed_hubs,
+                filter_graph=filter_graph, measure_tables=measure_tables)
             if _fdax:
                 entry = (dax_safe_measure_name(cname), _tableau_dtype(calc.get("datatype")))
+                f_lineage = _transitive_measure_tables(
+                    calc.get("formula", ""), calc_resolver=_arc(calc))
+                if f_lineage:
+                    measure_tables[entry[0].lower()] = f_lineage
                 measure_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
                 if tid:
@@ -2125,7 +2147,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             _fdax, _freason = translate_flag_gated_measure(
                 formula, _arc(calc), refs, param_resolver=param_resolver,
                 measure_refs=measure_refs, known_tables=known_tables,
-                related_tables=related_tables, conformed_hubs=conformed_hubs)
+                related_tables=related_tables, conformed_hubs=conformed_hubs,
+                filter_graph=filter_graph, measure_tables=measure_tables)
             if _fdax:
                 dax, reason, flag_gated = _fdax, "ok", True
         # Shape 4 -- PARAMETER DISPATCHER whose branches are all fine but one: ``CASE
@@ -2144,7 +2167,8 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                 known_tables=known_tables, inline_calcs=inline_calcs,
                 related_tables=related_tables, conformed_hubs=conformed_hubs,
                 stub_measure_refs=dispatcher_stub_refs,
-                exclude_keys=(name, calc.get("internal_name")))
+                exclude_keys=(name, calc.get("internal_name")),
+                filter_graph=filter_graph, measure_tables=measure_tables)
             if _pdax:
                 dax, reason, dispatcher_partial = _pdax, "ok", _pdetail
         row = {
@@ -4538,6 +4562,42 @@ def _dax_if_has_no_else(dax):
     return commas == 1
 
 
+def _shared_inline_seed(dim_calcs, column_refs, synthetic_refs, scoped_refs):
+    """Unowned global seeds plus unscoped (``datasource=None``) row-invariant inline calcs."""
+    owned = {k for m in (scoped_refs or {}).values() for k in m}
+    out = {k: v for k, v in (synthetic_refs or {}).items() if k not in owned}
+    for dc in (dim_calcs or []):
+        if (dc or {}).get("datasource"):
+            continue
+        for key in (dc.get("name"), dc.get("internal_name")):
+            if not key:
+                continue
+            kl = str(key).strip().lower()
+            v = (column_refs or {}).get(kl)
+            if isinstance(v, tuple) and len(v) == 3 and v[0] == _INLINE_REF_SENTINEL:
+                out[kl] = v
+    return out
+
+
+def _effective_col_refs(ds, column_refs, scoped_refs, shared_seed, multi_island):
+    """Select the effective calc-column reference map for a calc in datasource ``ds``.
+
+    In a multi-island consolidated workbook, strictly isolate references to unowned global seeds
+    plus ``ds``'s own compiled columns and row-invariant definitions so an unresolved reference in
+    island B can never leak onto island A's same-named/same-id definition.
+    """
+    if ds and multi_island:
+        eff = dict(shared_seed)
+        if ds in scoped_refs:
+            eff.update(scoped_refs[ds])
+        return eff
+    if ds and ds in scoped_refs:
+        eff = dict(column_refs)
+        eff.update(scoped_refs[ds])
+        return eff
+    return column_refs
+
+
 def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relationships=None,
                        param_resolver=None, seed=None, scoped_seed=None, return_scoped=False):
     """Fix-point map ``{ref_key: (home_table, caption, tmdl_type)}`` of the deterministically
@@ -4555,7 +4615,7 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
     scoped_owned_keys = {k for m in scoped_refs.values() for k in m}
     shared_seed = {
         k: v for k, v in (seed or {}).items()
-        if k not in scoped_owned_keys or (isinstance(v, tuple) and len(v) == 3 and v[0] == _INLINE_REF_SENTINEL)
+        if k not in scoped_owned_keys
     }
     pending = [c for c in (calcs or [])
                if (c.get("name") or "").lower() not in consumed_lower]
@@ -4568,22 +4628,7 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
         for calc in pending:
             cname = calc["name"]
             ds = calc.get("datasource")
-            if ds and multi_island:
-                # Strictly isolate physical-table calc columns per datasource island so an
-                # unresolved dependency in island B stays pending rather than binding to island A's
-                # already-compiled column of the same name/id. Row-invariant inline foundations
-                # (like ``TODAY()``) and unowned global seeds remain visible across islands.
-                eff_refs = dict(shared_seed)
-                for _k, _v in column_refs.items():
-                    if isinstance(_v, tuple) and len(_v) == 3 and _v[0] == _INLINE_REF_SENTINEL:
-                        eff_refs[_k] = _v
-                if ds in scoped_refs:
-                    eff_refs.update(scoped_refs[ds])
-            elif ds and ds in scoped_refs:
-                eff_refs = dict(column_refs)
-                eff_refs.update(scoped_refs[ds])
-            else:
-                eff_refs = column_refs
+            eff_refs = _effective_col_refs(ds, column_refs, scoped_refs, shared_seed, multi_island)
             cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
                 calc.get("formula", ""), rc(calc), known_tables=known_tables,
                 column_refs=eff_refs, relationships=relationships,
@@ -4606,8 +4651,21 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
                 entry = (_INLINE_REF_SENTINEL, cdax, _DTYPE_TO_TMDL.get(cdt, "string"))
                 column_refs[cname.strip().lower()] = entry
                 tid = calc.get("internal_name")
-                if tid:
+                if tid and str(tid).strip().lower() not in column_refs:
                     column_refs[str(tid).strip().lower()] = entry
+                target_dss = [d for d in (calc.get("datasources") or ([ds] if ds else [])) if d]
+                if target_dss:
+                    for _tds in target_dss:
+                        sr = scoped_refs.setdefault(_tds, {})
+                        sr[cname.strip().lower()] = entry
+                        if calc.get("base_name"):
+                            sr[str(calc["base_name"]).strip().lower()] = entry
+                        if tid:
+                            sr[str(tid).strip().lower()] = entry
+                else:
+                    shared_seed[cname.strip().lower()] = entry
+                    if tid:
+                        shared_seed[str(tid).strip().lower()] = entry
                 changed = True
             else:
                 still.append(calc)
@@ -4652,10 +4710,17 @@ def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_ta
 
     _arc = _anchoring_rc(_rc)
     # Seed row-invariant foundations (like ``TODAY()``) from dim_calcs so referenced FIXED calcs
-    # can resolve ``[Today]`` during column-mode translation.
-    base_refs = _build_column_refs(
+    # can resolve ``[Today]`` during column-mode translation, keeping islands strictly isolated.
+    base_refs, base_scoped = _build_column_refs(
         dim_calcs, _arc, known_tables, relationships=relationships,
-        param_resolver=param_resolver, seed=synthetic_refs)
+        param_resolver=param_resolver, seed=synthetic_refs, return_scoped=True)
+    fixed_islands = (
+        {c.get("datasource") for c in (dim_calcs or []) if (c or {}).get("datasource")}
+        | {c.get("datasource") for c in (measure_calcs or []) if (c or {}).get("datasource")}
+        | set(base_scoped)
+    )
+    fixed_multi = len(fixed_islands) > 1
+    fixed_shared = _shared_inline_seed(dim_calcs, base_refs, synthetic_refs, base_scoped)
 
     by_table = {}
     seed_refs = {}
@@ -4674,8 +4739,10 @@ def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_ta
         keys = {k.lower() for k in (cname, mc.get("base_name"), tid) if k}
         if not (keys & dim_ref_keys):
             continue
+        mc_refs = _effective_col_refs(
+            mc.get("datasource"), base_refs, base_scoped, fixed_shared, fixed_multi)
         cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
-            formula, _arc(mc), known_tables=known_tables, column_refs=base_refs,
+            formula, _arc(mc), known_tables=known_tables, column_refs=mc_refs,
             relationships=relationships, param_resolver=param_resolver)
         if not (cdax and len(ctabs) == 1 and cdt):
             continue
@@ -4769,6 +4836,7 @@ def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
         seed=synthetic_refs, scoped_seed=scoped_seed, return_scoped=True)
     islands_seen = {c.get("datasource") for c in dim_calcs if (c or {}).get("datasource")} | set(scoped_refs)
     multi_island = len(islands_seen) > 1
+    shared_seed = _shared_inline_seed(dim_calcs, column_refs, synthetic_refs, scoped_refs)
 
     used_lower = {(n or "").lower() for n in (used_table_names or set())} | {"_measures", "measures"}
     used_files = {(f or "").lower() for f in (used_filenames or set())}
@@ -4782,18 +4850,7 @@ def _emit_param_bucket_dimensions(dim_calcs, resolve, param_resolver, *,
         name = calc["name"]
         formula = calc.get("formula", "")
         ds = calc.get("datasource")
-        if ds and multi_island:
-            eff_refs = {
-                k: v for k, v in column_refs.items()
-                if isinstance(v, tuple) and len(v) == 3 and v[0] == _INLINE_REF_SENTINEL
-            }
-            if ds in scoped_refs:
-                eff_refs.update(scoped_refs[ds])
-        elif ds and ds in scoped_refs:
-            eff_refs = dict(column_refs)
-            eff_refs.update(scoped_refs[ds])
-        else:
-            eff_refs = column_refs
+        eff_refs = _effective_col_refs(ds, column_refs, scoped_refs, shared_seed, multi_island)
         dax, _reason, tables_used, dtype = translate_tableau_calc_to_column_dax_typed(
             formula, _arc(calc), known_tables=known_tables,
             column_refs=eff_refs, relationships=relationships,
@@ -4957,6 +5014,9 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
         dim_calcs, _arc, known_tables, consumed_lower=consumed_lower,
         relationships=relationships, param_resolver=param_resolver,
         seed=synthetic_refs, scoped_seed=scoped_seed, return_scoped=True)
+    cc_islands = {c.get("datasource") for c in (dim_calcs or []) if (c or {}).get("datasource")} | set(scoped_col_refs)
+    cc_multi_island = len(cc_islands) > 1
+    cc_shared_seed = _shared_inline_seed(dim_calcs, column_refs, synthetic_refs, scoped_col_refs)
     nullable_seed = {(t.lower(), c.lower()) for t, c in (nullable_seed_cols or ())}
     for calc in dim_calcs or []:
         name, formula = calc["name"], calc.get("formula", "")
@@ -4994,10 +5054,8 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
             })
             continue
         ds = calc.get("datasource")
-        eff_col_refs = column_refs
-        if ds and ds in scoped_col_refs:
-            eff_col_refs = dict(column_refs)
-            eff_col_refs.update(scoped_col_refs[ds])
+        eff_col_refs = _effective_col_refs(
+            ds, column_refs, scoped_col_refs, cc_shared_seed, cc_multi_island)
         use_null_safe = False
         if nullable_seed and formula.strip().upper().startswith(("IF ", "IF(", "IIF(")):
             for fr in field_references(formula):

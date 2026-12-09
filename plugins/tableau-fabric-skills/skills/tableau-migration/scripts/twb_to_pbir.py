@@ -16254,8 +16254,13 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
                 and cws.get("visual_type") == VT_CARD
                 and len(a_card_projs) == len(c_card_projs) >= 1
             )
+            a_y_projs = ((astate.get("Y") or {}).get("projections") or [])
+            c_y_projs = ((cstate.get("Y") or {}).get("projections") or [])
             can_merge_chart = (
                 aws.get("visual_type") in (VT_COLUMN, VT_BAR, VT_LINE)
+                and cws.get("visual_type") in (VT_COLUMN, VT_BAR, VT_LINE)
+                and len(a_y_projs) == 2
+                and len(c_y_projs) <= 1
                 and bool((cref_lines or {}).get("y1AxisReferenceLine"))
             )
             if not (can_merge_card or can_merge_chart):

@@ -11747,6 +11747,60 @@ def test_2412_customized_kpi_preserves_real_text_measure_and_filters_only_glyph_
     assert "CY" in names and "Status" in names and "ArrowUp" not in names
 
 
+def test_2413_one_series_active_chart_swap_not_marked_placed_or_merged():
+    """2.413.0: _collect_dashboard_swap_pairs must NOT swallow a collapsed chart when the active
+    chart has only 1 Y series (Case 2 merger only merges 2-series active charts)."""
+    from twb_to_pbir import _collect_dashboard_swap_pairs, VT_COLUMN
+
+    db = {
+        "name": "Dash",
+        "zones": [{"worksheet": "Active1", "x": 0, "y": 0, "w": 500, "h": 400}],
+        "collapsed_zones": [{"worksheet": "Collapsed1", "x": 500, "y": 0, "w": 0, "h": 400}],
+    }
+    ws_by_name = {
+        "Active1": {
+            "name": "Active1", "visual_type": VT_COLUMN,
+            "rows": [{"caption": "Sales", "entity": "_Measures", "property": "Sales", "binding": "measure", "aggregation": None, "kind": "value"}],
+            "cols": [{"caption": "Month", "entity": "Date", "property": "Month", "binding": "column", "aggregation": None, "kind": "dimension"}],
+            "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None}, "filters": [],
+        },
+        "Collapsed1": {
+            "name": "Collapsed1", "visual_type": VT_COLUMN,
+            "rows": [{"caption": "Profit", "entity": "_Measures", "property": "Profit", "binding": "measure", "aggregation": None, "kind": "value"}],
+            "cols": [{"caption": "Month", "entity": "Date", "property": "Month", "binding": "column", "aggregation": None, "kind": "dimension"}],
+            "encodings": {"color": None, "label": None, "detail": None, "size": None, "tooltip": None}, "filters": [],
+            "reference_line_constants": [{"value": 100.0, "display_name": "Target"}],
+        },
+    }
+    swaps = [{
+        "dashboard": "Dash", "param_id": "P", "param_caption": "View",
+        "assignments": [
+            {"worksheet": "Active1", "shown_for": [{"value": "A"}]},
+            {"worksheet": "Collapsed1", "shown_for": [{"value": "B"}]},
+        ],
+    }]
+    placed = {"Active1"}
+    pairs = _collect_dashboard_swap_pairs(
+        db, "p1", swaps, ws_by_name, {"Active1": ["v1"]},
+        placed, set(), None, None, {},
+        param_values={"p": {"table": "View", "measure": "View Value"}},
+    )
+    assert pairs == []
+    assert "Collapsed1" not in placed
+
+    # Positive control: adding a 2nd Y series on Active1 makes the exact same swap mergeable.
+    ws_by_name["Active1"]["rows"].append(
+        {"caption": "Prior", "entity": "_Measures", "property": "Prior", "binding": "measure", "aggregation": None, "kind": "value"}
+    )
+    pairs_ok = _collect_dashboard_swap_pairs(
+        db, "p1", swaps, ws_by_name, {"Active1": ["v1"]},
+        placed, set(), None, None, {},
+        param_values={"p": {"table": "View", "measure": "View Value"}},
+    )
+    assert len(pairs_ok) == 1 and pairs_ok[0]["collapsed_ws"] == "Collapsed1"
+    assert "Collapsed1" in placed
+
+
 
 
 
