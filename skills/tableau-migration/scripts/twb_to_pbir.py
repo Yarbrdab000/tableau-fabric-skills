@@ -17006,20 +17006,26 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         "suffix": _dts.get("suffix") or "",
                         "fallback": _dts.get("fallback") or ws["name"],
                     })
-            elif (_dts and _dts.get("field") and _dts.get("origin") == "label"
-                  and not (zone.get("show_title", True) and ws.get("title"))):
-                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-                if _dt_b == "column" and _dt_ent and _dt_prop:
-                    dynamic_title_bindings.append({
-                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                        "worksheet": ws["name"],
-                        "target": "title",
-                        "entity": _dt_ent,
-                        "property": _dt_prop,
-                        "prefix": _dts.get("prefix") or "",
-                        "suffix": _dts.get("suffix") or "",
-                        "fallback": _dts.get("fallback") or ws["name"],
-                    })
+            elif _dts and _dts.get("field") and _dts.get("origin") == "label":
+                if zone.get("show_title", True) and (ws.get("title") or ws.get("dynamic_title_raw")):
+                    warnings.append(_warn(
+                        "worksheet", ws["name"],
+                        "dynamic KPI mark-label header deferred (visual already carries a visible "
+                        "authored title; preserving the authored title)"))
+                else:
+                    _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+                    if _dt_b == "column" and _dt_ent and _dt_prop:
+                        dynamic_title_bindings.append({
+                            "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                            "worksheet": ws["name"],
+                            "target": "title",
+                            "origin": "label",
+                            "entity": _dt_ent,
+                            "property": _dt_prop,
+                            "prefix": _dts.get("prefix") or "",
+                            "suffix": _dts.get("suffix") or "",
+                            "fallback": _dts.get("fallback") or ws["name"],
+                        })
             elif (_dts and _dts.get("field") and ws.get("dynamic_title_raw")
                   and zone.get("show_title", True)
                   and (show_title if _dts.get("origin") == "title" and ws.get("title") else not ws.get("title"))):
@@ -17029,6 +17035,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
                         "worksheet": ws["name"],
                         "target": "title",
+                        "origin": "title",
                         "entity": _dt_ent,
                         "property": _dt_prop,
                         "prefix": _dts.get("prefix") or "",
@@ -17352,19 +17359,26 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     "suffix": _dts.get("suffix") or "",
                     "fallback": _dts.get("fallback") or ws["name"],
                 })
-        elif _dts and _dts.get("field") and _dts.get("origin") == "label" and not ws.get("title"):
-            _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-            if _dt_b == "column" and _dt_ent and _dt_prop:
-                dynamic_title_bindings.append({
-                    "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                    "worksheet": ws["name"],
-                    "target": "title",
-                    "entity": _dt_ent,
-                    "property": _dt_prop,
-                    "prefix": _dts.get("prefix") or "",
-                    "suffix": _dts.get("suffix") or "",
-                    "fallback": _dts.get("fallback") or ws["name"],
-                })
+        elif _dts and _dts.get("field") and _dts.get("origin") == "label":
+            if ws.get("title") or ws.get("dynamic_title_raw"):
+                warnings.append(_warn(
+                    "worksheet", ws["name"],
+                    "dynamic KPI mark-label header deferred (visual already carries a visible "
+                    "authored title; preserving the authored title)"))
+            else:
+                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+                if _dt_b == "column" and _dt_ent and _dt_prop:
+                    dynamic_title_bindings.append({
+                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                        "worksheet": ws["name"],
+                        "target": "title",
+                        "origin": "label",
+                        "entity": _dt_ent,
+                        "property": _dt_prop,
+                        "prefix": _dts.get("prefix") or "",
+                        "suffix": _dts.get("suffix") or "",
+                        "fallback": _dts.get("fallback") or ws["name"],
+                    })
         elif (_dts and _dts.get("field") and ws.get("dynamic_title_raw")
               and (show_title if _dts.get("origin") == "title" and ws.get("title") else not ws.get("title"))):
             _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
@@ -17373,6 +17387,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
                     "worksheet": ws["name"],
                     "target": "title",
+                    "origin": "title",
                     "entity": _dt_ent,
                     "property": _dt_prop,
                     "prefix": _dts.get("prefix") or "",

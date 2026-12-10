@@ -2720,10 +2720,14 @@ def _classify_parameters(parameters, fp, vp):
     (``vp["consumed_params"]`` and each ``fp["specs"][*]["controller"]``), never by guessing.
     """
     value_tbl = {}
-    vp_domains = {(k or "").strip().lower(): v for k, v in (vp.get("picker_domains") or {}).items()}
+    vp_domains = {
+        (k or "").strip().strip("[]").strip().lower(): v
+        for k, v in (vp.get("picker_domains") or {}).items()
+    }
     for cp in (vp.get("consumed_params") or []):
-        for k in _norm_param_keys(cp):
-            pdom = cp.get("picker_domain") or vp_domains.get(k)
+        cp_keys = _norm_param_keys(cp)
+        pdom = cp.get("picker_domain") or next((vp_domains[ck] for ck in cp_keys if ck in vp_domains), None)
+        for k in cp_keys:
             value_tbl[k] = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
                             cp.get("measure"), cp.get("select"), cp.get("input_style"),
                             cp.get("date_classification"), pdom)

@@ -4113,6 +4113,23 @@ def test_2422_boolean_calc_column_emits_explicit_boolean_datatype_and_stub_does_
     assert "dataType: boolean" not in stub_block
 
 
+def test_2429_classify_parameters_normalizes_bracketed_picker_domain_keys():
+    recs = am._classify_parameters(
+        [{"caption": "[Choice0]", "internal_name": "[Parameter 9]"}],
+        {"specs": []},
+        {
+            "consumed_params": [{
+                "caption": "[Choice0]", "internal_name": "[Parameter 9]",
+                "table": "Choice0", "picker_column": "Choice0 Label", "measure": "Choice0 Value",
+            }],
+            "picker_domains": {"[choice0]": "display"},
+        },
+    )
+    assert len(recs) == 1
+    assert recs[0]["picker_domain"] == "display"
+
+
+
 
 
 

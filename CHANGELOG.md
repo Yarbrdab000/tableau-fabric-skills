@@ -14,6 +14,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.428.0` -> `2.429.0`): normalize bracketed `picker_domains` keys and disclose KPI mark-label vs authored-title conflicts.**
+  Strip brackets when normalizing `vp["picker_domains"]` keys in `assemble_model._classify_parameters`
+  and resolve `picker_domain` deterministically across all normalized keys of each consumed parameter.
+  Preserve visible dynamic authored worksheet titles (`dynamic_title_raw` as well as static `title`)
+  when an `origin="label"` KPI mark-label header coexists on the same visual, emit an honest deferral
+  warning instead of silently dropping the mark-label header, and prevent label-origin bindings from
+  pruning unresolved worksheet dynamic-title warnings in `migrate_estate._apply_dynamic_title_measures`.
+
 - **`tableau-migration` (skill `2.427.0` -> `2.428.0`): emitter-sourced `picker_domain`, direct `param_binding.domains` forwarding, and authored-title preservation for KPI mark-label headers.**
   Emit explicit `picker_domain` (`"display"` vs `"raw"`) from `parameters.emit_value_parameters`
   and `assemble_model._classify_parameters` (carried at the manifest parameter entry level so

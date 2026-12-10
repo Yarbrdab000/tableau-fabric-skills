@@ -3791,7 +3791,7 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
             vcobjs["title"] = [{"properties": title_props}]
         out_report[vpath] = json.dumps(j, indent=2)
         bound.append({"worksheet": b.get("worksheet"), "measure": mname})
-        if b.get("worksheet"):
+        if b.get("worksheet") and b.get("origin") != "label":
             bound_worksheets.add(b["worksheet"])
 
     if not measure_blocks:
