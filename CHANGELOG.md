@@ -14,6 +14,17 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.425.0` -> `2.426.0`): close final rubber-duck edge cases on boolean slicer null-includes, generated picker title domains, positive null-exclude confirmation, multi-visual swap completeness, and KPI mark-label header origin.**
+  Decline open-on boolean slicer preselection in `twb_to_pbir._slicer_preselection_object` when an
+  `include` selection mixes `%null%` with boolean members, treat generated parameter pickers without
+  an explicit display column (`selection_domain == "display"`, `Label` suffix, or Field Parameter
+  `select` dict) as raw in dynamic title gating so formatted numeric and discrete-date pickers keep
+  their honest fallback, require positive `live_columns` confirmation for every non-string and mixed
+  null-exclude filter (emitting `live_columns` even for plain-table models in `migrate_estate`),
+  block sheet-swap warning pruning whenever any visual sharing that swap parameter is incomplete,
+  and tag KPI mark-label dynamic headers (`origin="label"`) separately from worksheet titles
+  (`origin="title"`) so `show-title="false"` never suppresses dynamic KPI headers.
+
 - **`tableau-migration` (skill `2.424.0` -> `2.425.0`): harden stub-filter confirmation, boolean null-include handling, parameter dynamic title guards, and partial sheet-swap pruning.**
   Recognize whitespace-padded `BLANK( )` stubs and emit `live_columns` via
   `migrate_estate._parse_tmdl_column_type_sets` so pure exclude-null worksheet filters require

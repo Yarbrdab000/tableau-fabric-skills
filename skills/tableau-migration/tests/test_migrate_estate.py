@@ -6285,6 +6285,15 @@ def test_2425_rubber_duck_hardening_whitespace_blank_sanitized_tmdl_and_partial_
         reb_sw, [{"visual": "v1", "active_ws": "S1", "collapsed_ws": "S2", "param": "Swap P", "complete": False}]
     ) == 0
     assert reb_sw["warnings"] == [w_swap]
+    # Even when a second visual for the same swap parameter is complete, one incomplete visual
+    # must prevent warning pruning.
+    assert me._prune_merged_sheet_swap_warnings(
+        reb_sw, [
+            {"visual": "v1", "active_ws": "S1", "collapsed_ws": "S2", "param": "Swap P", "complete": True},
+            {"visual": "v2", "active_ws": "S1", "collapsed_ws": "S2", "param": "Swap P", "complete": False},
+        ]
+    ) == 0
+    assert reb_sw["warnings"] == [w_swap]
 
 
 

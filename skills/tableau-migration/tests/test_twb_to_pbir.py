@@ -12046,14 +12046,55 @@ def test_2425_dynamic_param_title_guards_inline_alias_format_daterange_hidden_an
   </dashboards>
 </workbook>"""
     pb = {"slicers": {
-        "Parameter 1": {"table": "InlineAlias", "column": "InlineAlias", "selection_domain": "raw"},
-        "Parameter 2": {"table": "Pct", "column": "Pct", "selection_domain": "raw"},
+        "Parameter 1": {"table": "InlineAlias", "column": "InlineAlias"},
+        "Parameter 2": {"table": "Pct", "column": "Pct", "input_style": "numeric"},
         "Parameter 3": {"table": "StartDate", "column": "StartDate", "input_style": "date_after"},
         "Parameter 4": {"table": "Metric", "column": "Metric", "selection_domain": "display"},
     }}
     res = migrate_twb_to_pbir(twb, param_binding=pb)
     binds = res["ir"].get("dynamic_title_bindings") or []
     assert [b["worksheet"] for b in binds] == ["StandaloneWS"]
+
+
+def test_2426_hidden_title_still_preserves_dynamic_kpi_mark_label_header():
+    twb = """<workbook>
+  <datasources>
+    <datasource name="ds1" caption="Orders">
+      <column name="[Unit]" caption="Unit" datatype="string" role="dimension"/>
+      <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name="KpiCard">
+      <table><view><datasource-dependencies datasource="ds1">
+        <column name="[Unit]" caption="Unit" datatype="string" role="dimension"/>
+        <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+        <column-instance column="[Unit]" derivation="None" name="[none:Unit:nk]" pivot="key" type="nominal"/>
+        <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+      </datasource-dependencies></view>
+      <panes><pane><mark class="Text"/>
+        <encodings><text column="[ds1].[none:Unit:nk]"/><text column="[ds1].[sum:Sales:qk]"/></encodings>
+        <customized-label><formatted-text>
+          <run>&lt;[ds1].[none:Unit:nk]&gt; Delivered&#10;&#10;</run>
+          <run fontsize="20">&lt;[ds1].[sum:Sales:qk]&gt;</run>
+        </formatted-text></customized-label>
+      </pane></panes>
+      <rows/><cols/></table>
+    </worksheet>
+  </worksheets>
+  <dashboards>
+    <dashboard name="D1">
+      <size maxwidth="1000" maxheight="600"/>
+      <zones><zone id="1" name="KpiCard" show-title="false" x="0" y="0" w="50000" h="50000"/></zones>
+    </dashboard>
+  </dashboards>
+</workbook>"""
+    res = migrate_twb_to_pbir(twb)
+    binds = res["ir"].get("dynamic_title_bindings") or []
+    assert len(binds) == 1
+    assert binds[0]["worksheet"] == "KpiCard"
+    assert binds[0]["target"] == "title"
+    assert binds[0]["suffix"] == " Delivered"
 
 
 

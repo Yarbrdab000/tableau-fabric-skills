@@ -3489,11 +3489,15 @@ def _prune_merged_sheet_swap_warnings(rebuilt, swap_merges):
     if not swaps:
         return 0
     merged_by_param = {}
+    incomplete_params = set()
     for m in swap_merges:
-        if not isinstance(m, dict) or not m.get("complete", True):
+        if not isinstance(m, dict):
             continue
         p = str(m.get("param") or "").strip().lower()
         if not p:
+            continue
+        if not m.get("complete", True):
+            incomplete_params.add(p)
             continue
         bucket = merged_by_param.setdefault(p, set())
         if m.get("active_ws"):
@@ -3510,8 +3514,11 @@ def _prune_merged_sheet_swap_warnings(rebuilt, swap_merges):
                     if isinstance(a, dict) and a.get("worksheet")}
         if not expected or not cap:
             continue
+        keys = (str(cap).strip().lower(), str(pid).strip().lower())
+        if any(k in incomplete_params for k in keys if k):
+            continue
         covered = set()
-        for k in (str(cap).strip().lower(), str(pid).strip().lower()):
+        for k in keys:
             if k in merged_by_param:
                 covered |= merged_by_param[k]
         if expected <= covered:
@@ -6463,6 +6470,16 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     # fallback that ships an empty/mis-bound visual. Read from the BUILT model parts (res["parts"]);
     # None when the model materialised no such calc column (byte-unchanged standing resolution).
     column_binding = _column_binding_from_model(res.get("parts"))
+    if column_binding is None and isinstance(res.get("parts"), dict):
+        _all_live = set()
+        for _pp, _pc in res["parts"].items():
+            if isinstance(_pc, str) and str(_pp).replace("\\", "/").endswith(".tmdl"):
+                _tm, _bc, _sc, _lc = _parse_tmdl_column_type_sets(_pc)
+                if _tm:
+                    for _c in _lc:
+                        _all_live.add((_tm, _c))
+        if _all_live:
+            column_binding = {"columns": {}, "live_columns": [list(pair) for pair in sorted(_all_live)]}
     # Which state-grain geo columns got a normalising region companion, read back from the
     # SHIPPED TMDL so a choropleth can only bind to a column that really exists.
     region_binding = _region_binding_from_model(res.get("parts"))

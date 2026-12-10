@@ -453,8 +453,15 @@ def test_2422_pure_exclude_null_date_filter_emits_not_in_null_and_mixed_or_stub_
             "selection": {"mode": "exclude", "values": ["%null%"]},
         }],
     }
+    # Without positive live_columns confirmation, non-string exclude-null fails closed.
+    warn_unconf = []
+    assert _applied_filter_config_for(ws, set(), "Orders", {}, warn_unconf) is None
+    assert warn_unconf
+
+    # With positive live_columns confirmation, pure exclude-null binds cleanly.
     warn = []
-    fc = _applied_filter_config_for(ws, set(), "Orders", {}, warn)
+    fc = _applied_filter_config_for(
+        ws, set(), "Orders", {}, warn, live_columns=[("Orders", "StartDate")])
     assert fc is not None and len(fc["filters"]) == 1 and warn == []
     cond = fc["filters"][0]["filter"]["Where"][0]["Condition"]
     assert cond["Not"]["Expression"]["In"]["Values"] == [[{"Literal": {"Value": "null"}}]]
@@ -469,14 +476,42 @@ def test_2422_pure_exclude_null_date_filter_emits_not_in_null_and_mixed_or_stub_
         }],
     }
     warn_mixed = []
-    assert _applied_filter_config_for(ws_mixed, set(), "Orders", {}, warn_mixed) is None
+    assert _applied_filter_config_for(
+        ws_mixed, set(), "Orders", {}, warn_mixed, live_columns=[("Orders", "StartDate")]) is None
     assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_mixed)
 
     # Pure exclude-null on a BLANK() stub column must fail closed rather than blanking the visual.
     warn_stub = []
     assert _applied_filter_config_for(
-        ws, set(), "Orders", {}, warn_stub, stub_columns=[("Orders", "StartDate")]) is None
+        ws, set(), "Orders", {}, warn_stub,
+        stub_columns=[("Orders", "StartDate")], live_columns=[("Orders", "StartDate")]) is None
     assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_stub)
+
+
+def test_2426_boolean_slicer_preselection_with_null_and_mixed_unconfirmed_exclude_null_fail_closed():
+    from twb_to_pbir import _slicer_preselection_object
+    # Surfaced boolean slicer mixing "true" + "%null%" must decline open-on preselection.
+    f_bnull = {
+        "datatype": "boolean", "entity": "T", "property": "Flag",
+        "binding": "column", "caption": "Flag",
+        "selection": {"mode": "include", "values": ["true", "%null%"]},
+    }
+    assert _slicer_preselection_object(f_bnull, "T", {}) is None
+
+    # Mixed exclude-null + string on an unconfirmed column when live_columns manifest is present
+    # must fail closed.
+    ws_str_mixed = {
+        "name": "W",
+        "filters": [{
+            "caption": "Stage", "entity": "Orders", "property": "Stage",
+            "binding": "column", "datatype": "string",
+            "selection": {"mode": "exclude", "values": ["%null%", "Closed"]},
+        }],
+    }
+    warn = []
+    assert _applied_filter_config_for(
+        ws_str_mixed, set(), "Orders", {}, warn, live_columns=[("Orders", "OtherCol")]) is None
+    assert warn
 
 
 def test_2425_exclude_null_unconfirmed_calc_and_boolean_include_with_null_fail_closed():
