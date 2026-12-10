@@ -12,6 +12,19 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.424.0` -> `2.425.0`): harden stub-filter confirmation, boolean null-include handling, parameter dynamic title guards, and partial sheet-swap pruning.**
+  Recognize whitespace-padded `BLANK( )` stubs and emit `live_columns` via
+  `migrate_estate._parse_tmdl_column_type_sets` so pure exclude-null worksheet filters require
+  positive non-stub confirmation (preventing unverified calc columns from blanking visuals), fail
+  closed when boolean `include` filters mix `%null%` with boolean members, guard parameter dynamic
+  title binding against inline-aliased/formatted raw columns, date-range (`date_before`/`date_after`)
+  pickers, and hidden `show-title="false"` zones, emit dynamic title bindings for standalone
+  worksheets, resolve sanitized TMDL filenames and quoted column names by parsed TMDL headers in
+  `_apply_dynamic_title_measures`, and mark swap merges `complete` only when all required slots/lines
+  succeed before pruning sheet-swap warnings.
+
 ### Added
 
 - **`tableau-migration` (skill `2.423.0` -> `2.424.0`): bind single-parameter dynamic chart titles to live DAX title measures.**

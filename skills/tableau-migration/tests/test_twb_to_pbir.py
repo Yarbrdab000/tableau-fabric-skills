@@ -11967,6 +11967,96 @@ def test_2424_single_param_dynamic_title_emits_binding_and_raw_aliased_fails_clo
     assert binds[0]["fallback"] == "Avg. Score by Region"
 
 
+def test_2425_dynamic_param_title_guards_inline_alias_format_daterange_hidden_and_standalone():
+    twb = """<workbook>
+  <datasources>
+    <datasource name="Parameters">
+      <column name="[Parameter 1]" caption="InlineAlias" datatype="integer" param-domain-type="list" value="1" alias="One"/>
+      <column name="[Parameter 2]" caption="Pct" datatype="real" param-domain-type="range" value="0.5" default-format="0%"/>
+      <column name="[Parameter 3]" caption="StartDate" datatype="date" param-domain-type="all" value="#2024-01-01#"/>
+      <column name="[Parameter 4]" caption="Metric" datatype="string" param-domain-type="list" value="&quot;Sales&quot;"/>
+    </datasource>
+    <datasource name="ds1" caption="Orders">
+      <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+      <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name="InlineAliasWS">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 1]&gt; View</run></formatted-text></title></layout-options>
+      <table><view><datasource-dependencies datasource="ds1">
+        <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+        <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+        <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+        <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+      </datasource-dependencies></view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+    <worksheet name="FmtWS">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 2]&gt; Goal</run></formatted-text></title></layout-options>
+      <table><view><datasource-dependencies datasource="ds1">
+        <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+        <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+        <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+        <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+      </datasource-dependencies></view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+    <worksheet name="DateRangeWS">
+      <layout-options><title><formatted-text><run>Since &lt;[Parameters].[Parameter 3]&gt;</run></formatted-text></title></layout-options>
+      <table><view><datasource-dependencies datasource="ds1">
+        <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+        <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+        <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+        <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+      </datasource-dependencies></view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+    <worksheet name="HiddenTitleWS">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 4]&gt; Hidden</run></formatted-text></title></layout-options>
+      <table><view><datasource-dependencies datasource="ds1">
+        <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+        <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+        <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+        <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+      </datasource-dependencies></view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+    <worksheet name="StandaloneWS">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 4]&gt; Standalone</run></formatted-text></title></layout-options>
+      <table><view><datasource-dependencies datasource="ds1">
+        <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+        <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+        <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+        <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+      </datasource-dependencies></view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+  </worksheets>
+  <dashboards>
+    <dashboard name="D1">
+      <size maxwidth="1000" maxheight="600"/>
+      <zones>
+        <zone id="1" name="InlineAliasWS" x="0" y="0" w="25000" h="80000"/>
+        <zone id="2" name="FmtWS" x="25000" y="0" w="25000" h="80000"/>
+        <zone id="3" name="DateRangeWS" x="50000" y="0" w="25000" h="80000"/>
+        <zone id="4" name="HiddenTitleWS" show-title="false" x="75000" y="0" w="25000" h="80000"/>
+      </zones>
+    </dashboard>
+  </dashboards>
+</workbook>"""
+    pb = {"slicers": {
+        "Parameter 1": {"table": "InlineAlias", "column": "InlineAlias", "selection_domain": "raw"},
+        "Parameter 2": {"table": "Pct", "column": "Pct", "selection_domain": "raw"},
+        "Parameter 3": {"table": "StartDate", "column": "StartDate", "input_style": "date_after"},
+        "Parameter 4": {"table": "Metric", "column": "Metric", "selection_domain": "display"},
+    }}
+    res = migrate_twb_to_pbir(twb, param_binding=pb)
+    binds = res["ir"].get("dynamic_title_bindings") or []
+    assert [b["worksheet"] for b in binds] == ["StandaloneWS"]
+
+
+
 
 
 

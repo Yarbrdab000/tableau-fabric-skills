@@ -3228,6 +3228,7 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
         changed = False
         first_pair = vpairs[0]
         active_lit = _dax_param_literal(first_pair.get("active_val"), p_dtype)
+        complete_pair_ids = set()
 
         # Case 1: equal-slot KPI card swap (multiRowCard / cardVisual) — supports 2-way and N-way swaps
         card_pairs = [p for p in vpairs if p.get("collapsed_visual_type") == "card"]
@@ -3248,12 +3249,15 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             cp_pair,
                         ))
                 if valid_states:
+                    slot_failed = False
                     for slot_i, ap in enumerate(a_projs):
                         af = ap.get("field")
                         if not isinstance(af, dict):
+                            slot_failed = True
                             continue
                         a_dax = _projection_base_dax(af)
                         if not a_dax:
+                            slot_failed = True
                             continue
                         af_key = json.dumps(af, sort_keys=True)
                         state_branches = []
@@ -3263,10 +3267,12 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             cf = c_projs[slot_i].get("field")
                             if not isinstance(cf, dict):
                                 state_branches = []
+                                slot_failed = True
                                 break
                             c_dax = _projection_base_dax(cf)
                             if not c_dax:
                                 state_branches = []
+                                slot_failed = True
                                 break
                             rf_args = _collapsed_row_filter_args(_cp, j, vpath, af)
                             calc_args = list(ef_args) + list(rf_args)
@@ -3298,6 +3304,8 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             }
                         }
                         changed = True
+                    if changed and not slot_failed:
+                        complete_pair_ids.update(id(st[3]) for st in valid_states)
 
         # Case 2: cartesian chart swap with a conditional reference line (e.g. comparison <-> target)
         elif vtype in ("clusteredColumnChart", "clusteredBarChart", "columnChart", "barChart", "lineChart"):
@@ -3305,6 +3313,8 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
             if chart_pairs:
                 y_projs = (qs.get("Y") or {}).get("projections") or []
                 cat_projs = (qs.get("Category") or {}).get("projections") or []
+                y0_ok = False
+                y1_ok = False
                 if len(y_projs) == 2:
                     y0_dax = _projection_base_dax(y_projs[0].get("field"))
                     y1_dax = _projection_base_dax(y_projs[1].get("field"))
@@ -3325,9 +3335,11 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             }
                         }
                         changed = True
+                        y0_ok = True
                     if y1_dax:
                         y1_branches = []
                         any_y1_diff = False
+                        y1_failed = False
                         for cp_pair in chart_pairs:
                             clit = _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype)
                             ef_args = _extra_filters_dax(cp_pair)
@@ -3335,6 +3347,8 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             cy_projs = (((cp_pair.get("collapsed_state") or {}).get("Y") or {}).get("projections") or [])
                             cy_field = cy_projs[0].get("field") if len(cy_projs) == 1 else None
                             cy_base = _projection_base_dax(cy_field) if cy_field else None
+                            if cy_field and not cy_base:
+                                y1_failed = True
                             src_dax = cy_base or y1_dax
                             # When falling back to y1_dax, active_ws's row/bucket wrapper is already
                             # baked into y1_dax; only apply collapsed row/bucket filters to cy_base.
@@ -3364,6 +3378,8 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                                         f"IF(NOT ISBLANK({src_dax}), "
                                         f"SUMX(FILTER({allsel}, {s_ref} <= MAX({s_ref})), CALCULATE({src_dax})))"
                                     )
+                                else:
+                                    y1_failed = True
                             if branch_dax != y1_dax:
                                 any_y1_diff = True
                             y1_branches.append((clit, branch_dax))
@@ -3385,12 +3401,16 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                                 }
                             }
                             changed = True
+                        y1_ok = not y1_failed
 
                 new_rls = []
+                rl_ok_pairs = set()
                 for cp_pair in chart_pairs:
                     clit = _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype)
                     cref_lines = cp_pair.get("collapsed_ref_lines") or {}
-                    for rl in (cref_lines.get("y1AxisReferenceLine") or []):
+                    req_rls = cref_lines.get("y1AxisReferenceLine") or []
+                    emitted_for_pair = 0
+                    for rl in req_rls:
                         props = rl.get("properties") if isinstance(rl, dict) else None
                         val_expr = ((props or {}).get("value") or {}).get("expr") if isinstance(props, dict) else None
                         if not isinstance(val_expr, dict):
@@ -3423,9 +3443,14 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             }
                         }
                         new_rls.append(rl_copy)
+                        emitted_for_pair += 1
+                    if req_rls and emitted_for_pair == len(req_rls):
+                        rl_ok_pairs.add(id(cp_pair))
                 if new_rls:
                     vis.setdefault("objects", {})["y1AxisReferenceLine"] = new_rls
                     changed = True
+                if y0_ok and y1_ok:
+                    complete_pair_ids.update(rl_ok_pairs)
 
         if changed:
             out_report[vpath] = json.dumps(j, indent=2)
@@ -3435,6 +3460,7 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                     "active_ws": _cp.get("active_ws"),
                     "collapsed_ws": _cp.get("collapsed_ws"),
                     "param": _cp.get("param_caption") or _cp.get("param_id"),
+                    "complete": id(_cp) in complete_pair_ids,
                 })
 
     if not measure_blocks:
@@ -3464,7 +3490,7 @@ def _prune_merged_sheet_swap_warnings(rebuilt, swap_merges):
         return 0
     merged_by_param = {}
     for m in swap_merges:
-        if not isinstance(m, dict):
+        if not isinstance(m, dict) or not m.get("complete", True):
             continue
         p = str(m.get("param") or "").strip().lower()
         if not p:
@@ -3547,35 +3573,56 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
     except ImportError:
         import tmdl_generate as _tg
 
-    # Verify each target (entity, property) exists as a real column in model_parts, and detect
-    # any Field Parameter ``groupByColumn`` (columns carrying ``relatedColumnDetails ->
-    # groupByColumn`` cannot be referenced directly by ``SELECTEDVALUE`` in DAX without grouping
-    # by their companion Fields column).
+    # Build a parsed TMDL table/column index across all table parts so sanitized filenames
+    # (e.g. ``Revenue/Type`` -> ``Revenue_Type.tmdl``) and quoted column names (e.g. ``'Ratio%'``)
+    # resolve accurately, and detect any Field Parameter ``groupByColumn``.
+    col_index = {}
+    member_re = re.compile(
+        r"(?m)^(?P<indent>[^\S\n]+)(?P<kind>column|measure|hierarchy|partition|annotation|calculationGroup)\b"
+    )
+    col_hdr_re = re.compile(
+        r"^[^\S\n]+column[^\S\n]+(?:'((?:[^']|'')*)'|([^\s=]+))(?:[^\S\n]*=.*)?$"
+    )
+    for path, content in model_parts.items():
+        p = str(path).replace("\\", "/")
+        if not (isinstance(content, str) and p.endswith(".tmdl")):
+            continue
+        tm = re.search(r"(?m)^[^\S\n]*table[^\S\n]+(?:'((?:[^']|'')*)'|(\S+))", content)
+        if not tm:
+            continue
+        tname = tm.group(1).replace("''", "'") if tm.group(1) is not None else tm.group(2)
+        if not tname:
+            continue
+        members = list(member_re.finditer(content))
+        if not members:
+            continue
+        top_indent = min(len(m.group("indent")) for m in members)
+        top_members = [m for m in members if len(m.group("indent")) == top_indent]
+        for idx, mm in enumerate(top_members):
+            if mm.group("kind") != "column":
+                continue
+            end = top_members[idx + 1].start() if idx + 1 < len(top_members) else len(content)
+            block = content[mm.start():end]
+            lines = block.splitlines()
+            if not lines:
+                continue
+            hm = col_hdr_re.match(lines[0])
+            if not hm:
+                continue
+            cname = hm.group(1).replace("''", "'") if hm.group(1) is not None else hm.group(2)
+            if not cname:
+                continue
+            gb_col = None
+            for sub in lines[1:]:
+                gm = re.match(r"^\s*groupByColumn:\s*(?:'((?:[^']|'')*)'|(\S+))\s*$", sub)
+                if gm:
+                    gb_col = gm.group(1).replace("''", "'") if gm.group(1) is not None else gm.group(2)
+                    break
+            col_index[(tname, cname)] = gb_col
+
     def _col_info(ent, prop):
-        tmdl = model_parts.get(f"definition/tables/{ent}.tmdl")
-        if not isinstance(tmdl, str):
-            return False, None
-        pq = f"'{prop.replace(chr(39), chr(39) * 2)}'" if any(ch in prop for ch in " ()[]'") else prop
-        lines = tmdl.splitlines()
-        member_re = re.compile(
-            r"^(?P<indent>[^\S\n]+)(?:column|measure|hierarchy|partition|annotation|calculationGroup)\b"
-        )
-        for idx, ln in enumerate(lines):
-            s = ln.strip()
-            if (s == f"column {prop}" or s == f"column {pq}"
-                    or s.startswith(f"column {prop} =") or s.startswith(f"column {pq} =")):
-                hdr_m = member_re.match(ln)
-                hdr_indent = len(hdr_m.group("indent")) if hdr_m else 1
-                gb_col = None
-                for sub in lines[idx + 1:]:
-                    sm = member_re.match(sub)
-                    if sm and len(sm.group("indent")) <= hdr_indent:
-                        break
-                    gm = re.match(r"^\s*groupByColumn:\s*(?:'((?:[^']|'')*)'|(\S+))\s*$", sub)
-                    if gm:
-                        gb_col = gm.group(1).replace("''", "'") if gm.group(1) is not None else gm.group(2)
-                        break
-                return True, gb_col
+        if (ent, prop) in col_index:
+            return True, col_index[(ent, prop)]
         return False, None
 
     existing_measures, _ = _model_object_names(model_parts)
@@ -4400,30 +4447,32 @@ def _month_trunc_binding_from_model(model_parts):
     return out or None
 
 
-def _parse_tmdl_column_types(content):
-    """Parse a TMDL table part into ``(table_name, boolean_cols, stub_cols)``.
+def _parse_tmdl_column_type_sets(content):
+    """Parse a TMDL table part into ``(table_name, boolean_cols, stub_cols, live_cols)``.
 
     Inspects every column block bounded cleanly at the table-member indentation level (so trailing
     ``measure`` / ``partition`` / ``annotation`` blocks never bleed into the final column):
-      * ``stub_cols``: calculated columns whose expression is an inert ``BLANK()`` stub.
+      * ``stub_cols``: calculated columns whose expression is an inert ``BLANK()`` stub (tolerant
+        of comments and inner whitespace like ``BLANK( )``).
+      * ``live_cols``: all non-stub columns declared on the table.
       * ``boolean_cols``: non-stub columns declaring explicit ``dataType: boolean`` (covers
         deterministically-translated boolean calculated columns, Tableau Set columns, and physical
         boolean source columns).
     """
     if not isinstance(content, str) or not content:
-        return "", [], []
+        return "", [], [], []
     tm = re.search(r"(?m)^[^\S\n]*table[^\S\n]+(?:'((?:[^']|'')*)'|(\S+))", content)
     if not tm:
-        return "", [], []
+        return "", [], [], []
     table = tm.group(1).replace("''", "'") if tm.group(1) is not None else tm.group(2)
     if not table:
-        return "", [], []
+        return "", [], [], []
     member_re = re.compile(
         r"(?m)^(?P<indent>[^\S\n]+)(?P<kind>column|measure|hierarchy|partition|annotation|calculationGroup)\b"
     )
     members = list(member_re.finditer(content))
     if not members:
-        return table, [], []
+        return table, [], [], []
     top_indent = min(len(m.group("indent")) for m in members)
     top_members = [m for m in members if len(m.group("indent")) == top_indent]
     col_hdr_re = re.compile(
@@ -4432,7 +4481,7 @@ def _parse_tmdl_column_types(content):
     prop_re = re.compile(
         r"^[^\S\n]+(?:dataType:|formatString:|lineageTag:|summarizeBy:|sortByColumn:|sourceColumn:|type:|isHidden\b|isKey\b|isNameInferred\b|annotation\b|displayFolder:|description:|extendedProperty\b)"
     )
-    boolean_cols, stub_cols = [], []
+    boolean_cols, stub_cols, live_cols = [], [], []
     for i, mm in enumerate(top_members):
         if mm.group("kind") != "column":
             continue
@@ -4463,14 +4512,21 @@ def _parse_tmdl_column_types(content):
             except ImportError:
                 import assemble_model as _am
             cleaned = _am._strip_dax_comments(expr_text).strip().upper()
-            if cleaned == "BLANK()":
+            if re.fullmatch(r"BLANK\s*\(\s*\)", cleaned):
                 is_stub = True
         if is_stub:
             stub_cols.append(cname)
             continue
+        live_cols.append(cname)
         dm = re.search(r"(?m)^[^\S\n]+dataType:[^\S\n]*(\S+)[^\S\n]*$", block)
         if dm and dm.group(1).strip().lower() == "boolean":
             boolean_cols.append(cname)
+    return table, boolean_cols, stub_cols, live_cols
+
+
+def _parse_tmdl_column_types(content):
+    """Parse a TMDL table part into ``(table_name, boolean_cols, stub_cols)``."""
+    table, boolean_cols, stub_cols, _live_cols = _parse_tmdl_column_type_sets(content)
     return table, boolean_cols, stub_cols
 
 
@@ -4485,12 +4541,14 @@ def _column_binding_from_model(model_parts):
     Date'[Choose Date]``) instead of the datasource-caption fallback -- which is what keeps a
     calc-dimension crosstab a matrix bound to real fields, not an empty/mis-bound one.
 
-    Also carries two additive TMDL-verified type sets when non-empty:
+    Also carries additive TMDL-verified type sets when non-empty:
       * ``boolean_columns``: ``[[table, column], ...]`` for live (non-stub) columns with explicit
         ``dataType: boolean`` -- allows applied boolean worksheet filters to bind safely with
         bare ``true``/``false`` literals instead of guessing.
       * ``stub_columns``: ``[[table, column], ...]`` for ``= BLANK()`` stub columns -- forces
         applied filters (including null-exclude) to fail closed rather than blanking a visual.
+      * ``live_columns``: ``[[table, column], ...]`` for all positively confirmed non-stub columns
+        in the shipped TMDL -- lets pure null-exclude filters verify non-stub status positively.
 
     A calc name that resolves to more than one ``(table, column)`` is AMBIGUOUS and skipped (warn-
     never-wrong: better the caption fallback than a wrong-table bind). Returns ``None`` when the model
@@ -4502,6 +4560,7 @@ def _column_binding_from_model(model_parts):
     targets = {}
     boolean_cols = set()
     stub_cols = set()
+    live_cols = set()
     for path, content in model_parts.items():
         p = str(path).replace("\\", "/")
         if not (isinstance(content, str) and p.endswith(".tmdl")):
@@ -4511,12 +4570,14 @@ def _column_binding_from_model(model_parts):
             for cname, is_calc in cols:
                 if is_calc and cname:
                     targets.setdefault(cname.lower(), set()).add((table, cname))
-        t_meta, bcols, scols = _parse_tmdl_column_types(content)
+        t_meta, bcols, scols, lcols = _parse_tmdl_column_type_sets(content)
         if t_meta:
             for bc in bcols:
                 boolean_cols.add((t_meta, bc))
             for sc in scols:
                 stub_cols.add((t_meta, sc))
+            for lc in lcols:
+                live_cols.add((t_meta, lc))
     columns = {}
     for low, tset in targets.items():
         if len(tset) == 1:
@@ -4529,6 +4590,8 @@ def _column_binding_from_model(model_parts):
         out["boolean_columns"] = [list(pair) for pair in sorted(boolean_cols)]
     if stub_cols:
         out["stub_columns"] = [list(pair) for pair in sorted(stub_cols)]
+    if live_cols:
+        out["live_columns"] = [list(pair) for pair in sorted(live_cols)]
     return out
 
 

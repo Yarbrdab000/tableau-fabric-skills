@@ -6236,6 +6236,58 @@ def test_2424_dynamic_title_measures_handle_field_param_groupby_newlines_and_pre
     assert rebuilt["warnings"] == []
 
 
+def test_2425_rubber_duck_hardening_whitespace_blank_sanitized_tmdl_and_partial_swap_prune():
+    # 1. BLANK( ) with inner whitespace is classified as a stub, not a live column.
+    tmdl_stub = (
+        "table 'Revenue/Type'\n"
+        "\tcolumn 'Spaced Stub' = BLANK( )\n"
+        "\t\tdataType: boolean\n"
+        "\tcolumn 'Ratio%'\n"
+        "\t\tdataType: string\n"
+    )
+    tbl, bools, stubs, live = me._parse_tmdl_column_type_sets(tmdl_stub)
+    assert tbl == "Revenue/Type"
+    assert bools == []
+    assert stubs == ["Spaced Stub"]
+    assert live == ["Ratio%"]
+
+    # 2. _apply_dynamic_title_measures resolves sanitized TMDL filenames and quoted special columns.
+    measures_tmdl = "table _Measures\n\tcolumn Value\n\t\tdataType: string\n\tpartition _Measures = calculated\n"
+    vp = "definition/pages/p1/visuals/v1/visual.json"
+    vis = {"name": "v1", "visual": {"visualType": "clusteredBarChart", "visualContainerObjects": {}}}
+    reb_t = {"ir": {"dynamic_title_bindings": [{
+        "visual_path": vp, "worksheet": "RevChart", "target": "title",
+        "entity": "Revenue/Type", "property": "Ratio%",
+        "prefix": "", "suffix": " Breakdown", "fallback": "RevChart",
+    }]}}
+    _r, _m, bound_t = me._apply_dynamic_title_measures(
+        {vp: json.dumps(vis)},
+        {"definition/tables/_Measures.tmdl": measures_tmdl,
+         "definition/tables/Revenue_Type.tmdl": tmdl_stub},
+        reb_t,
+    )
+    assert len(bound_t) == 1
+
+    # 3. Partial swap merges (complete=False) must NOT prune the swap warning.
+    w_swap = {
+        "scope": "dashboard", "name": "D1",
+        "reason": "manual attention required: parameter-driven sheet swap on 'Swap P': 'S1' / 'S2'.",
+    }
+    reb_sw = {
+        "warnings": [w_swap],
+        "ir": {
+            "warnings": [w_swap],
+            "sheet_swaps": [{"param_id": "P", "param_caption": "Swap P", "dashboard": "D1",
+                             "assignments": [{"worksheet": "S1"}, {"worksheet": "S2"}]}],
+        },
+    }
+    assert me._prune_merged_sheet_swap_warnings(
+        reb_sw, [{"visual": "v1", "active_ws": "S1", "collapsed_ws": "S2", "param": "Swap P", "complete": False}]
+    ) == 0
+    assert reb_sw["warnings"] == [w_swap]
+
+
+
 
 
 

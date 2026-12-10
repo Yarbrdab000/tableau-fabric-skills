@@ -478,3 +478,39 @@ def test_2422_pure_exclude_null_date_filter_emits_not_in_null_and_mixed_or_stub_
         ws, set(), "Orders", {}, warn_stub, stub_columns=[("Orders", "StartDate")]) is None
     assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_stub)
 
+
+def test_2425_exclude_null_unconfirmed_calc_and_boolean_include_with_null_fail_closed():
+    ws_calc = {
+        "name": "W",
+        "filters": [{
+            "caption": "CalcDate", "entity": "Orders", "property": "CalcDate",
+            "binding": "column", "datatype": "date", "is_calc": True,
+            "selection": {"mode": "exclude", "values": ["%null%"]},
+        }],
+    }
+    # Without positive live_columns confirmation, a calc-column exclude-null fails closed.
+    warn_unconf = []
+    assert _applied_filter_config_for(ws_calc, set(), "Orders", {}, warn_unconf) is None
+    assert warn_unconf
+    # With positive live_columns confirmation, it binds cleanly.
+    warn_ok = []
+    fc_ok = _applied_filter_config_for(
+        ws_calc, set(), "Orders", {}, warn_ok, live_columns=[("Orders", "CalcDate")])
+    assert fc_ok is not None and warn_ok == []
+
+    # Boolean include mixing "true" + "%null%" must fail closed rather than silently dropping null.
+    ws_bnull = {
+        "name": "W",
+        "filters": [{
+            "caption": "Flag", "entity": "Orders", "property": "Flag",
+            "binding": "column", "datatype": "boolean",
+            "selection": {"mode": "include", "values": ["true", "%null%"]},
+        }],
+    }
+    warn_bn = []
+    assert _applied_filter_config_for(
+        ws_bnull, set(), "Orders", {}, warn_bn,
+        boolean_columns=[("Orders", "Flag")], live_columns=[("Orders", "Flag")]) is None
+    assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_bn)
+
+

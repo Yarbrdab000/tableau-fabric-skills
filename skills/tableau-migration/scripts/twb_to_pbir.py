@@ -7684,6 +7684,7 @@ def _parse_parameters(root):
                 "current_value": cur_val,
                 "current_display": cur_display,
                 "default_format": col.get("default-format"),
+                "has_inline_alias": bool(col.get("alias") and col.get("alias") != cur_val),
             }
     return params
 
@@ -8200,11 +8201,22 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                         if not _TITLE_DYNAMIC_RE.search(_rem):
                             _bound = param_slicers.get(_norm_param_key(_pid))
                             _pinfo = params.get(_pid) or {}
-                            _has_alias = any(
+                            _has_alias = bool(_pinfo.get("has_inline_alias")) or any(
                                 m.get("alias") and m.get("alias") != m.get("value")
                                 for m in (_pinfo.get("members") or [])
                             )
-                            if _bound and not (_bound.get("selection_domain") == "raw" and _has_alias):
+                            _has_fmt = bool(_pinfo.get("default_format"))
+                            _raw_unfaithful = (
+                                _bound
+                                and _bound.get("selection_domain") == "raw"
+                                and (_has_alias or _has_fmt
+                                     or _pinfo.get("datatype") in ("date", "datetime"))
+                            )
+                            _date_range_picker = (
+                                _bound
+                                and _bound.get("input_style") in ("date_before", "date_after")
+                            )
+                            if _bound and not _raw_unfaithful and not _date_range_picker:
                                 _pref_clean = re.sub(r"[ \t]+", " ", _pref).lstrip()
                                 _suff_clean = re.sub(r"[ \t]+", " ", _suff).rstrip()
                                 w["dynamic_title_spec"] = {
@@ -8268,6 +8280,7 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
 
     model_boolean_columns = []
     model_stub_columns = []
+    model_live_columns = []
     if isinstance(column_binding, dict):
         for pair in column_binding.get("boolean_columns") or ():
             if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
@@ -8275,6 +8288,9 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
         for pair in column_binding.get("stub_columns") or ():
             if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
                 model_stub_columns.append([str(pair[0]), str(pair[1])])
+        for pair in column_binding.get("live_columns") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                model_live_columns.append([str(pair[0]), str(pair[1])])
 
     return {"worksheets": worksheets, "dashboards": dashboards,
             "sheet_swaps": sheet_swaps, "parameter_controls": parameter_controls,
@@ -8284,6 +8300,7 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
             "translated_measure_keys": sorted(translated_measure_keys),
             "model_boolean_columns": sorted(model_boolean_columns),
             "model_stub_columns": sorted(model_stub_columns),
+            "model_live_columns": sorted(model_live_columns),
             "warnings": warnings}
 
 
@@ -14441,7 +14458,7 @@ def _surfaced_filter_keys(ws_list, db):
 
 
 def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnings, *,
-                               boolean_columns=None, stub_columns=None):
+                               boolean_columns=None, stub_columns=None, live_columns=None):
     """A worksheet's UNSURFACED applied filters as a visual-level ``filterConfig``, else ``None``.
 
     Tableau applies a worksheet filter to that worksheet whether or not a quick-filter card is
@@ -14461,6 +14478,8 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
     """
     bool_set = {(str(t).lower(), str(c).lower()) for t, c in (boolean_columns or ()) if t and c}
     stub_set = {(str(t).lower(), str(c).lower()) for t, c in (stub_columns or ()) if t and c}
+    live_set = {(str(t).lower(), str(c).lower()) for t, c in (live_columns or ()) if t and c}
+    has_live_manifest = bool(live_set)
     containers, seen = [], set()
     for i, f in enumerate(ws.get("filters") or []):
         if not (f.get("selection") or f.get("range")):
@@ -14473,8 +14492,13 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
         key_low = (str(entity or "").lower(), str(prop or "").lower())
         is_stub = key_low in stub_set
         is_bool_confirmed = (key_low in bool_set) and not is_stub
+        if has_live_manifest:
+            is_live_confirmed = (key_low in live_set) and not is_stub
+        else:
+            is_live_confirmed = (not bool(f.get("is_calc"))) and not is_stub
         if not _applied_selection_is_bindable(
-                f, model_boolean_confirmed=is_bool_confirmed, model_stub_column=is_stub):
+                f, model_boolean_confirmed=is_bool_confirmed, model_stub_column=is_stub,
+                model_live_confirmed=is_live_confirmed):
             warnings.append(_warn(
                 "filter", f.get("caption") or prop,
                 "applied worksheet filter not carried onto the visual (a %s selection has no "
@@ -14588,7 +14612,7 @@ def _with_raw_scatter_filters(ws, state, visual_name, applied=None):
 
 
 def _applied_selection_is_bindable(f, *, model_boolean_confirmed=False,
-                                   model_stub_column=False):
+                                   model_stub_column=False, model_live_confirmed=True):
     """Whether an applied selection has a literal that is type-safe against the rebuilt column.
 
     On a SLICER a mistyped ``filterConfig`` merely mis-limits the offered member list. On a CHART
@@ -14598,14 +14622,15 @@ def _applied_selection_is_bindable(f, *, model_boolean_confirmed=False,
     leaves the previous (already-shipped) behaviour, while a mistyped one destroys the visual.
 
     Allowed shapes:
-      * A pure ``exclude: ["%null%"]`` filter on any non-stub column -- emits ``Not(In(null))``
-        with no column-typed literal, so it is type-safe across date/numeric/boolean/string.
+      * A pure ``exclude: ["%null%"]`` filter on a positively confirmed non-stub column -- emits
+        ``Not(In(null))`` with no column-typed literal, so it is type-safe across date/numeric/
+        boolean/string without risking blanking a visual over a ``BLANK()`` stub.
       * A string categorical selection on a non-stub column.
       * A date-part integer selection rebound onto an integer calendar column.
       * A boolean selection ONLY when the shipped model TMDL confirms the target column is a live
-        (non-stub) ``dataType: boolean`` column AND every non-null member parses cleanly as a
-        boolean literal (``true``/``false``). Unconfirmed or ``= BLANK()`` stub boolean columns
-        still fail closed.
+        (non-stub) ``dataType: boolean`` column, every non-null member parses cleanly as a boolean
+        literal (``true``/``false``), and an ``include`` selection does not also mix ``%null%``
+        (which cannot be dropped silently without changing totals).
       * Ranges are left to :func:`_slicer_filter_config`, which already types them itself.
     """
     sel = f.get("selection")
@@ -14617,11 +14642,13 @@ def _applied_selection_is_bindable(f, *, model_boolean_confirmed=False,
     if sel.get("mode") == "exclude" and "%null%" in vals:
         other_vals = [v for v in vals if v != "%null%"]
         if not other_vals:
-            return True
+            return bool(model_live_confirmed)
     if bool(f.get("date_rebound")) and (f.get("property") in _INTEGER_DATE_PART_COLUMNS):
         return True
     dt = (f.get("datatype") or "").lower()
     if dt in ("boolean", "bool") and (model_boolean_confirmed or f.get("model_boolean_confirmed")):
+        if sel.get("mode") != "exclude" and "%null%" in vals:
+            return False
         non_null = [v for v in vals if v != "%null%"]
         return bool(non_null) and all(_semantic_boolean_literal(v) is not None for v in non_null)
     return dt == "string"
@@ -14687,6 +14714,11 @@ def _slicer_filter_config(field, model_table, field_map, name, warnings):
                 "applied selection reduced to null/sentinel members only; left at default"))
             return None
         is_bool = dt in ("boolean", "bool")
+        if is_bool and sel["mode"] != "exclude" and "%null%" in sel["values"]:
+            warnings.append(_warn(
+                "filter", cap,
+                "applied boolean selection includes null alongside boolean values; left at default"))
+            return None
         if is_bool and not all(_semantic_boolean_literal(v) is not None for v in values):
             warnings.append(_warn(
                 "filter", cap,
@@ -16835,7 +16867,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 ws, _surfaced_filter_keys(ir.get("worksheets") or [], db),
                 model_table, field_map, warnings,
                 boolean_columns=ir.get("model_boolean_columns"),
-                stub_columns=ir.get("model_stub_columns"))
+                stub_columns=ir.get("model_stub_columns"),
+                live_columns=ir.get("model_live_columns"))
             flag_fc = _merge_filter_configs(
                 _flag_filter_config_for(ir, ws["name"]),
                 _with_raw_scatter_filters(ws, state, vname, applied_fc))
@@ -16958,7 +16991,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         "suffix": _dts.get("suffix") or "",
                         "fallback": _dts.get("fallback") or ws["name"],
                     })
-            elif _dts and _dts.get("field") and not show_title:
+            elif _dts and _dts.get("field") and not show_title and _dts.get("target") != "title":
                 _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
                 if _dt_b == "column" and _dt_ent and _dt_prop:
                     dynamic_title_bindings.append({
@@ -16971,8 +17004,9 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         "suffix": _dts.get("suffix") or "",
                         "fallback": _dts.get("fallback") or ws["name"],
                     })
-            elif _dts and _dts.get("field") and ws.get("dynamic_title_raw") and (
-                    not ws.get("title") or _dts.get("target") == "title"):
+            elif (_dts and _dts.get("field") and ws.get("dynamic_title_raw")
+                  and zone.get("show_title", True)
+                  and (show_title if _dts.get("target") == "title" else not ws.get("title"))):
                 _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
                 if _dt_b == "column" and _dt_ent and _dt_prop:
                     dynamic_title_bindings.append({
@@ -17288,6 +17322,47 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             lipstick_series_colors=ws.get("lipstick_series_colors"),
             lipstick_series_transparency=ws.get("lipstick_series_transparency"),
             container_fill=ws.get("canvas_fill"))
+        _dts = ws.get("dynamic_title_spec")
+        if _dts and _dts.get("field") and _dts.get("target") == "data":
+            _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+            if _dt_b == "column" and _dt_ent and _dt_prop:
+                dynamic_title_bindings.append({
+                    "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                    "worksheet": ws["name"],
+                    "target": "data",
+                    "entity": _dt_ent,
+                    "property": _dt_prop,
+                    "prefix": _dts.get("prefix") or "",
+                    "suffix": _dts.get("suffix") or "",
+                    "fallback": _dts.get("fallback") or ws["name"],
+                })
+        elif _dts and _dts.get("field") and not show_title and _dts.get("target") != "title":
+            _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+            if _dt_b == "column" and _dt_ent and _dt_prop:
+                dynamic_title_bindings.append({
+                    "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                    "worksheet": ws["name"],
+                    "target": "title",
+                    "entity": _dt_ent,
+                    "property": _dt_prop,
+                    "prefix": _dts.get("prefix") or "",
+                    "suffix": _dts.get("suffix") or "",
+                    "fallback": _dts.get("fallback") or ws["name"],
+                })
+        elif (_dts and _dts.get("field") and ws.get("dynamic_title_raw")
+              and (show_title if _dts.get("target") == "title" else not ws.get("title"))):
+            _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+            if _dt_b == "column" and _dt_ent and _dt_prop:
+                dynamic_title_bindings.append({
+                    "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
+                    "worksheet": ws["name"],
+                    "target": "title",
+                    "entity": _dt_ent,
+                    "property": _dt_prop,
+                    "prefix": _dts.get("prefix") or "",
+                    "suffix": _dts.get("suffix") or "",
+                    "fallback": _dts.get("fallback") or ws["name"],
+                })
         rec = _candidate_record(page_name, vname, ws, vtype, state, pos,
                                 page_display=ws["name"],
                                 model_table=model_table, field_map=field_map)
