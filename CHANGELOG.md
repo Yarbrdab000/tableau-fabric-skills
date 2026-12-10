@@ -14,6 +14,15 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.422.0` -> `2.423.0`): eliminate stale stitched-table, fully-merged sheet-swap, and static `<Sheet Name>` title warnings.**
+  Remove the obsolete pre-merge stitched-table warning loop in `twb_to_pbir.emit_pbir` that emitted
+  `"They are rebuilt as N separate tables"` alongside the merged `"Rebuilt as a SINGLE visual"` note,
+  skip `"a live re-selection at view time is not reproduced"` warnings in `twb_to_pbir.parse_twb`
+  when `dynamic_title_raw` resolves exclusively from static identity tokens (`<Sheet Name>` /
+  `<Workbook Name>`), and prune stale `"reproduce the dynamic swap with a Power BI bookmark"` warnings
+  in `migrate_estate._prune_merged_sheet_swap_warnings` when `_apply_parameter_sheet_swap_merges`
+  has live-merged every worksheet in that swap group.
+
 - **`tableau-migration` (skill `2.421.0` -> `2.422.0`): apply model-confirmed boolean and pure exclude-null worksheet filters onto visuals.**
   Emit explicit `dataType: boolean` on deterministically translated boolean calculated columns in
   `assemble_model._calc_columns_part`, propagate live-boolean and `= BLANK()` stub column sets from

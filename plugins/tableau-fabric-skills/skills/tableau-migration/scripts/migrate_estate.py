@@ -3448,6 +3448,84 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
     return out_report, out_model, merged
 
 
+def _prune_merged_sheet_swap_warnings(rebuilt, swap_merges):
+    """Prune stale pre-merge 'reproduce the dynamic swap with a Power BI bookmark' warnings
+    ONLY for swap groups where EVERY member worksheet was live-merged by
+    :func:`_apply_parameter_sheet_swap_merges`.
+
+    Fail-closed: any swap group with an unmerged worksheet retains its warning intact. Refreshes
+    ``rebuilt["worklist"]`` when present so ``viz_fidelity`` and ``remediation_worklist`` agree.
+    """
+    if not (isinstance(rebuilt, dict) and swap_merges):
+        return 0
+    ir = rebuilt.get("ir") if isinstance(rebuilt.get("ir"), dict) else {}
+    swaps = ir.get("sheet_swaps") or []
+    if not swaps:
+        return 0
+    merged_by_param = {}
+    for m in swap_merges:
+        if not isinstance(m, dict):
+            continue
+        p = str(m.get("param") or "").strip().lower()
+        if not p:
+            continue
+        bucket = merged_by_param.setdefault(p, set())
+        if m.get("active_ws"):
+            bucket.add(m["active_ws"])
+        if m.get("collapsed_ws"):
+            bucket.add(m["collapsed_ws"])
+    fully_merged_keys = set()
+    for sw in swaps:
+        if not isinstance(sw, dict):
+            continue
+        cap = sw.get("param_caption") or sw.get("param_id") or ""
+        pid = sw.get("param_id") or ""
+        expected = {a["worksheet"] for a in (sw.get("assignments") or [])
+                    if isinstance(a, dict) and a.get("worksheet")}
+        if not expected or not cap:
+            continue
+        covered = set()
+        for k in (str(cap).strip().lower(), str(pid).strip().lower()):
+            if k in merged_by_param:
+                covered |= merged_by_param[k]
+        if expected <= covered:
+            host = sw.get("dashboard") or cap
+            fully_merged_keys.add((host, cap))
+    if not fully_merged_keys:
+        return 0
+
+    def _is_stale(w):
+        if not isinstance(w, dict):
+            return False
+        reason = w.get("reason") or ""
+        if "parameter-driven sheet swap on '" not in reason:
+            return False
+        wname = w.get("name") or ""
+        for host, cap in fully_merged_keys:
+            if wname == host and f"parameter-driven sheet swap on '{cap}':" in reason:
+                return True
+        return False
+
+    pruned = 0
+    if isinstance(rebuilt.get("warnings"), list):
+        before = len(rebuilt["warnings"])
+        rebuilt["warnings"] = [w for w in rebuilt["warnings"] if not _is_stale(w)]
+        pruned = before - len(rebuilt["warnings"])
+    if isinstance(ir.get("warnings"), list) and ir.get("warnings") is not rebuilt.get("warnings"):
+        ir["warnings"] = [w for w in ir["warnings"] if not _is_stale(w)]
+    if pruned and "worklist" in rebuilt:
+        try:
+            try:
+                from . import remediation_worklist as _rw
+            except ImportError:
+                import remediation_worklist as _rw
+            rebuilt["worklist"] = _rw.build_worklist(
+                rebuilt.get("warnings") or [], rebuilt.get("candidate_records") or [])
+        except Exception:
+            pass
+    return pruned
+
+
 def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
     """Synthesize DAX dynamic title measures in ``_Measures.tmdl`` for visuals carrying
     ``ir["dynamic_title_bindings"]`` (e.g. ``<[Unit of Measurement]> Delivered`` or
@@ -6314,6 +6392,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                         "visuals": len(swap_merges),
                         "pairs": [f"{m['active_ws']} <-> {m['collapsed_ws']}" for m in swap_merges],
                     }
+                    _prune_merged_sheet_swap_warnings(rebuilt, swap_merges)
                     _recheck_openability_after_wrap(res_report, wrapped_model_parts)
                 report_parts, wrapped_model_parts, dyn_titles = _apply_dynamic_title_measures(
                     report_parts, res.get("parts"), rebuilt)

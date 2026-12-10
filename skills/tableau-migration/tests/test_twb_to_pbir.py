@@ -11801,6 +11801,106 @@ def test_2413_one_series_active_chart_swap_not_marked_placed_or_merged():
     assert "Collapsed1" in placed
 
 
+def test_2423_static_sheet_name_title_warns_nothing_and_param_title_still_warns():
+    twb = """<workbook>
+  <datasources>
+    <datasource name="Parameters">
+      <column name="[Parameter 1]" caption="Metric" datatype="string" param-domain-type="list" value="&quot;Sales&quot;">
+        <aliases><alias key="&quot;Sales&quot;" value="Total Sales"/></aliases>
+      </column>
+    </datasource>
+    <datasource name="ds1" caption="Orders">
+      <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+      <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name="StaticSheet">
+      <layout-options><title><formatted-text><run>&lt;Sheet Name&gt;</run></formatted-text></title></layout-options>
+      <table><view>
+        <datasource-dependencies datasource="ds1">
+          <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+          <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+          <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+          <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+        </datasource-dependencies>
+      </view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+    <worksheet name="ParamSheet">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 1]&gt; by Region</run></formatted-text></title></layout-options>
+      <table><view>
+        <datasource-dependencies datasource="ds1">
+          <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+          <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+          <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+          <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+        </datasource-dependencies>
+      </view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+  </worksheets>
+</workbook>"""
+    ir = parse_twb(twb)
+    ws_by = {w["name"]: w for w in ir["worksheets"]}
+    assert ws_by["StaticSheet"]["title"] == "StaticSheet"
+    assert ws_by["ParamSheet"]["title"] == "Total Sales by Region"
+    dyn_warns = [w for w in ir["warnings"] if "live re-selection at view time" in (w.get("reason") or "")]
+    assert [w["name"] for w in dyn_warns] == ["ParamSheet"]
+
+
+def test_2423_stitched_table_emits_only_single_visual_disclosure():
+    twb = """<workbook>
+  <datasources>
+    <datasource name="ds1" caption="Orders">
+      <column name="[Category]" caption="Category" datatype="string" role="dimension"/>
+      <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+      <column name="[Profit]" caption="Profit" datatype="real" role="measure"/>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name="S1">
+      <table><view>
+        <datasource-dependencies datasource="ds1">
+          <column name="[Category]" caption="Category" datatype="string" role="dimension"/>
+          <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+          <column-instance column="[Category]" derivation="None" name="[none:Category:nk]" pivot="key" type="nominal"/>
+          <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+        </datasource-dependencies>
+      </view><panes><pane><mark class="Text"/><encodings><text column="[ds1].[sum:Sales:qk]"/></encodings></pane></panes>
+      <rows>[ds1].[none:Category:nk]</rows><cols/></table>
+    </worksheet>
+    <worksheet name="S2">
+      <table><view>
+        <datasource-dependencies datasource="ds1">
+          <column name="[Category]" caption="Category" datatype="string" role="dimension"/>
+          <column name="[Profit]" caption="Profit" datatype="real" role="measure"/>
+          <column-instance column="[Category]" derivation="None" name="[none:Category:nk]" pivot="key" type="nominal"/>
+          <column-instance column="[Profit]" derivation="Sum" name="[sum:Profit:qk]" pivot="key" type="quantitative"/>
+        </datasource-dependencies>
+      </view><style><style-rule element="label"><format attr="display" field="[ds1].[none:Category:nk]" value="false"/></style-rule></style>
+      <panes><pane><mark class="Text"/><encodings><text column="[ds1].[sum:Profit:qk]"/></encodings></pane></panes>
+      <rows>[ds1].[none:Category:nk]</rows><cols/></table>
+    </worksheet>
+  </worksheets>
+  <dashboards>
+    <dashboard name="D1">
+      <size maxwidth="1000" maxheight="600"/>
+      <zones>
+        <zone id="1" name="S1" x="0" y="0" w="50000" h="80000"/>
+        <zone id="2" name="S2" x="50000" y="0" w="50000" h="80000"/>
+      </zones>
+    </dashboard>
+  </dashboards>
+</workbook>"""
+    res = migrate_twb_to_pbir(twb)
+    stitched = [w["reason"] for w in res["warnings"] if "container-stitched table:" in (w.get("reason") or "")]
+    assert len(stitched) == 1
+    assert "Rebuilt as a SINGLE visual" in stitched[0]
+    assert "separate tables" not in stitched[0]
+
+
+
 
 
 

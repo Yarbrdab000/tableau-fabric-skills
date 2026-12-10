@@ -6148,6 +6148,38 @@ def test_2413_rubber_duck_round2_chart_swap_bucket_dim_and_numeric_title():
     assert "CALCULATE([Sales], FILTER('Fact', 'Fact'[IsCY] = TRUE()))" in mid_out["definition/tables/_Measures.tmdl"]
 
 
+def test_2423_prune_merged_sheet_swap_warnings_only_when_every_member_merged():
+    w_full = {
+        "scope": "dashboard", "name": "Service Delivery",
+        "reason": "manual attention required: parameter-driven sheet swap on 'Swap A': 'S1' / 'S2'.",
+    }
+    w_partial = {
+        "scope": "dashboard", "name": "Service Delivery",
+        "reason": "manual attention required: parameter-driven sheet swap on 'Swap B': 'B1' / 'B2' / 'B3'.",
+    }
+    rebuilt = {
+        "warnings": [w_full, w_partial],
+        "ir": {
+            "warnings": [w_full, w_partial],
+            "sheet_swaps": [
+                {"param_id": "P1", "param_caption": "Swap A", "dashboard": "Service Delivery",
+                 "assignments": [{"worksheet": "S1"}, {"worksheet": "S2"}]},
+                {"param_id": "P2", "param_caption": "Swap B", "dashboard": "Service Delivery",
+                 "assignments": [{"worksheet": "B1"}, {"worksheet": "B2"}, {"worksheet": "B3"}]},
+            ],
+        },
+    }
+    swap_merges = [
+        {"visual": "v1", "active_ws": "S1", "collapsed_ws": "S2", "param": "Swap A"},
+        {"visual": "v2", "active_ws": "B1", "collapsed_ws": "B2", "param": "Swap B"},
+    ]
+    pruned = me._prune_merged_sheet_swap_warnings(rebuilt, swap_merges)
+    assert pruned == 1
+    assert rebuilt["warnings"] == [w_partial]
+    assert rebuilt["ir"]["warnings"] == [w_partial]
+
+
+
 
 
 

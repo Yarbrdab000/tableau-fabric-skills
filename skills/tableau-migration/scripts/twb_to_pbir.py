@@ -8170,10 +8170,13 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
             _runtime_specials(w["name"], workbook_name, update_time))
         if resolved:
             w["title"] = resolved
-            warnings.append(_warn(
-                "worksheet", w["name"],
-                "dynamic title resolved to its current parameter display value "
-                f"({resolved!r}); a live re-selection at view time is not reproduced"))
+            _static_only, _static_unres = _substitute_dynamic_tokens(
+                raw, {}, {}, {"Sheet Name": w["name"] or "", "Workbook Name": workbook_name or ""})
+            if _static_unres or not _static_only.strip():
+                warnings.append(_warn(
+                    "worksheet", w["name"],
+                    "dynamic title resolved to its current parameter display value "
+                    f"({resolved!r}); a live re-selection at view time is not reproduced"))
         else:
             w["title"] = None
             w["title_style"] = None
@@ -16517,29 +16520,6 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         # idiom, so exactly the sheets that are all-filter were the ones contributing no filters.
         # Index every worksheet the dashboard references instead, so a card is dropped only when its
         # token genuinely resolves to nothing.
-        # A container-stitched pseudo-table is DISCLOSED rather than silently rebuilt as N separate
-        # tables. Tableau cannot put several independently table-calculated measures in one view, so
-        # the author lays N sheets in a contiguous band and hides the row labels on all but the
-        # first, making the dashboard read as ONE table. Power BI does that natively in a single
-        # matrix -- but the rebuild currently emits one table per sheet, which repeats the row-label
-        # column N times and breaks the illusion the author built.
-        #
-        # Detection is exact (see :func:`detect_stitched_table_band`) and is verified to fire on the
-        # stitched case while declining BOTH near-misses in the same workbook: a single-sheet measure
-        # trellis, and a bar-mark band whose category axes the engine already suppresses correctly.
-        # Until the merge lands, naming it is strictly better than a silently wrong layout -- the
-        # difference is visible on the page and invisible to every validator.
-        for _band in detect_stitched_table_band(db, ws_by_name):
-            warnings.append(_warn(
-                "dashboard", db["name"],
-                "container-stitched table: %d worksheets (%s) sit in one contiguous band sharing a "
-                "row dimension, with the row labels hidden on every sheet but %r -- in Tableau that "
-                "reads as ONE table. They are rebuilt as %d separate tables, so the row-label column "
-                "repeats %d times. Power BI expresses this natively as a single matrix with %d value "
-                "columns; merge them there to restore the source's appearance"
-                % (len(_band["members"]), ", ".join(repr(m) for m in _band["members"]),
-                   _band["leader"], len(_band["members"]), len(_band["members"]),
-                   len(_band["members"]))))
         # A container-stitched pseudo-table is MERGED into one visual rather than rebuilt as N
         # separate tables. Tableau cannot put several independently table-calculated measures in one
         # view, so the author lays N sheets in a contiguous band and hides the row labels on all but
