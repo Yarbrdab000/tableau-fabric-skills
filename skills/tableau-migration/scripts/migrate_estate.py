@@ -5076,9 +5076,12 @@ def _param_binding_from_model(res_report):
     direct = rr.get("param_binding")
     if isinstance(direct, dict) and (direct.get("slicers") or direct.get("flags")
                                      or direct.get("values")):
-        return {"slicers": dict(direct.get("slicers") or {}),
-                "flags": dict(direct.get("flags") or {}),
-                "values": dict(direct.get("values") or {})}
+        out = {"slicers": dict(direct.get("slicers") or {}),
+               "flags": dict(direct.get("flags") or {}),
+               "values": dict(direct.get("values") or {})}
+        if isinstance(direct.get("domains"), dict) and direct.get("domains"):
+            out["domains"] = dict(direct["domains"])
+        return out
 
     manifest = rr.get("model_manifest") or {}
     slicers, flags, values, domains = {}, {}, {}, {}
@@ -5096,13 +5099,11 @@ def _param_binding_from_model(res_report):
         if pid and field:
             field["caption"] = caption
             slicers[pid] = field
-            kind = (p.get("kind") or "").strip().lower()
-            if kind == "field":
+            pdom = p.get("picker_domain")
+            if pdom in ("raw", "display"):
+                domains[pid] = pdom
+            elif (p.get("kind") or "").strip().lower() == "field":
                 domains[pid] = "display"
-            elif kind == "value" and isinstance(picker_spec, dict):
-                domains[pid] = (
-                    "display" if picker_spec.get("column") != picker_spec.get("table") else "raw"
-                )
         # Additive, and independent of the slicer: a what-if parameter's SCALAR reader. A consumer
         # that compares against a parameter (rather than slicing on it) needs this and cannot use
         # the picker column. Keyed the same way as ``slicers`` so both sides look up alike.

@@ -6333,6 +6333,21 @@ def test_2425_rubber_duck_hardening_whitespace_blank_sanitized_tmdl_and_partial_
     ) == 1
     assert reb_sw2["warnings"] == []
 
+    # 4. _param_binding_from_model preserves explicit emitter picker_domain (never inferring
+    #    display from column != table) and passes domains through on direct param_binding.
+    pb_raw = me._param_binding_from_model({"model_manifest": {"parameters": [
+        {"name": "P", "internal_name": "P1", "kind": "value",
+         "picker": {"table": "Picker", "column": "RawValue"}, "picker_domain": "raw"},
+        {"name": "Q", "internal_name": "P2", "kind": "value",
+         "picker": {"table": "Picker2", "column": "Picker2 Label"}, "picker_domain": "display"},
+    ]}})
+    assert pb_raw["domains"] == {"P1": "raw", "P2": "display"}
+    pb_dir = me._param_binding_from_model({"param_binding": {
+        "slicers": {"P1": {"table": "T", "column": "C"}},
+        "domains": {"P1": "display"},
+    }})
+    assert pb_dir["domains"] == {"P1": "display"}
+
 
 
 

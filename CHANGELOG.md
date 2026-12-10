@@ -14,6 +14,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.427.0` -> `2.428.0`): emitter-sourced `picker_domain`, direct `param_binding.domains` forwarding, and authored-title preservation for KPI mark-label headers.**
+  Emit explicit `picker_domain` (`"display"` vs `"raw"`) from `parameters.emit_value_parameters`
+  and `assemble_model._classify_parameters` (carried at the manifest parameter entry level so
+  existing `picker` contracts stay unchanged), forward `picker_domain` and direct
+  `param_binding["domains"]` verbatim in `migrate_estate._param_binding_from_model` without
+  column-vs-table name heuristics, and avoid overwriting a visible authored worksheet title when
+  binding `origin="label"` dynamic KPI mark-label headers in `twb_to_pbir`.
+
 - **`tableau-migration` (skill `2.426.0` -> `2.427.0`): dashboard-scoped expected swap-visual pruning, positive confirmation on mixed string null-excludes, explicit parameter `domains` metadata, and container-title-independent KPI mark-label bindings.**
   Carry `dashboard` and `param_id` onto `swap_merges` records in
   `migrate_estate._apply_parameter_sheet_swap_merges` and require every expected

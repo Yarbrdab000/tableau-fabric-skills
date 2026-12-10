@@ -12096,6 +12096,15 @@ def test_2426_hidden_title_still_preserves_dynamic_kpi_mark_label_header():
     assert binds[0]["target"] == "title"
     assert binds[0]["suffix"] == " Delivered"
 
+    # When the KPI card also has a VISIBLE authored worksheet title, preserve the authored title
+    # instead of overwriting it with the mark-label header.
+    twb_vis = twb.replace(
+        '<worksheet name="KpiCard">',
+        '<worksheet name="KpiCard"><layout-options><title><formatted-text><run>Authored KPI</run></formatted-text></title></layout-options>',
+    ).replace('show-title="false"', 'show-title="true"')
+    res_vis = migrate_twb_to_pbir(twb_vis)
+    assert (res_vis["ir"].get("dynamic_title_bindings") or []) == []
+
 
 
 

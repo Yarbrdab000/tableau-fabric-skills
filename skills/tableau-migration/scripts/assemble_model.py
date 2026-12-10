@@ -2720,11 +2720,13 @@ def _classify_parameters(parameters, fp, vp):
     (``vp["consumed_params"]`` and each ``fp["specs"][*]["controller"]``), never by guessing.
     """
     value_tbl = {}
+    vp_domains = {(k or "").strip().lower(): v for k, v in (vp.get("picker_domains") or {}).items()}
     for cp in (vp.get("consumed_params") or []):
         for k in _norm_param_keys(cp):
+            pdom = cp.get("picker_domain") or vp_domains.get(k)
             value_tbl[k] = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
                             cp.get("measure"), cp.get("select"), cp.get("input_style"),
-                            cp.get("date_classification"))
+                            cp.get("date_classification"), pdom)
     field_tbl = {}     # controller key -> (field-parameter table name, display column a slicer binds to)
     field_sel = {}     # controller key -> {column, value} the slicer must OPEN ON (see below)
     for spec in (fp.get("specs") or []):
@@ -2749,12 +2751,14 @@ def _classify_parameters(parameters, fp, vp):
     for p in (parameters or []):
         keys = _norm_param_keys(p)
         name = p.get("caption") or p.get("internal_name") or ""
-        kind, model_object, picker, value = "filter", None, None, None
+        kind, model_object, picker, value, picker_domain = "filter", None, None, None, None
         vhit = next((value_tbl[k] for k in keys if k in value_tbl), None)
         fhit = next((field_tbl[k] for k in keys if k in field_tbl), None)
         if vhit is not None:
-            table, picker_col, value_measure, selection, input_style, date_cls = vhit
+            table, picker_col, value_measure, selection, input_style, date_cls, pdom = vhit
             kind, model_object = "value", table
+            if pdom in ("raw", "display"):
+                picker_domain = pdom
             # A what-if value param needs a control: expose the disconnected picker table column a
             # slicer binds to (the friendly Label column for an aliased list, else the value column).
             picker = {"table": table, "column": picker_col}
@@ -2773,7 +2777,7 @@ def _classify_parameters(parameters, fp, vp):
                 value = {"table": table, "measure": value_measure}
         elif fhit is not None:
             table, disp = fhit
-            kind, model_object = "field", table
+            kind, model_object, picker_domain = "field", table, "display"
             # A field-parameter (dimension/measure SWAP) controller is sliced on the field-parameter
             # table's DISPLAY column -- selecting a value there drives which field/measure every bound
             # visual shows. Expose that as the same additive ``picker`` a value param uses so the
@@ -2789,6 +2793,8 @@ def _classify_parameters(parameters, fp, vp):
                "kind": kind, "model_object": model_object}
         if picker:
             rec["picker"] = picker
+        if picker_domain:
+            rec["picker_domain"] = picker_domain
         if value:
             rec["value"] = value
         out.append(rec)
