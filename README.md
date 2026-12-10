@@ -8,6 +8,8 @@ Copilots — **GitHub Copilot CLI**, VS Code Copilot, Claude Code, Cursor.
 > These are the **agent-driven** counterpart to the do-it-yourself notebooks in the
 > [`Tableau-Fabric-AI-Bridge`](https://github.com/Yarbrdab000/Tableau-Fabric-AI-Bridge) repo. The
 > bridge is the manual toolkit; this repo packages the same capabilities as skills a Copilot drives.
+>
+> **Recent updates:** see [**What's New**](WHATS_NEW.md) for plain-English highlights (`tableau-migration` `v2.430.0`), or [`CHANGELOG.md`](CHANGELOG.md) for the full release log.
 
 ## The skills
 
