@@ -6348,6 +6348,45 @@ def test_2425_rubber_duck_hardening_whitespace_blank_sanitized_tmdl_and_partial_
     }})
     assert pb_dir["domains"] == {"P1": "display"}
 
+    # 5. target="data" label card with has_authored_title=True preserves visible authored title
+    #    and does not prune unresolved worksheet dynamic-title warnings.
+    w_unres = {
+        "scope": "worksheet", "name": "CardHdr",
+        "reason": "manual attention required: dynamic title (embeds a field/parameter reference) not reproduced as static text; the rebuilt visual keeps its default title",
+    }
+    vp_c = "definition/pages/p1/visuals/vc/visual.json"
+    vis_c = {
+        "name": "vc",
+        "visual": {
+            "visualType": "cardVisual",
+            "query": {"queryState": {"Data": {"projections": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "T"}}, "Property": "C"}}}]}}},
+            "visualContainerObjects": {"title": [{"properties": {
+                "show": {"expr": {"Literal": {"Value": "true"}}},
+                "text": {"expr": {"Literal": {"Value": "'Authored'"}}},
+            }}]},
+        },
+    }
+    reb_c = {
+        "warnings": [w_unres],
+        "ir": {
+            "warnings": [w_unres],
+            "dynamic_title_bindings": [{
+                "visual_path": vp_c, "worksheet": "CardHdr", "target": "data",
+                "origin": "label", "has_authored_title": True,
+                "entity": "T", "property": "C", "prefix": "Units: ", "suffix": "", "fallback": "CardHdr",
+            }],
+        },
+    }
+    out_rc, _out_mc, bound_c = me._apply_dynamic_title_measures(
+        {vp_c: json.dumps(vis_c)},
+        {"definition/tables/_Measures.tmdl": "table _Measures\n\tcolumn Value\n\t\tdataType: string\n\tpartition _Measures = calculated\n",
+         "definition/tables/T.tmdl": "table T\n\tcolumn C\n\t\tdataType: string\n"},
+        reb_c,
+    )
+    assert len(bound_c) == 1
+    assert json.loads(out_rc[vp_c])["visual"]["visualContainerObjects"]["title"][0]["properties"]["show"]["expr"]["Literal"]["Value"] == "true"
+    assert reb_c["warnings"] == [w_unres]
+
 
 
 

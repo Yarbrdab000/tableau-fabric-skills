@@ -2719,22 +2719,44 @@ def _classify_parameters(parameters, fp, vp):
     Classification is deterministic and driven by the two emitters' own consumed-source signals
     (``vp["consumed_params"]`` and each ``fp["specs"][*]["controller"]``), never by guessing.
     """
-    value_tbl = {}
-    vp_domains = {
-        (k or "").strip().strip("[]").strip().lower(): v
-        for k, v in (vp.get("picker_domains") or {}).items()
-    }
+    def _norm_key(raw):
+        return (raw or "").strip().strip("[]").strip().lower()
+
+    value_tbl_by_id = {}
+    value_tbl_by_cap = {}
+    vp_domains_by_table = dict(vp.get("picker_domains_by_table") or {})
+    vp_domains = {}
+    ambiguous_domains = set()
+    for _dk, _dv in (vp.get("picker_domains") or {}).items():
+        nk = _norm_key(_dk)
+        if not nk:
+            continue
+        if nk in vp_domains and vp_domains[nk] != _dv:
+            ambiguous_domains.add(nk)
+        else:
+            vp_domains[nk] = _dv
+    for nk in ambiguous_domains:
+        vp_domains.pop(nk, None)
     for cp in (vp.get("consumed_params") or []):
         cp_keys = _norm_param_keys(cp)
-        pdom = cp.get("picker_domain") or next((vp_domains[ck] for ck in cp_keys if ck in vp_domains), None)
-        for k in cp_keys:
-            value_tbl[k] = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
-                            cp.get("measure"), cp.get("select"), cp.get("input_style"),
-                            cp.get("date_classification"), pdom)
+        pdom = cp.get("picker_domain") or vp_domains_by_table.get(cp.get("table"))
+        if pdom is None:
+            matched_doms = {vp_domains[ck] for ck in cp_keys if ck in vp_domains}
+            if len(matched_doms) == 1:
+                pdom = next(iter(matched_doms))
+        val_rec = (cp.get("table"), cp.get("picker_column") or cp.get("table"),
+                   cp.get("measure"), cp.get("select"), cp.get("input_style"),
+                   cp.get("date_classification"), pdom)
+        id_k = _norm_key(cp.get("internal_name"))
+        cap_k = _norm_key(cp.get("caption"))
+        if id_k:
+            value_tbl_by_id[id_k] = val_rec
+        if cap_k:
+            value_tbl_by_cap[cap_k] = val_rec
     field_tbl = {}     # controller key -> (field-parameter table name, display column a slicer binds to)
     field_sel = {}     # controller key -> {column, value} the slicer must OPEN ON (see below)
     for spec in (fp.get("specs") or []):
-        ctrl = (spec.get("controller") or "").strip().strip("[]").strip().lower()
+        ctrl = _norm_key(spec.get("controller"))
         if ctrl:
             field_tbl.setdefault(ctrl, (spec.get("table_name"),
                                         spec.get("display_col") or spec.get("table_name")))
@@ -2753,11 +2775,16 @@ def _classify_parameters(parameters, fp, vp):
 
     out = []
     for p in (parameters or []):
-        keys = _norm_param_keys(p)
+        id_k = _norm_key(p.get("internal_name"))
+        cap_k = _norm_key(p.get("caption"))
+        ordered_keys = [k for k in (id_k, cap_k) if k]
         name = p.get("caption") or p.get("internal_name") or ""
         kind, model_object, picker, value, picker_domain = "filter", None, None, None, None
-        vhit = next((value_tbl[k] for k in keys if k in value_tbl), None)
-        fhit = next((field_tbl[k] for k in keys if k in field_tbl), None)
+        vhit = (value_tbl_by_id.get(id_k) if id_k else None) or (
+            value_tbl_by_id.get(cap_k) if cap_k else None) or (
+            value_tbl_by_cap.get(cap_k) if cap_k else None) or (
+            value_tbl_by_cap.get(id_k) if id_k else None)
+        fhit = next((field_tbl[k] for k in ordered_keys if k in field_tbl), None)
         if vhit is not None:
             table, picker_col, value_measure, selection, input_style, date_cls, pdom = vhit
             kind, model_object = "value", table
@@ -2790,7 +2817,7 @@ def _classify_parameters(parameters, fp, vp):
             picker = {"table": table, "column": disp}
             # ...but the slicer is SELECTED through the group-by column, so carry that separately.
             # ``select`` is additive and optional: a consumer that ignores it keeps today's output.
-            shit = next((field_sel[k] for k in keys if k in field_sel), None)
+            shit = next((field_sel[k] for k in ordered_keys if k in field_sel), None)
             if shit:
                 picker["select"] = dict(shit)
         rec = {"name": name, "internal_name": p.get("internal_name"),

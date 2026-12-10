@@ -3759,7 +3759,8 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
                 }
             }
             projs[0]["queryRef"] = f"_Measures.{mname}"
-            vcobjs["title"] = [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}]
+            if not b.get("has_authored_title"):
+                vcobjs["title"] = [{"properties": {"show": {"expr": {"Literal": {"Value": "false"}}}}}]
             vobjs = vis.setdefault("objects", {})
             val_entries = vobjs.get("value")
             if isinstance(val_entries, list) and val_entries and isinstance(val_entries[0], dict):
@@ -3791,7 +3792,7 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
             vcobjs["title"] = [{"properties": title_props}]
         out_report[vpath] = json.dumps(j, indent=2)
         bound.append({"worksheet": b.get("worksheet"), "measure": mname})
-        if b.get("worksheet") and b.get("origin") != "label":
+        if b.get("worksheet") and b.get("origin") != "label" and b.get("target") != "data":
             bound_worksheets.add(b["worksheet"])
 
     if not measure_blocks:

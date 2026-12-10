@@ -1472,7 +1472,7 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
     wanted = referenced_parameters(params, calcs)
 
     parts, table_names, measure_names, warnings = [], [], [], []
-    resolver_map, used_files, consumed_params, picker_domains = {}, set(), [], {}
+    resolver_map, used_files, consumed_params, picker_domains, picker_domains_by_table = {}, set(), [], {}, {}
     for p in wanted:
         raw_caption = p.get("caption") or p.get("internal_name") or "Parameter"
         caption = raw_caption.strip() or raw_caption
@@ -1515,6 +1515,7 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
                                 "table": table_name, "measure": measure_name,
                                 "picker_column": picker_column})
         _pdom = "display" if picker_column != column_name else "raw"
+        picker_domains_by_table[table_name] = _pdom
         for k in _param_keys(p):
             picker_domains[k] = _pdom
         if input_style:
@@ -1540,7 +1541,8 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
 
     return {"parts": parts, "table_names": table_names, "measure_names": measure_names,
             "param_resolver": param_resolver, "consumed_params": consumed_params,
-            "picker_domains": picker_domains, "warnings": warnings}
+            "picker_domains": picker_domains, "picker_domains_by_table": picker_domains_by_table,
+            "warnings": warnings}
 
 
 def extract_field_swap_calcs(xml):

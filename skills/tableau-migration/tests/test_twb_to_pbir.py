@@ -12111,7 +12111,10 @@ def test_2426_hidden_title_still_preserves_dynamic_kpi_mark_label_header():
         '<worksheet name="KpiCard"><layout-options><title><formatted-text><run>&lt;[ds1].[none:Unit:nk]&gt; Overview</run></formatted-text></title></layout-options>',
     ).replace('show-title="false"', 'show-title="true"')
     res_dyn = migrate_twb_to_pbir(twb_dyn)
-    assert (res_dyn["ir"].get("dynamic_title_bindings") or []) == []
+    dyn_binds = res_dyn["ir"].get("dynamic_title_bindings") or []
+    assert len(dyn_binds) == 1
+    assert dyn_binds[0]["origin"] == "title"
+    assert dyn_binds[0]["suffix"] == " Overview"
     assert any("dynamic KPI mark-label header deferred" in (w.get("reason") or "") for w in res_dyn["warnings"])
 
 

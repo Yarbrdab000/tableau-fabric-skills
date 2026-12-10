@@ -4128,6 +4128,27 @@ def test_2429_classify_parameters_normalizes_bracketed_picker_domain_keys():
     assert len(recs) == 1
     assert recs[0]["picker_domain"] == "display"
 
+    # Ambiguous caption collisions resolve cleanly via picker_domains_by_table without hash drift.
+    recs_col = am._classify_parameters(
+        [
+            {"caption": "Choice", "internal_name": "[Parameter 1]"},
+            {"caption": "Choice", "internal_name": "[Parameter 2]"},
+        ],
+        {"specs": []},
+        {
+            "consumed_params": [
+                {"caption": "Choice", "internal_name": "[Parameter 1]",
+                 "table": "Choice", "picker_column": "Choice", "measure": "Choice Value"},
+                {"caption": "Choice", "internal_name": "[Parameter 2]",
+                 "table": "Choice Parameter", "picker_column": "Choice Parameter Label", "measure": "Choice Value 2"},
+            ],
+            "picker_domains": {"choice": "raw", "parameter 1": "raw", "parameter 2": "display"},
+            "picker_domains_by_table": {"Choice": "raw", "Choice Parameter": "display"},
+        },
+    )
+    by_id = {r["internal_name"]: r["picker_domain"] for r in recs_col}
+    assert by_id == {"[Parameter 1]": "raw", "[Parameter 2]": "display"}
+
 
 
 

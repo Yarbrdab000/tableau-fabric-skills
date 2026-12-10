@@ -14,6 +14,15 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.429.0` -> `2.430.0`): collision-proof `picker_domains_by_table` and separate `dynamic_label_spec` vs `dynamic_title_spec` emission.**
+  Emit `picker_domains_by_table` keyed by unique table name in `parameters.emit_value_parameters`
+  (and reject ambiguous fallback keys in `assemble_model._classify_parameters`) so colliding
+  parameter captions never misclassify picker domains across hash seeds. Separate `dynamic_label_spec`
+  from `dynamic_title_spec` in `twb_to_pbir` via a shared `_append_dynamic_title_bindings` helper
+  so a competing KPI mark-label spec never suppresses a bindable dynamic authored title, and preserve
+  visible authored titles (and unresolved title warnings) when binding `target="data"` label cards in
+  `migrate_estate._apply_dynamic_title_measures`.
+
 - **`tableau-migration` (skill `2.428.0` -> `2.429.0`): normalize bracketed `picker_domains` keys and disclose KPI mark-label vs authored-title conflicts.**
   Strip brackets when normalizing `vp["picker_domains"]` keys in `assemble_model._classify_parameters`
   and resolve `picker_domain` deterministically across all normalized keys of each consumed parameter.

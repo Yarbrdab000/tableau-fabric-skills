@@ -6516,6 +6516,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         dynamic_title_raw = title_text
         title_text = None
 
+    dynamic_label_spec = None
     dynamic_title_spec = None
     if (visual_type == VT_CARD and not header_label_card
             and custom_label_meta and custom_label_meta.get("dynamic_header")):
@@ -6528,7 +6529,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                  row_count_binding=row_count_binding, measure_binding=measure_binding,
                                  column_binding=column_binding)
             if _df and _df.get("kind") == "category" and _df.get("binding") == "column":
-                dynamic_title_spec = {
+                dynamic_label_spec = {
                     "target": "title",
                     "origin": "label",
                     "prefix": _dh["prefix"],
@@ -6547,14 +6548,15 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                  row_count_binding=row_count_binding, measure_binding=measure_binding,
                                  column_binding=column_binding)
             if _df and _df.get("kind") == "category" and _df.get("binding") == "column":
-                dynamic_title_spec = {
+                dynamic_label_spec = {
                     "target": "data",
+                    "origin": "label",
                     "prefix": _st["prefix"],
                     "field": _df,
                     "suffix": _st["suffix"],
                     "fallback": (_st["prefix"] + _st["suffix"]).strip() or name,
                 }
-    elif dynamic_title_raw and not dynamic_title_spec:
+    if dynamic_title_raw:
         _dt_toks = list(_LABEL_TOKEN_REF_RE.finditer(dynamic_title_raw))
         if len(_dt_toks) == 1:
             _m_dt = _dt_toks[0]
@@ -6813,6 +6815,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "sort": sort,
         "column_sort": column_sort if visual_type == VT_MATRIX else None,
         "dynamic_title_spec": dynamic_title_spec,
+        "dynamic_label_spec": dynamic_label_spec,
         "kpi_title_card": kpi_title_card,
         "kpi_title_cards": kpi_title_cards,
     }
@@ -16477,6 +16480,71 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
     return pairs
 
 
+def _append_dynamic_title_bindings(dynamic_title_bindings, ws, page_name, vname, *,
+                                   show_title, zone_show_title, model_table, field_map, warnings):
+    """Collect dynamic mark-label and/or authored worksheet title bindings for one visual.
+
+    Keeps mark-label specs (``dynamic_label_spec``, ``origin='label'``) separate from authored
+    worksheet title specs (``dynamic_title_spec``, ``origin='title'``) so a dynamic KPI label
+    neither suppresses a bindable dynamic authored title nor overwrites a visible authored title.
+    """
+    vpath = f"definition/pages/{page_name}/visuals/{vname}/visual.json"
+    has_visible_authored_title = bool(
+        zone_show_title and (ws.get("title") or ws.get("dynamic_title_raw")))
+    _dls = ws.get("dynamic_label_spec")
+    if _dls and _dls.get("field"):
+        if _dls.get("target") == "data":
+            _dt_ent, _dt_prop, _dt_b = _apply_override(_dls["field"], model_table, field_map)
+            if _dt_b == "column" and _dt_ent and _dt_prop:
+                dynamic_title_bindings.append({
+                    "visual_path": vpath,
+                    "worksheet": ws["name"],
+                    "target": "data",
+                    "origin": "label",
+                    "has_authored_title": has_visible_authored_title,
+                    "entity": _dt_ent,
+                    "property": _dt_prop,
+                    "prefix": _dls.get("prefix") or "",
+                    "suffix": _dls.get("suffix") or "",
+                    "fallback": _dls.get("fallback") or ws["name"],
+                })
+        elif has_visible_authored_title:
+            warnings.append(_warn(
+                "worksheet", ws["name"],
+                "dynamic KPI mark-label header deferred (visual already carries a visible "
+                "authored title; preserving the authored title)"))
+        else:
+            _dt_ent, _dt_prop, _dt_b = _apply_override(_dls["field"], model_table, field_map)
+            if _dt_b == "column" and _dt_ent and _dt_prop:
+                dynamic_title_bindings.append({
+                    "visual_path": vpath,
+                    "worksheet": ws["name"],
+                    "target": "title",
+                    "origin": "label",
+                    "entity": _dt_ent,
+                    "property": _dt_prop,
+                    "prefix": _dls.get("prefix") or "",
+                    "suffix": _dls.get("suffix") or "",
+                    "fallback": _dls.get("fallback") or ws["name"],
+                })
+    _dts = ws.get("dynamic_title_spec")
+    if (_dts and _dts.get("field") and ws.get("dynamic_title_raw") and zone_show_title
+            and (show_title if ws.get("title") else True)):
+        _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
+        if _dt_b == "column" and _dt_ent and _dt_prop:
+            dynamic_title_bindings.append({
+                "visual_path": vpath,
+                "worksheet": ws["name"],
+                "target": "title",
+                "origin": "title",
+                "entity": _dt_ent,
+                "property": _dt_prop,
+                "prefix": _dts.get("prefix") or "",
+                "suffix": _dts.get("suffix") or "",
+                "fallback": _dts.get("fallback") or ws["name"],
+            })
+
+
 def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=None,
               month_trunc_binding=None,
               model_table=None, field_map=None, table_calc_usages=None, resources=None):
@@ -16992,56 +17060,10 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 header_label_card=bool(ws.get("header_label_card")),
                 vertical_kpi=_vertical_kpi))
             ws_visual_names.setdefault(ws["name"], []).append(vname)
-            _dts = ws.get("dynamic_title_spec")
-            if _dts and _dts.get("field") and _dts.get("target") == "data":
-                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-                if _dt_b == "column" and _dt_ent and _dt_prop:
-                    dynamic_title_bindings.append({
-                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                        "worksheet": ws["name"],
-                        "target": "data",
-                        "entity": _dt_ent,
-                        "property": _dt_prop,
-                        "prefix": _dts.get("prefix") or "",
-                        "suffix": _dts.get("suffix") or "",
-                        "fallback": _dts.get("fallback") or ws["name"],
-                    })
-            elif _dts and _dts.get("field") and _dts.get("origin") == "label":
-                if zone.get("show_title", True) and (ws.get("title") or ws.get("dynamic_title_raw")):
-                    warnings.append(_warn(
-                        "worksheet", ws["name"],
-                        "dynamic KPI mark-label header deferred (visual already carries a visible "
-                        "authored title; preserving the authored title)"))
-                else:
-                    _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-                    if _dt_b == "column" and _dt_ent and _dt_prop:
-                        dynamic_title_bindings.append({
-                            "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                            "worksheet": ws["name"],
-                            "target": "title",
-                            "origin": "label",
-                            "entity": _dt_ent,
-                            "property": _dt_prop,
-                            "prefix": _dts.get("prefix") or "",
-                            "suffix": _dts.get("suffix") or "",
-                            "fallback": _dts.get("fallback") or ws["name"],
-                        })
-            elif (_dts and _dts.get("field") and ws.get("dynamic_title_raw")
-                  and zone.get("show_title", True)
-                  and (show_title if _dts.get("origin") == "title" and ws.get("title") else not ws.get("title"))):
-                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-                if _dt_b == "column" and _dt_ent and _dt_prop:
-                    dynamic_title_bindings.append({
-                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                        "worksheet": ws["name"],
-                        "target": "title",
-                        "origin": "title",
-                        "entity": _dt_ent,
-                        "property": _dt_prop,
-                        "prefix": _dts.get("prefix") or "",
-                        "suffix": _dts.get("suffix") or "",
-                        "fallback": _dts.get("fallback") or ws["name"],
-                    })
+            _append_dynamic_title_bindings(
+                dynamic_title_bindings, ws, page_name, vname,
+                show_title=show_title, zone_show_title=zone.get("show_title", True),
+                model_table=model_table, field_map=field_map, warnings=warnings)
             if vtype == "pivotTable" and ws.get("column_sort"):
                 _cs = ws["column_sort"]
                 _ce, _cp, _cb = _apply_override(_cs["column"], model_table, field_map)
@@ -17345,55 +17367,10 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             lipstick_series_colors=ws.get("lipstick_series_colors"),
             lipstick_series_transparency=ws.get("lipstick_series_transparency"),
             container_fill=ws.get("canvas_fill"))
-        _dts = ws.get("dynamic_title_spec")
-        if _dts and _dts.get("field") and _dts.get("target") == "data":
-            _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-            if _dt_b == "column" and _dt_ent and _dt_prop:
-                dynamic_title_bindings.append({
-                    "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                    "worksheet": ws["name"],
-                    "target": "data",
-                    "entity": _dt_ent,
-                    "property": _dt_prop,
-                    "prefix": _dts.get("prefix") or "",
-                    "suffix": _dts.get("suffix") or "",
-                    "fallback": _dts.get("fallback") or ws["name"],
-                })
-        elif _dts and _dts.get("field") and _dts.get("origin") == "label":
-            if ws.get("title") or ws.get("dynamic_title_raw"):
-                warnings.append(_warn(
-                    "worksheet", ws["name"],
-                    "dynamic KPI mark-label header deferred (visual already carries a visible "
-                    "authored title; preserving the authored title)"))
-            else:
-                _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-                if _dt_b == "column" and _dt_ent and _dt_prop:
-                    dynamic_title_bindings.append({
-                        "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                        "worksheet": ws["name"],
-                        "target": "title",
-                        "origin": "label",
-                        "entity": _dt_ent,
-                        "property": _dt_prop,
-                        "prefix": _dts.get("prefix") or "",
-                        "suffix": _dts.get("suffix") or "",
-                        "fallback": _dts.get("fallback") or ws["name"],
-                    })
-        elif (_dts and _dts.get("field") and ws.get("dynamic_title_raw")
-              and (show_title if _dts.get("origin") == "title" and ws.get("title") else not ws.get("title"))):
-            _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
-            if _dt_b == "column" and _dt_ent and _dt_prop:
-                dynamic_title_bindings.append({
-                    "visual_path": f"definition/pages/{page_name}/visuals/{vname}/visual.json",
-                    "worksheet": ws["name"],
-                    "target": "title",
-                    "origin": "title",
-                    "entity": _dt_ent,
-                    "property": _dt_prop,
-                    "prefix": _dts.get("prefix") or "",
-                    "suffix": _dts.get("suffix") or "",
-                    "fallback": _dts.get("fallback") or ws["name"],
-                })
+        _append_dynamic_title_bindings(
+            dynamic_title_bindings, ws, page_name, vname,
+            show_title=show_title, zone_show_title=True,
+            model_table=model_table, field_map=field_map, warnings=warnings)
         rec = _candidate_record(page_name, vname, ws, vtype, state, pos,
                                 page_display=ws["name"],
                                 model_table=model_table, field_map=field_map)
