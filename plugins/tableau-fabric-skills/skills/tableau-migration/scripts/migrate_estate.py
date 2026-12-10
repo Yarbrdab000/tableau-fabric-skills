@@ -3456,10 +3456,12 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
             out_report[vpath] = json.dumps(j, indent=2)
             for _cp in vpairs:
                 merged.append({
+                    "dashboard": _cp.get("dashboard"),
                     "visual": vis_name,
                     "active_ws": _cp.get("active_ws"),
                     "collapsed_ws": _cp.get("collapsed_ws"),
                     "param": _cp.get("param_caption") or _cp.get("param_id"),
+                    "param_id": _cp.get("param_id"),
                     "complete": id(_cp) in complete_pair_ids,
                 })
 
@@ -3488,22 +3490,48 @@ def _prune_merged_sheet_swap_warnings(rebuilt, swap_merges):
     swaps = ir.get("sheet_swaps") or []
     if not swaps:
         return 0
-    merged_by_param = {}
-    incomplete_params = set()
+    merged_by_key = {}
+    complete_vis_by_key = {}
+    incomplete_keys = set()
     for m in swap_merges:
         if not isinstance(m, dict):
             continue
-        p = str(m.get("param") or "").strip().lower()
-        if not p:
+        db_key = str(m.get("dashboard") or "").strip().lower()
+        p_keys = {str(x).strip().lower() for x in (m.get("param"), m.get("param_id")) if x}
+        if not p_keys:
             continue
         if not m.get("complete", True):
-            incomplete_params.add(p)
+            for pk in p_keys:
+                incomplete_keys.add((db_key, pk))
             continue
-        bucket = merged_by_param.setdefault(p, set())
-        if m.get("active_ws"):
-            bucket.add(m["active_ws"])
-        if m.get("collapsed_ws"):
-            bucket.add(m["collapsed_ws"])
+        for pk in p_keys:
+            bucket = merged_by_key.setdefault((db_key, pk), set())
+            if m.get("active_ws"):
+                bucket.add(m["active_ws"])
+            if m.get("collapsed_ws"):
+                bucket.add(m["collapsed_ws"])
+            if m.get("visual") and m.get("active_ws") and m.get("collapsed_ws"):
+                complete_vis_by_key.setdefault((db_key, pk), set()).add(
+                    (m["visual"], m["active_ws"], m["collapsed_ws"]))
+
+    expected_vis_by_key = {}
+    for pair in (ir.get("dashboard_swap_pairs") or []):
+        if not isinstance(pair, dict):
+            continue
+        db_key = str(pair.get("dashboard") or "").strip().lower()
+        p_keys = {str(x).strip().lower() for x in (pair.get("param_caption"), pair.get("param_id")) if x}
+        aws = pair.get("active_ws")
+        cws = pair.get("collapsed_ws")
+        av_list = list(pair.get("active_visuals") or [])
+        if not (p_keys and aws and cws):
+            continue
+        for pk in p_keys:
+            if not av_list:
+                incomplete_keys.add((db_key, pk))
+            else:
+                for vn in av_list:
+                    expected_vis_by_key.setdefault((db_key, pk), set()).add((vn, aws, cws))
+
     fully_merged_keys = set()
     for sw in swaps:
         if not isinstance(sw, dict):
@@ -3514,15 +3542,30 @@ def _prune_merged_sheet_swap_warnings(rebuilt, swap_merges):
                     if isinstance(a, dict) and a.get("worksheet")}
         if not expected or not cap:
             continue
-        keys = (str(cap).strip().lower(), str(pid).strip().lower())
-        if any(k in incomplete_params for k in keys if k):
+        host = sw.get("dashboard") or cap
+        db_keys = {str(sw.get("dashboard") or "").strip().lower()}
+        # Backward compatibility for callers/tests omitting ``dashboard`` on merge records
+        # when ``dashboard_swap_pairs`` was not provided.
+        if not (ir.get("dashboard_swap_pairs") or []):
+            db_keys.add("")
+        keys = [k for k in (str(cap).strip().lower(), str(pid).strip().lower()) if k]
+        if any((dk, k) in incomplete_keys for dk in db_keys for k in keys):
+            continue
+        exp_vis = set()
+        for dk in db_keys:
+            for k in keys:
+                exp_vis |= expected_vis_by_key.get((dk, k), set())
+        comp_vis = set()
+        for dk in db_keys:
+            for k in keys:
+                comp_vis |= complete_vis_by_key.get((dk, k), set())
+        if exp_vis and not (exp_vis <= comp_vis):
             continue
         covered = set()
-        for k in keys:
-            if k in merged_by_param:
-                covered |= merged_by_param[k]
+        for dk in db_keys:
+            for k in keys:
+                covered |= merged_by_key.get((dk, k), set())
         if expected <= covered:
-            host = sw.get("dashboard") or cap
             fully_merged_keys.add((host, cap))
     if not fully_merged_keys:
         return 0
@@ -5038,7 +5081,7 @@ def _param_binding_from_model(res_report):
                 "values": dict(direct.get("values") or {})}
 
     manifest = rr.get("model_manifest") or {}
-    slicers, flags, values = {}, {}, {}
+    slicers, flags, values, domains = {}, {}, {}, {}
 
     for p in (manifest.get("parameters") or []):
         if not isinstance(p, dict):
@@ -5047,11 +5090,19 @@ def _param_binding_from_model(res_report):
         caption = p.get("name") or p.get("caption")
         # A value-picker (disconnected picker table) wins over a plain target column when both are
         # present; both yield a single-select slicer (a Tableau parameter is a single-value control).
-        field = _field(p.get("picker"), single=True) \
+        picker_spec = p.get("picker")
+        field = _field(picker_spec, single=True) \
             or _field(p.get("target_column") or p.get("target"), single=True)
         if pid and field:
             field["caption"] = caption
             slicers[pid] = field
+            kind = (p.get("kind") or "").strip().lower()
+            if kind == "field":
+                domains[pid] = "display"
+            elif kind == "value" and isinstance(picker_spec, dict):
+                domains[pid] = (
+                    "display" if picker_spec.get("column") != picker_spec.get("table") else "raw"
+                )
         # Additive, and independent of the slicer: a what-if parameter's SCALAR reader. A consumer
         # that compares against a parameter (rather than slicing on it) needs this and cannot use
         # the picker column. Keyed the same way as ``slicers`` so both sides look up alike.
@@ -5083,7 +5134,10 @@ def _param_binding_from_model(res_report):
 
     if not slicers and not flags and not values:
         return None
-    return {"slicers": slicers, "flags": flags, "values": values}
+    out = {"slicers": slicers, "flags": flags, "values": values}
+    if domains:
+        out["domains"] = domains
+    return out
 
 
 def _ds_calc_columns(ds_el):

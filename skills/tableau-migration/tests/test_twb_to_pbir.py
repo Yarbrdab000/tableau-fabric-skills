@@ -12046,11 +12046,11 @@ def test_2425_dynamic_param_title_guards_inline_alias_format_daterange_hidden_an
   </dashboards>
 </workbook>"""
     pb = {"slicers": {
-        "Parameter 1": {"table": "InlineAlias", "column": "InlineAlias"},
-        "Parameter 2": {"table": "Pct", "column": "Pct", "input_style": "numeric"},
+        "Parameter 1": {"table": "InlineAlias", "column": "InlineAlias Label"},
+        "Parameter 2": {"table": "Pct", "column": "Pct", "input_style": "numeric", "select": {"column": "Pct", "value": "0.5"}},
         "Parameter 3": {"table": "StartDate", "column": "StartDate", "input_style": "date_after"},
-        "Parameter 4": {"table": "Metric", "column": "Metric", "selection_domain": "display"},
-    }}
+        "Parameter 4": {"table": "Metric", "column": "Metric"},
+    }, "domains": {"Parameter 4": "display"}}
     res = migrate_twb_to_pbir(twb, param_binding=pb)
     binds = res["ir"].get("dynamic_title_bindings") or []
     assert [b["worksheet"] for b in binds] == ["StandaloneWS"]

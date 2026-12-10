@@ -14,6 +14,17 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.426.0` -> `2.427.0`): dashboard-scoped expected swap-visual pruning, positive confirmation on mixed string null-excludes, explicit parameter `domains` metadata, and container-title-independent KPI mark-label bindings.**
+  Carry `dashboard` and `param_id` onto `swap_merges` records in
+  `migrate_estate._apply_parameter_sheet_swap_merges` and require every expected
+  `(visual, active_ws, collapsed_ws)` in `ir["dashboard_swap_pairs"]` for that `(dashboard, param)`
+  to complete before `_prune_merged_sheet_swap_warnings` prunes the swap warning. Require positive
+  `live_columns` confirmation for every mixed `%null%` exclusion (including string columns when no
+  manifest was supplied), emit explicit `domains` (`"display"` vs `"raw"`) from
+  `migrate_estate._param_binding_from_model` instead of inferring display domain from column suffix
+  or `select` metadata in `twb_to_pbir`, and bind `origin="label"` KPI mark-label dynamic headers
+  independently of `show_title`.
+
 - **`tableau-migration` (skill `2.425.0` -> `2.426.0`): close final rubber-duck edge cases on boolean slicer null-includes, generated picker title domains, positive null-exclude confirmation, multi-visual swap completeness, and KPI mark-label header origin.**
   Decline open-on boolean slicer preselection in `twb_to_pbir._slicer_preselection_object` when an
   `include` selection mixes `%null%` with boolean members, treat generated parameter pickers without

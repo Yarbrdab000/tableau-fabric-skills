@@ -6294,6 +6294,44 @@ def test_2425_rubber_duck_hardening_whitespace_blank_sanitized_tmdl_and_partial_
         ]
     ) == 0
     assert reb_sw["warnings"] == [w_swap]
+    # An expected swap visual from dashboard_swap_pairs that never changed (missing from swap_merges)
+    # or a merge on a DIFFERENT dashboard must NOT prune D1's warning.
+    reb_sw2 = {
+        "warnings": [w_swap],
+        "ir": {
+            "warnings": [w_swap],
+            "sheet_swaps": [{"param_id": "P", "param_caption": "Swap P", "dashboard": "D1",
+                             "assignments": [{"worksheet": "S1"}, {"worksheet": "S2"}]}],
+            "dashboard_swap_pairs": [
+                {"dashboard": "D1", "param_id": "P", "param_caption": "Swap P",
+                 "active_ws": "S1", "collapsed_ws": "S2", "active_visuals": ["v1", "v2"]},
+            ],
+        },
+    }
+    assert me._prune_merged_sheet_swap_warnings(
+        reb_sw2, [
+            {"dashboard": "D1", "visual": "v1", "active_ws": "S1", "collapsed_ws": "S2",
+             "param": "Swap P", "complete": True},
+        ]
+    ) == 0
+    assert me._prune_merged_sheet_swap_warnings(
+        reb_sw2, [
+            {"dashboard": "OtherDash", "visual": "v1", "active_ws": "S1", "collapsed_ws": "S2",
+             "param": "Swap P", "complete": True},
+            {"dashboard": "OtherDash", "visual": "v2", "active_ws": "S1", "collapsed_ws": "S2",
+             "param": "Swap P", "complete": True},
+        ]
+    ) == 0
+    assert reb_sw2["warnings"] == [w_swap]
+    assert me._prune_merged_sheet_swap_warnings(
+        reb_sw2, [
+            {"dashboard": "D1", "visual": "v1", "active_ws": "S1", "collapsed_ws": "S2",
+             "param": "Swap P", "complete": True},
+            {"dashboard": "D1", "visual": "v2", "active_ws": "S1", "collapsed_ws": "S2",
+             "param": "Swap P", "complete": True},
+        ]
+    ) == 1
+    assert reb_sw2["warnings"] == []
 
 
 

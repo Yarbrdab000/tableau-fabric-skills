@@ -512,6 +512,15 @@ def test_2426_boolean_slicer_preselection_with_null_and_mixed_unconfirmed_exclud
     assert _applied_filter_config_for(
         ws_str_mixed, set(), "Orders", {}, warn, live_columns=[("Orders", "OtherCol")]) is None
     assert warn
+    # Mixed string exclusion also requires positive live_columns confirmation even when the
+    # manifest is absent or empty.
+    warn_empty = []
+    assert _applied_filter_config_for(ws_str_mixed, set(), "Orders", {}, warn_empty) is None
+    assert warn_empty
+    warn_live = []
+    fc_live = _applied_filter_config_for(
+        ws_str_mixed, set(), "Orders", {}, warn_live, live_columns=[("Orders", "Stage")])
+    assert fc_live is not None and warn_live == []
 
 
 def test_2425_exclude_null_unconfirmed_calc_and_boolean_include_with_null_fail_closed():

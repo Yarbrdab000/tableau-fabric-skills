@@ -8168,6 +8168,10 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     for _pk, _pv in ((param_binding or {}).get("slicers") or {}).items():
         if isinstance(_pv, dict) and _pv.get("table") and _pv.get("column"):
             param_slicers[_norm_param_key(_pk)] = _pv
+    param_domains = {}
+    for _pk, _dv in ((param_binding or {}).get("domains") or {}).items():
+        if _dv in ("raw", "display"):
+            param_domains[_norm_param_key(_pk)] = _dv
 
     for w in worksheets:
         raw = w.get("dynamic_title_raw")
@@ -8208,14 +8212,11 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                                 for m in (_pinfo.get("members") or [])
                             )
                             _has_fmt = bool(_pinfo.get("default_format"))
-                            _is_display_col = bool(
-                                _bound
-                                and (
-                                    _bound.get("selection_domain") == "display"
-                                    or str(_bound.get("column") or "").endswith(" Label")
-                                    or isinstance(_bound.get("select"), dict)
-                                )
+                            _sel_dom = (
+                                (_bound.get("selection_domain") if _bound else None)
+                                or param_domains.get(_norm_param_key(_pid))
                             )
+                            _is_display_col = (_sel_dom == "display")
                             _raw_unfaithful = (
                                 _bound
                                 and not _is_display_col
@@ -14650,13 +14651,13 @@ def _applied_selection_is_bindable(f, *, model_boolean_confirmed=False,
     vals = sel.get("values") or []
     dt = (f.get("datatype") or "").lower()
     if sel.get("mode") == "exclude" and "%null%" in vals:
-        live_ok = bool(model_live_confirmed) or (
-            not has_live_manifest and dt == "string" and not bool(f.get("is_calc")))
-        if not live_ok:
-            return False
         other_vals = [v for v in vals if v != "%null%"]
         if not other_vals:
-            return True
+            live_ok = bool(model_live_confirmed) or (
+                not has_live_manifest and dt == "string" and not bool(f.get("is_calc")))
+            return live_ok
+        if not model_live_confirmed:
+            return False
     if bool(f.get("date_rebound")) and (f.get("property") in _INTEGER_DATE_PART_COLUMNS):
         return True
     if dt in ("boolean", "bool") and (model_boolean_confirmed or f.get("model_boolean_confirmed")):
@@ -17005,7 +17006,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         "suffix": _dts.get("suffix") or "",
                         "fallback": _dts.get("fallback") or ws["name"],
                     })
-            elif _dts and _dts.get("field") and not show_title and _dts.get("origin") != "title":
+            elif _dts and _dts.get("field") and _dts.get("origin") == "label":
                 _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
                 if _dt_b == "column" and _dt_ent and _dt_prop:
                     dynamic_title_bindings.append({
@@ -17350,7 +17351,7 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     "suffix": _dts.get("suffix") or "",
                     "fallback": _dts.get("fallback") or ws["name"],
                 })
-        elif _dts and _dts.get("field") and not show_title and _dts.get("origin") != "title":
+        elif _dts and _dts.get("field") and _dts.get("origin") == "label":
             _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
             if _dt_b == "column" and _dt_ent and _dt_prop:
                 dynamic_title_bindings.append({
