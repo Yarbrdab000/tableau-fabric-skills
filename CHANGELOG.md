@@ -14,6 +14,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.421.0` -> `2.422.0`): apply model-confirmed boolean and pure exclude-null worksheet filters onto visuals.**
+  Emit explicit `dataType: boolean` on deterministically translated boolean calculated columns in
+  `assemble_model._calc_columns_part`, propagate live-boolean and `= BLANK()` stub column sets from
+  shipped TMDL via `migrate_estate._parse_tmdl_column_types` / `_column_binding_from_model`, and
+  enable `twb_to_pbir._applied_filter_config_for` + `_slicer_filter_config` to bind model-confirmed
+  live boolean filters with bare semantic `true`/`false` literals as well as pure `exclude: ["%null%"]`
+  filters across non-stub column types (such as dates) while failing closed on unconfirmed or stub columns.
+
 - **`tableau-migration` (skill `2.420.0` -> `2.421.0`): preserve `_Measures`-qualified measure references in transitive DAX lineage.**
   Recognize `_Measures[Base]`, `_Measures [Base]`, and `'_Measures'[Base]` as measure references
   in `assemble_model._dax_bare_measure_refs` while continuing to exclude physical-table column

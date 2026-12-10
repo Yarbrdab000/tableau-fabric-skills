@@ -417,3 +417,64 @@ def test_report_json_separates_applied_columns_from_measure_keep_flags():
             for r in (p.get("visuals") or []) if isinstance(r, dict)]
     blob = json.dumps(parts, default=str)
     assert "flag_filters" not in blob or "applied_filters" in blob
+
+
+def test_2422_model_confirmed_boolean_worksheet_filter_emits_bare_true_and_stubs_fail_closed():
+    ws = _worksheet("W", "Bar", _SALES, _CATEGORY, deps_extra=_INST,
+                    filters=_member_filter(_REGION, "true"))
+    db = _parse_one(ws, _dashboard(_card_zone("W", "2")))
+    for f in db["worksheets"][0].get("filters") or []:
+        if f.get("selection"):
+            f["datatype"] = "boolean"
+    warn = []
+    fc = _applied_filter_config_for(
+        db["worksheets"][0], set(), "Orders", {}, warn,
+        boolean_columns=[("Orders", "Region")], stub_columns=[])
+    assert fc is not None and len(fc["filters"]) == 1
+    assert warn == []
+    inx = fc["filters"][0]["filter"]["Where"][0]["Condition"]["In"]
+    assert [r[0]["Literal"]["Value"] for r in inx["Values"]] == ["true"]
+
+    # Stub column must fail closed even if listed alongside boolean_columns.
+    warn_stub = []
+    fc_stub = _applied_filter_config_for(
+        db["worksheets"][0], set(), "Orders", {}, warn_stub,
+        boolean_columns=[("Orders", "Region")], stub_columns=[("Orders", "Region")])
+    assert fc_stub is None
+    assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_stub)
+
+
+def test_2422_pure_exclude_null_date_filter_emits_not_in_null_and_mixed_or_stub_fails_closed():
+    ws = {
+        "name": "W",
+        "filters": [{
+            "caption": "Start Date", "entity": "Orders", "property": "StartDate",
+            "binding": "column", "datatype": "date",
+            "selection": {"mode": "exclude", "values": ["%null%"]},
+        }],
+    }
+    warn = []
+    fc = _applied_filter_config_for(ws, set(), "Orders", {}, warn)
+    assert fc is not None and len(fc["filters"]) == 1 and warn == []
+    cond = fc["filters"][0]["filter"]["Where"][0]["Condition"]
+    assert cond["Not"]["Expression"]["In"]["Values"] == [[{"Literal": {"Value": "null"}}]]
+
+    # Mixed exclude (null + unbindable date member) must not silently drop the date member.
+    ws_mixed = {
+        "name": "W",
+        "filters": [{
+            "caption": "Start Date", "entity": "Orders", "property": "StartDate",
+            "binding": "column", "datatype": "date",
+            "selection": {"mode": "exclude", "values": ["%null%", "2020-01-01"]},
+        }],
+    }
+    warn_mixed = []
+    assert _applied_filter_config_for(ws_mixed, set(), "Orders", {}, warn_mixed) is None
+    assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_mixed)
+
+    # Pure exclude-null on a BLANK() stub column must fail closed rather than blanking the visual.
+    warn_stub = []
+    assert _applied_filter_config_for(
+        ws, set(), "Orders", {}, warn_stub, stub_columns=[("Orders", "StartDate")]) is None
+    assert any("not carried onto the visual" in (w.get("reason") or "") for w in warn_stub)
+

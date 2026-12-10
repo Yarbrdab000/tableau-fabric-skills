@@ -5381,7 +5381,9 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
                 translated_by="assisted translation (human-approved)")
             report.append(row)
             continue
-        by_table[target] = by_table.get(target, "") + T.generate_calc_column_tmdl(name, formula, dax)
+        _col_tmdl_type = "boolean" if (dax and _cdt == "bool") else None
+        by_table[target] = by_table.get(target, "") + T.generate_calc_column_tmdl(
+            name, formula, dax, tmdl_type=_col_tmdl_type)
         report.append({
             "column": name,
             "table": target,

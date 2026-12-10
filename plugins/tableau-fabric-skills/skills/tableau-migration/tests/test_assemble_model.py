@@ -4090,6 +4090,30 @@ def test_2413_multi_island_final_emission_transitive_window_lineage_and_flag_fil
     assert freason == "ok" and fdax and "GENERATE(" in fdax
 
 
+def test_2422_boolean_calc_column_emits_explicit_boolean_datatype_and_stub_does_not():
+    fields = {
+        "Order Date": ("Orders", "Order_Date", "dateTime"),
+        "Max Date": ("Orders", "Max_Date", "dateTime"),
+        "A": ("Orders", "A", "string"),
+        "B": ("Orders", "B", "string"),
+    }
+    calcs = [
+        {"name": "Is Latest", "role": "dimension", "formula": "[Order Date] = [Max Date]"},
+        {"name": "Case Sensitive Stub", "role": "dimension", "formula": "[A] > [B]"},
+    ]
+    by_table, rep, _ = am._calc_columns_part(
+        calcs, fields.get, anchor_table="Orders", known_tables={"Orders"})
+    tmdl = by_table["Orders"]
+    by_col = {r["column"]: r for r in rep}
+    assert by_col["Is Latest"]["status"] == "translated"
+    assert by_col["Case Sensitive Stub"]["status"] == "stub"
+    is_latest_block = tmdl.split("column 'Is Latest'")[1].split("column 'Case Sensitive Stub'")[0]
+    stub_block = tmdl.split("column 'Case Sensitive Stub'")[1]
+    assert "\t\tdataType: boolean\n" in is_latest_block
+    assert "dataType: boolean" not in stub_block
+
+
+
 
 
 

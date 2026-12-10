@@ -8216,12 +8216,24 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
             if _mn:
                 translated_measure_keys.add(_mn)
 
+    model_boolean_columns = []
+    model_stub_columns = []
+    if isinstance(column_binding, dict):
+        for pair in column_binding.get("boolean_columns") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                model_boolean_columns.append([str(pair[0]), str(pair[1])])
+        for pair in column_binding.get("stub_columns") or ():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                model_stub_columns.append([str(pair[0]), str(pair[1])])
+
     return {"worksheets": worksheets, "dashboards": dashboards,
             "sheet_swaps": sheet_swaps, "parameter_controls": parameter_controls,
             "worksheet_parameter_controls": worksheet_parameter_controls,
             "visual_flags": visual_flags, "parameter_values": parameter_values,
             "viz_in_tooltip_sheets": sorted(viz_in_tooltip_sheets),
             "translated_measure_keys": sorted(translated_measure_keys),
+            "model_boolean_columns": sorted(model_boolean_columns),
+            "model_stub_columns": sorted(model_stub_columns),
             "warnings": warnings}
 
 
@@ -14378,7 +14390,8 @@ def _surfaced_filter_keys(ws_list, db):
     return keys
 
 
-def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnings):
+def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnings, *,
+                               boolean_columns=None, stub_columns=None):
     """A worksheet's UNSURFACED applied filters as a visual-level ``filterConfig``, else ``None``.
 
     Tableau applies a worksheet filter to that worksheet whether or not a quick-filter card is
@@ -14396,6 +14409,8 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
     bindable are applied here and everything else keeps its existing fidelity warning. Filters the
     dashboard surfaces are skipped: those are the reader's to change.
     """
+    bool_set = {(str(t).lower(), str(c).lower()) for t, c in (boolean_columns or ()) if t and c}
+    stub_set = {(str(t).lower(), str(c).lower()) for t, c in (stub_columns or ()) if t and c}
     containers, seen = [], set()
     for i, f in enumerate(ws.get("filters") or []):
         if not (f.get("selection") or f.get("range")):
@@ -14405,7 +14420,11 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
             continue
         if (entity, prop) in seen:
             continue
-        if not _applied_selection_is_bindable(f):
+        key_low = (str(entity or "").lower(), str(prop or "").lower())
+        is_stub = key_low in stub_set
+        is_bool_confirmed = (key_low in bool_set) and not is_stub
+        if not _applied_selection_is_bindable(
+                f, model_boolean_confirmed=is_bool_confirmed, model_stub_column=is_stub):
             warnings.append(_warn(
                 "filter", f.get("caption") or prop,
                 "applied worksheet filter not carried onto the visual (a %s selection has no "
@@ -14421,8 +14440,28 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
                 "Expressions": [col], "Values": [[{"Literal": {"Value": "null"}}]],
             }}}}
             other_vals = [v for v in (sel.get("values") or []) if v != "%null%"]
-            if other_vals and (f.get("datatype") or "").lower() in ("string", "boolean"):
-                extra_cond = _categorical_condition(entity, prop, other_vals, exclude=True)
+            if other_vals:
+                dt_low = (f.get("datatype") or "").lower()
+                if (f.get("date_rebound") and prop in _INTEGER_DATE_PART_COLUMNS
+                        and all(_semantic_numeric_literal(v) is not None
+                                and _semantic_numeric_literal(v).endswith("L")
+                                for v in other_vals)):
+                    extra_cond = _categorical_condition(
+                        entity, prop, other_vals, exclude=True, numeric=True)
+                elif (dt_low in ("boolean", "bool")
+                        and (is_bool_confirmed or f.get("model_boolean_confirmed"))
+                        and all(_semantic_boolean_literal(v) is not None for v in other_vals)):
+                    extra_cond = _categorical_condition(
+                        entity, prop, other_vals, exclude=True, boolean=True)
+                elif dt_low == "string":
+                    extra_cond = _categorical_condition(entity, prop, other_vals, exclude=True)
+                else:
+                    warnings.append(_warn(
+                        "filter", f.get("caption") or prop,
+                        "applied worksheet filter not carried onto the visual (a %s selection has "
+                        "no faithful literal against the rebuilt column)"
+                        % (f.get("datatype") or "typed")))
+                    continue
                 cond = {"And": {"Left": nonblank, "Right": extra_cond}}
             else:
                 cond = nonblank
@@ -14498,7 +14537,8 @@ def _with_raw_scatter_filters(ws, state, visual_name, applied=None):
     return {"filters": containers}
 
 
-def _applied_selection_is_bindable(f):
+def _applied_selection_is_bindable(f, *, model_boolean_confirmed=False,
+                                   model_stub_column=False):
     """Whether an applied selection has a literal that is type-safe against the rebuilt column.
 
     On a SLICER a mistyped ``filterConfig`` merely mis-limits the offered member list. On a CHART
@@ -14507,19 +14547,34 @@ def _applied_selection_is_bindable(f):
     So this path has to be stricter than the slicer one, and it fails CLOSED: an uncarried filter
     leaves the previous (already-shipped) behaviour, while a mistyped one destroys the visual.
 
-    Tableau serialises a boolean member as the STRING ``"true"``/``"false"``, but the rebuilt
-    column is whatever the translated calculation produced -- ``int64`` for both boolean LOD flags
-    in the corpus, one of which is a ``BLANK()`` stub no literal can ever match. There is no value
-    we could emit that is right by construction, and guessing ``1``/``TRUE`` is exactly the kind of
-    unverifiable assumption that renders as an error tile. Ranges are left to
-    :func:`_slicer_filter_config`, which already types them itself.
+    Allowed shapes:
+      * A pure ``exclude: ["%null%"]`` filter on any non-stub column -- emits ``Not(In(null))``
+        with no column-typed literal, so it is type-safe across date/numeric/boolean/string.
+      * A string categorical selection on a non-stub column.
+      * A date-part integer selection rebound onto an integer calendar column.
+      * A boolean selection ONLY when the shipped model TMDL confirms the target column is a live
+        (non-stub) ``dataType: boolean`` column AND every non-null member parses cleanly as a
+        boolean literal (``true``/``false``). Unconfirmed or ``= BLANK()`` stub boolean columns
+        still fail closed.
+      * Ranges are left to :func:`_slicer_filter_config`, which already types them itself.
     """
     sel = f.get("selection")
     if not sel:
         return True
+    if model_stub_column or f.get("model_stub_column"):
+        return False
+    vals = sel.get("values") or []
+    if sel.get("mode") == "exclude" and "%null%" in vals:
+        other_vals = [v for v in vals if v != "%null%"]
+        if not other_vals:
+            return True
     if bool(f.get("date_rebound")) and (f.get("property") in _INTEGER_DATE_PART_COLUMNS):
         return True
-    return (f.get("datatype") or "").lower() == "string"
+    dt = (f.get("datatype") or "").lower()
+    if dt in ("boolean", "bool") and (model_boolean_confirmed or f.get("model_boolean_confirmed")):
+        non_null = [v for v in vals if v != "%null%"]
+        return bool(non_null) and all(_semantic_boolean_literal(v) is not None for v in non_null)
+    return dt == "string"
 
 
 def _merge_filter_configs(*configs):
@@ -14569,7 +14624,7 @@ def _slicer_filter_config(field, model_table, field_map, name, warnings):
             return {"filters": [_filter_container(
                 entity, prop, cond, name, ftype="Categorical",
                 inverted=(sel["mode"] == "exclude"))]}
-        if dt not in ("string", "boolean"):
+        if dt not in ("string", "boolean", "bool"):
             warnings.append(_warn(
                 "filter", cap,
                 "applied categorical selection left at default (date-part / numeric member "
@@ -14581,8 +14636,15 @@ def _slicer_filter_config(field, model_table, field_map, name, warnings):
                 "filter", cap,
                 "applied selection reduced to null/sentinel members only; left at default"))
             return None
+        is_bool = dt in ("boolean", "bool")
+        if is_bool and not all(_semantic_boolean_literal(v) is not None for v in values):
+            warnings.append(_warn(
+                "filter", cap,
+                "applied boolean selection has non-boolean member values; left at default"))
+            return None
         cond = _categorical_condition(entity, prop, values,
-                                      exclude=(sel["mode"] == "exclude"))
+                                      exclude=(sel["mode"] == "exclude"),
+                                      boolean=is_bool)
         return {"filters": [_filter_container(
             entity, prop, cond, name, ftype="Categorical",
             inverted=(sel["mode"] == "exclude"))]}
@@ -16744,7 +16806,9 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     }}]
             applied_fc = _applied_filter_config_for(
                 ws, _surfaced_filter_keys(ir.get("worksheets") or [], db),
-                model_table, field_map, warnings)
+                model_table, field_map, warnings,
+                boolean_columns=ir.get("model_boolean_columns"),
+                stub_columns=ir.get("model_stub_columns"))
             flag_fc = _merge_filter_configs(
                 _flag_filter_config_for(ir, ws["name"]),
                 _with_raw_scatter_filters(ws, state, vname, applied_fc))

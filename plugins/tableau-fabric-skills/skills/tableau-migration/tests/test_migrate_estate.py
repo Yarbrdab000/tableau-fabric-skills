@@ -384,6 +384,37 @@ def test_column_binding_from_model_shapes_unique_calc_dims_and_drops_ambiguous()
         {"definition/tables/Plain.tmdl": "table Plain\n    column A\n        sourceColumn: A\n"}) is None
 
 
+def test_2422_parse_tmdl_column_types_tracks_live_booleans_and_stubs_without_member_bleed():
+    tmdl = (
+        "table 'Orders$'\n"
+        "\tcolumn 'Above Avg LOD' = 'Orders$'[Sales] > 100\n"
+        "\t\tdataType: boolean\n"
+        "\t\tannotation TableauFormula = [Sales] > 100\n"
+        "\t\tannotation TranslatedBy = deterministic\n"
+        "\n"
+        "\tcolumn 'Is Active'\n"
+        "\t\tdataType: boolean\n"
+        "\t\tsourceColumn: IsActive\n"
+        "\n"
+        "\tcolumn 'Stub Flag' = BLANK()\n"
+        "\t\tdataType: boolean\n"
+        "\t\tannotation TableauFormula = [A] > [B]\n"
+        "\n"
+        "\tcolumn 'Last Col' = 'Orders$'[Sales] + 1\n"
+        "\t\tlineageTag: 111\n"
+        "\n"
+        "\tmeasure 'Trailing' = TRUE()\n"
+        "\t\tdataType: boolean\n"
+    )
+    tbl, bools, stubs = me._parse_tmdl_column_types(tmdl)
+    assert tbl == "Orders$"
+    assert bools == ["Above Avg LOD", "Is Active"]
+    assert stubs == ["Stub Flag"]
+    cb = me._column_binding_from_model({"definition/tables/Orders$.tmdl": tmdl})
+    assert cb["boolean_columns"] == [["Orders$", "Above Avg LOD"], ["Orders$", "Is Active"]]
+    assert cb["stub_columns"] == [["Orders$", "Stub Flag"]]
+
+
 def test_extract_calculations_dedupes_and_tolerates_bom_and_garbage():
     dup = ("\ufeff<datasource>"
            "<column caption='M' role='measure'><calculation formula='SUM([X])'/></column>"

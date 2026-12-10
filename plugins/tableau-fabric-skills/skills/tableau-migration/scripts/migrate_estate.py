@@ -4270,6 +4270,80 @@ def _month_trunc_binding_from_model(model_parts):
     return out or None
 
 
+def _parse_tmdl_column_types(content):
+    """Parse a TMDL table part into ``(table_name, boolean_cols, stub_cols)``.
+
+    Inspects every column block bounded cleanly at the table-member indentation level (so trailing
+    ``measure`` / ``partition`` / ``annotation`` blocks never bleed into the final column):
+      * ``stub_cols``: calculated columns whose expression is an inert ``BLANK()`` stub.
+      * ``boolean_cols``: non-stub columns declaring explicit ``dataType: boolean`` (covers
+        deterministically-translated boolean calculated columns, Tableau Set columns, and physical
+        boolean source columns).
+    """
+    if not isinstance(content, str) or not content:
+        return "", [], []
+    tm = re.search(r"(?m)^[^\S\n]*table[^\S\n]+(?:'((?:[^']|'')*)'|(\S+))", content)
+    if not tm:
+        return "", [], []
+    table = tm.group(1).replace("''", "'") if tm.group(1) is not None else tm.group(2)
+    if not table:
+        return "", [], []
+    member_re = re.compile(
+        r"(?m)^(?P<indent>[^\S\n]+)(?P<kind>column|measure|hierarchy|partition|annotation|calculationGroup)\b"
+    )
+    members = list(member_re.finditer(content))
+    if not members:
+        return table, [], []
+    top_indent = min(len(m.group("indent")) for m in members)
+    top_members = [m for m in members if len(m.group("indent")) == top_indent]
+    col_hdr_re = re.compile(
+        r"^[^\S\n]+column[^\S\n]+(?:'((?:[^']|'')*)'|([^\s=]+))(?:[^\S\n]*=(.*))?$"
+    )
+    prop_re = re.compile(
+        r"^[^\S\n]+(?:dataType:|formatString:|lineageTag:|summarizeBy:|sortByColumn:|sourceColumn:|type:|isHidden\b|isKey\b|isNameInferred\b|annotation\b|displayFolder:|description:|extendedProperty\b)"
+    )
+    boolean_cols, stub_cols = [], []
+    for i, mm in enumerate(top_members):
+        if mm.group("kind") != "column":
+            continue
+        end = top_members[i + 1].start() if i + 1 < len(top_members) else len(content)
+        block = content[mm.start():end]
+        lines = block.splitlines()
+        if not lines:
+            continue
+        hm = col_hdr_re.match(lines[0])
+        if not hm:
+            continue
+        cname = hm.group(1).replace("''", "'") if hm.group(1) is not None else hm.group(2)
+        if not cname:
+            continue
+        rhs = hm.group(3)
+        is_stub = False
+        if rhs is not None:
+            expr_lines = [rhs]
+            for ln in lines[1:]:
+                if not ln.strip():
+                    continue
+                if prop_re.match(ln):
+                    break
+                expr_lines.append(ln)
+            expr_text = "\n".join(expr_lines)
+            try:
+                from . import assemble_model as _am
+            except ImportError:
+                import assemble_model as _am
+            cleaned = _am._strip_dax_comments(expr_text).strip().upper()
+            if cleaned == "BLANK()":
+                is_stub = True
+        if is_stub:
+            stub_cols.append(cname)
+            continue
+        dm = re.search(r"(?m)^[^\S\n]+dataType:[^\S\n]*(\S+)[^\S\n]*$", block)
+        if dm and dm.group(1).strip().lower() == "boolean":
+            boolean_cols.append(cname)
+    return table, boolean_cols, stub_cols
+
+
 def _column_binding_from_model(model_parts):
     """Derive the report binder's ``column_binding`` from the BUILT model's TMDL parts.
 
@@ -4281,29 +4355,51 @@ def _column_binding_from_model(model_parts):
     Date'[Choose Date]``) instead of the datasource-caption fallback -- which is what keeps a
     calc-dimension crosstab a matrix bound to real fields, not an empty/mis-bound one.
 
+    Also carries two additive TMDL-verified type sets when non-empty:
+      * ``boolean_columns``: ``[[table, column], ...]`` for live (non-stub) columns with explicit
+        ``dataType: boolean`` -- allows applied boolean worksheet filters to bind safely with
+        bare ``true``/``false`` literals instead of guessing.
+      * ``stub_columns``: ``[[table, column], ...]`` for ``= BLANK()`` stub columns -- forces
+        applied filters (including null-exclude) to fail closed rather than blanking a visual.
+
     A calc name that resolves to more than one ``(table, column)`` is AMBIGUOUS and skipped (warn-
     never-wrong: better the caption fallback than a wrong-table bind). Returns ``None`` when the model
-    materialised no such calc column, so the report keeps its standing resolution (byte-unchanged).
+    materialised no such calc column (and no boolean/stub metadata), so the report keeps its standing
+    resolution (byte-unchanged).
     """
     if not isinstance(model_parts, dict) or not model_parts:
         return None
     targets = {}
+    boolean_cols = set()
+    stub_cols = set()
     for path, content in model_parts.items():
         p = str(path).replace("\\", "/")
         if not (isinstance(content, str) and p.endswith(".tmdl")):
             continue
         table, cols = _parse_tmdl_columns(content)
-        if not table:
-            continue
-        for cname, is_calc in cols:
-            if is_calc and cname:
-                targets.setdefault(cname.lower(), set()).add((table, cname))
+        if table:
+            for cname, is_calc in cols:
+                if is_calc and cname:
+                    targets.setdefault(cname.lower(), set()).add((table, cname))
+        t_meta, bcols, scols = _parse_tmdl_column_types(content)
+        if t_meta:
+            for bc in bcols:
+                boolean_cols.add((t_meta, bc))
+            for sc in scols:
+                stub_cols.add((t_meta, sc))
     columns = {}
     for low, tset in targets.items():
         if len(tset) == 1:
             tbl, col = next(iter(tset))
             columns[low] = {"table": tbl, "column": col}
-    return {"columns": columns} if columns else None
+    if not columns and not boolean_cols and not stub_cols:
+        return None
+    out = {"columns": columns}
+    if boolean_cols:
+        out["boolean_columns"] = [list(pair) for pair in sorted(boolean_cols)]
+    if stub_cols:
+        out["stub_columns"] = [list(pair) for pair in sorted(stub_cols)]
+    return out
 
 
 def _row_count_binding_from_model(res_report):
@@ -6254,7 +6350,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                 if field_map:
                     entry["field_rebind"] = {
                         "count": len(field_map), "model_table": field_model_table}
-                if column_binding:
+                if column_binding and column_binding.get("columns"):
                     entry["column_rebind"] = {
                         "count": len((column_binding.get("columns") or {}))}
                 # The rebound report -- not the pre-rebind first pass -- is what lands in the
