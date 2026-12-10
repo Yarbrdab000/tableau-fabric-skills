@@ -6179,6 +6179,64 @@ def test_2423_prune_merged_sheet_swap_warnings_only_when_every_member_merged():
     assert rebuilt["ir"]["warnings"] == [w_partial]
 
 
+def test_2424_dynamic_title_measures_handle_field_param_groupby_newlines_and_preserve_style():
+    fp_tmdl = (
+        "table 'Show Dim'\n"
+        "\tcolumn 'Show Dim'\n"
+        "\t\tdataType: string\n"
+        "\t\trelatedColumnDetails\n"
+        "\t\t\tgroupByColumn: 'Show Dim Fields'\n"
+        "\tcolumn 'Show Dim Fields'\n"
+        "\t\tdataType: string\n"
+        "\t\tisHidden\n"
+    )
+    measures_tmdl = "table _Measures\n\tcolumn Value\n\t\tdataType: string\n\tpartition _Measures = calculated\n"
+    vp = "definition/pages/p1/visuals/v1/visual.json"
+    vis = {
+        "name": "v1",
+        "visual": {
+            "visualType": "clusteredBarChart",
+            "visualContainerObjects": {
+                "title": [{"properties": {
+                    "show": {"expr": {"Literal": {"Value": "true"}}},
+                    "text": {"expr": {"Literal": {"Value": "'By Owner'"}}},
+                    "fontSize": {"expr": {"Literal": {"Value": "12D"}}},
+                }}],
+            },
+        },
+    }
+    w_param = {
+        "scope": "worksheet", "name": "ByDim",
+        "reason": "manual attention required: dynamic title resolved to its current parameter display value ('By Owner'); a live re-selection at view time is not reproduced",
+    }
+    rebuilt = {
+        "warnings": [w_param],
+        "ir": {
+            "warnings": [w_param],
+            "dynamic_title_bindings": [{
+                "visual_path": vp, "worksheet": "ByDim", "target": "title",
+                "entity": "Show Dim", "property": "Show Dim",
+                "prefix": "By ", "suffix": "\nSub", "fallback": "By Owner\nSub",
+            }],
+        },
+    }
+    out_r, out_m, bound = me._apply_dynamic_title_measures(
+        {vp: json.dumps(vis)},
+        {"definition/tables/_Measures.tmdl": measures_tmdl, "definition/tables/Show Dim.tmdl": fp_tmdl},
+        rebuilt,
+    )
+    assert len(bound) == 1
+    mtmdl = out_m["definition/tables/_Measures.tmdl"]
+    assert "SUMMARIZE('Show Dim', 'Show Dim'[Show Dim], 'Show Dim'[Show Dim Fields])" in mtmdl
+    assert "UNICHAR(10)" in mtmdl
+    vj = json.loads(out_r[vp])
+    tprops = vj["visual"]["visualContainerObjects"]["title"][0]["properties"]
+    assert tprops["fontSize"]["expr"]["Literal"]["Value"] == "12D"
+    assert tprops["text"]["expr"]["Measure"]["Property"] == bound[0]["measure"]
+    assert rebuilt["warnings"] == []
+
+
+
 
 
 

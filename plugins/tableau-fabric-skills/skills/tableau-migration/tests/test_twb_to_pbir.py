@@ -11900,6 +11900,74 @@ def test_2423_stitched_table_emits_only_single_visual_disclosure():
     assert "separate tables" not in stitched[0]
 
 
+def test_2424_single_param_dynamic_title_emits_binding_and_raw_aliased_fails_closed():
+    twb = """<workbook>
+  <datasources>
+    <datasource name="Parameters">
+      <column name="[Parameter 1]" caption="Metric" datatype="integer" param-domain-type="list" value="1">
+        <aliases><alias key="1" value="Avg. Score"/></aliases>
+      </column>
+      <column name="[Parameter 2]" caption="RawOnly" datatype="integer" param-domain-type="list" value="1">
+        <aliases><alias key="1" value="Display Label"/></aliases>
+      </column>
+    </datasource>
+    <datasource name="ds1" caption="Orders">
+      <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+      <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+    </datasource>
+  </datasources>
+  <worksheets>
+    <worksheet name="ByRegion">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 1]&gt; by Region</run></formatted-text></title></layout-options>
+      <table><view>
+        <datasource-dependencies datasource="ds1">
+          <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+          <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+          <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+          <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+        </datasource-dependencies>
+      </view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+    <worksheet name="RawTitle">
+      <layout-options><title><formatted-text><run>&lt;[Parameters].[Parameter 2]&gt; Details</run></formatted-text></title></layout-options>
+      <table><view>
+        <datasource-dependencies datasource="ds1">
+          <column name="[Region]" caption="Region" datatype="string" role="dimension"/>
+          <column name="[Sales]" caption="Sales" datatype="real" role="measure"/>
+          <column-instance column="[Region]" derivation="None" name="[none:Region:nk]" pivot="key" type="nominal"/>
+          <column-instance column="[Sales]" derivation="Sum" name="[sum:Sales:qk]" pivot="key" type="quantitative"/>
+        </datasource-dependencies>
+      </view><panes><pane><mark class="Bar"/></pane></panes>
+      <rows>[ds1].[sum:Sales:qk]</rows><cols>[ds1].[none:Region:nk]</cols></table>
+    </worksheet>
+  </worksheets>
+  <dashboards>
+    <dashboard name="D1">
+      <size maxwidth="1000" maxheight="600"/>
+      <zones>
+        <zone id="1" name="ByRegion" x="0" y="0" w="50000" h="80000"/>
+        <zone id="2" name="RawTitle" x="50000" y="0" w="50000" h="80000"/>
+      </zones>
+    </dashboard>
+  </dashboards>
+</workbook>"""
+    pb = {"slicers": {
+        "Parameter 1": {"table": "Metric Param", "column": "Metric Param Label", "selection_domain": "display"},
+        "Parameter 2": {"table": "Raw Param", "column": "Raw Param", "selection_domain": "raw"},
+    }}
+    res = migrate_twb_to_pbir(twb, param_binding=pb)
+    binds = res["ir"].get("dynamic_title_bindings") or []
+    assert len(binds) == 1
+    assert binds[0]["worksheet"] == "ByRegion"
+    assert binds[0]["entity"] == "Metric Param"
+    assert binds[0]["property"] == "Metric Param Label"
+    assert binds[0]["prefix"] == ""
+    assert binds[0]["suffix"] == " by Region"
+    assert binds[0]["fallback"] == "Avg. Score by Region"
+
+
+
 
 
 

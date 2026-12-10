@@ -3547,17 +3547,36 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
     except ImportError:
         import tmdl_generate as _tg
 
-    # Verify each target (entity, property) exists as a real column in model_parts.
-    def _col_exists(ent, prop):
+    # Verify each target (entity, property) exists as a real column in model_parts, and detect
+    # any Field Parameter ``groupByColumn`` (columns carrying ``relatedColumnDetails ->
+    # groupByColumn`` cannot be referenced directly by ``SELECTEDVALUE`` in DAX without grouping
+    # by their companion Fields column).
+    def _col_info(ent, prop):
         tmdl = model_parts.get(f"definition/tables/{ent}.tmdl")
         if not isinstance(tmdl, str):
-            return False
-        pq = f"'{prop}'" if any(ch in prop for ch in " ()[]'") else prop
-        for ln in tmdl.splitlines():
+            return False, None
+        pq = f"'{prop.replace(chr(39), chr(39) * 2)}'" if any(ch in prop for ch in " ()[]'") else prop
+        lines = tmdl.splitlines()
+        member_re = re.compile(
+            r"^(?P<indent>[^\S\n]+)(?:column|measure|hierarchy|partition|annotation|calculationGroup)\b"
+        )
+        for idx, ln in enumerate(lines):
             s = ln.strip()
-            if s == f"column {prop}" or s == f"column {pq}" or s.startswith(f"column {prop} =") or s.startswith(f"column {pq} ="):
-                return True
-        return False
+            if (s == f"column {prop}" or s == f"column {pq}"
+                    or s.startswith(f"column {prop} =") or s.startswith(f"column {pq} =")):
+                hdr_m = member_re.match(ln)
+                hdr_indent = len(hdr_m.group("indent")) if hdr_m else 1
+                gb_col = None
+                for sub in lines[idx + 1:]:
+                    sm = member_re.match(sub)
+                    if sm and len(sm.group("indent")) <= hdr_indent:
+                        break
+                    gm = re.match(r"^\s*groupByColumn:\s*(?:'((?:[^']|'')*)'|(\S+))\s*$", sub)
+                    if gm:
+                        gb_col = gm.group(1).replace("''", "'") if gm.group(1) is not None else gm.group(2)
+                        break
+                return True, gb_col
+        return False, None
 
     existing_measures, _ = _model_object_names(model_parts)
     reserved_lower = set(existing_measures or ())
@@ -3569,13 +3588,17 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
     bound_worksheets = set()
 
     def _dax_str(s):
-        return '"' + str(s).replace('"', '""') + '"'
+        chunks = str(s).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        return " & UNICHAR(10) & ".join('"' + ch.replace('"', '""') + '"' for ch in chunks)
 
     for b in bindings:
         vpath = b.get("visual_path")
         ent = b.get("entity")
         prop = b.get("property")
-        if not (vpath and ent and prop and vpath in out_report and _col_exists(ent, prop)):
+        if not (vpath and ent and prop and vpath in out_report):
+            continue
+        exists, gb_col = _col_info(ent, prop)
+        if not exists:
             continue
         try:
             j = json.loads(out_report[vpath])
@@ -3587,7 +3610,7 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
         pref = b.get("prefix") or ""
         suff = b.get("suffix") or ""
         fb = b.get("fallback") or b.get("worksheet") or ""
-        key = (ent, prop, pref, suff)
+        key = (ent, prop, gb_col, pref, suff, fb)
         mname = meas_by_key.get(key)
         if mname is None:
             t_dax = "'" + ent.replace("'", "''") + "'"
@@ -3599,13 +3622,21 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
             if suff:
                 parts_concat.append(_dax_str(suff))
             expr_body = " & ".join(parts_concat)
-            # Use SELECTEDVALUE without a MIN() fallback so multi-value / unfiltered views render
-            # the explicit fallback title rather than fabricating an arbitrary single member name.
-            # Coerce scalar values (int/double/date/text) to text via ``"" & __raw`` so numeric
-            # columns (e.g. Year) never hit a DAX Integer-vs-Text comparison error on ``__v = ""``.
-            dax = (f"VAR __raw = SELECTEDVALUE({t_dax}{c_dax}) "
-                   f"VAR __v = IF(ISBLANK(__raw), \"\", \"\" & __raw) "
-                   f"RETURN IF(__v = \"\", {_dax_str(fb)}, {expr_body})")
+            if gb_col:
+                gb_dax = "[" + gb_col.replace("]", "]]") + "]"
+                dax = (f"VAR __sel = SELECTCOLUMNS(SUMMARIZE({t_dax}, {t_dax}{c_dax}, {t_dax}{gb_dax}), "
+                       f"\"@v\", {t_dax}{c_dax}) "
+                       f"VAR __raw = IF(COUNTROWS(__sel) = 1, MAXX(__sel, [@v])) "
+                       f"VAR __v = IF(ISBLANK(__raw), \"\", \"\" & __raw) "
+                       f"RETURN IF(__v = \"\", {_dax_str(fb)}, {expr_body})")
+            else:
+                # Use SELECTEDVALUE without a MIN() fallback so multi-value / unfiltered views render
+                # the explicit fallback title rather than fabricating an arbitrary single member name.
+                # Coerce scalar values (int/double/date/text) to text via ``"" & __raw`` so numeric
+                # columns (e.g. Year) never hit a DAX Integer-vs-Text comparison error on ``__v = ""``.
+                dax = (f"VAR __raw = SELECTEDVALUE({t_dax}{c_dax}) "
+                       f"VAR __v = IF(ISBLANK(__raw), \"\", \"\" & __raw) "
+                       f"RETURN IF(__v = \"\", {_dax_str(fb)}, {expr_body})")
             base_label = (b.get("worksheet") or fb or "Dynamic").strip()
             mname = _unique_swap_measure_name(f"{base_label} Title", "", reserved_lower)
             measure_blocks.append(_tg.generate_measure_tmdl(
@@ -3639,23 +3670,27 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
                 vprops["textWrap"] = {"expr": {"Literal": {"Value": "true"}}}
                 vprops["bold"] = {"expr": {"Literal": {"Value": "true"}}}
         else:
-            # Preserve existing title styling (fontSize/bold/alignment) when present; default to
-            # compact 11pt bold for multi-KPI card titles.
-            title_props = {
-                "show": {"expr": {"Literal": {"Value": "true"}}},
-                "text": {
-                    "expr": {
-                        "Measure": {
-                            "Expression": {"SourceRef": {"Entity": "_Measures"}},
-                            "Property": mname,
-                        }
+            # Preserve existing title styling (fontSize/fontFamily/fontColor/bold/alignment) when
+            # present; default to compact 11pt bold for multi-KPI card titles.
+            existing_title = vcobjs.get("title")
+            title_props = (
+                dict(existing_title[0].get("properties") or {})
+                if isinstance(existing_title, list) and existing_title and isinstance(existing_title[0], dict)
+                else {}
+            )
+            title_props["show"] = {"expr": {"Literal": {"Value": "true"}}}
+            title_props["text"] = {
+                "expr": {
+                    "Measure": {
+                        "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                        "Property": mname,
                     }
-                },
+                }
             }
             if vis.get("visualType") == "cardVisual":
-                title_props["fontSize"] = {"expr": {"Literal": {"Value": "11D"}}}
-                title_props["bold"] = {"expr": {"Literal": {"Value": "true"}}}
-                title_props["alignment"] = {"expr": {"Literal": {"Value": "'center'"}}}
+                title_props.setdefault("fontSize", {"expr": {"Literal": {"Value": "11D"}}})
+                title_props.setdefault("bold", {"expr": {"Literal": {"Value": "true"}}})
+                title_props.setdefault("alignment", {"expr": {"Literal": {"Value": "'center'"}}})
             vcobjs["title"] = [{"properties": title_props}]
         out_report[vpath] = json.dumps(j, indent=2)
         bound.append({"worksheet": b.get("worksheet"), "measure": mname})
@@ -3666,19 +3701,36 @@ def _apply_dynamic_title_measures(report_parts, model_parts, rebuilt):
         return report_parts, model_parts, []
     out_model["definition/tables/_Measures.tmdl"] = _append_measure_blocks_to_measures_table(
         measures_tmdl, measure_blocks)
-    # Clear stale "dynamic title ... not reproduced as static text" warnings for bound worksheets.
+    # Clear stale dynamic-title warnings for worksheets now bound to a live DAX title measure.
     if bound_worksheets and isinstance(rebuilt, dict):
+        pruned_any = False
         for wlist in (rebuilt.get("warnings"), (ir or {}).get("warnings")):
             if isinstance(wlist, list):
+                before = len(wlist)
                 wlist[:] = [
                     w for w in wlist
                     if not (
                         isinstance(w, dict)
                         and w.get("scope") == "worksheet"
                         and w.get("name") in bound_worksheets
-                        and "dynamic title (embeds a field/parameter reference)" in (w.get("reason") or "")
+                        and (
+                            "dynamic title (embeds a field/parameter reference)" in (w.get("reason") or "")
+                            or "dynamic title resolved to its current parameter display value" in (w.get("reason") or "")
+                        )
                     )
                 ]
+                if len(wlist) < before:
+                    pruned_any = True
+        if pruned_any and "worklist" in rebuilt:
+            try:
+                try:
+                    from . import remediation_worklist as _rw
+                except ImportError:
+                    import remediation_worklist as _rw
+                rebuilt["worklist"] = _rw.build_worklist(
+                    rebuilt.get("warnings") or [], rebuilt.get("candidate_records") or [])
+            except Exception:
+                pass
     try:
         _tg.stabilize_lineage_tags(out_model)
     except AttributeError:

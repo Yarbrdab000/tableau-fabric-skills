@@ -12,6 +12,16 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.423.0` -> `2.424.0`): bind single-parameter dynamic chart titles to live DAX title measures.**
+  Emit `dynamic_title_spec` / `dynamic_title_bindings` in `twb_to_pbir` for worksheet titles embedding
+  a single model-bound `<[Parameters].[id]>` token (failing closed when a raw-key column hides
+  display aliases), extend `migrate_estate._apply_dynamic_title_measures` to support Field Parameter
+  `groupByColumn` tables via `SELECTCOLUMNS(SUMMARIZE(...))`, encode embedded newlines safely via
+  `UNICHAR(10)`, preserve authored title styling properties (`fontSize`, `fontFamily`, etc.), and
+  clear the static-fallback warning once the live measure binds.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.422.0` -> `2.423.0`): eliminate stale stitched-table, fully-merged sheet-swap, and static `<Sheet Name>` title warnings.**

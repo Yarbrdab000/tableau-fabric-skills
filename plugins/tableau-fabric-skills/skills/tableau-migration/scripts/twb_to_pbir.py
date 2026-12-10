@@ -8161,6 +8161,11 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     # and warned exactly as before -- so a parameter-driven title ("Sales by <Show by Dimension>" ->
     # "Sales by Program Name") is recovered while a per-row dynamic title never degrades to a dangling
     # label. Additive: a worksheet with no ``dynamic_title_raw`` is untouched.
+    param_slicers = {}
+    for _pk, _pv in ((param_binding or {}).get("slicers") or {}).items():
+        if isinstance(_pv, dict) and _pv.get("table") and _pv.get("column"):
+            param_slicers[_norm_param_key(_pk)] = _pv
+
     for w in worksheets:
         raw = w.get("dynamic_title_raw")
         if not raw:
@@ -8173,6 +8178,48 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
             _static_only, _static_unres = _substitute_dynamic_tokens(
                 raw, {}, {}, {"Sheet Name": w["name"] or "", "Workbook Name": workbook_name or ""})
             if _static_unres or not _static_only.strip():
+                # If the title embeds a single model-bound parameter (plus optional static text
+                # and static identity specials), record a live dynamic_title_spec so the estate
+                # pass binds visualContainerObjects.title.text to a live DAX measure.
+                if not w.get("dynamic_title_spec") and param_slicers:
+                    _raw_id = _RUNTIME_SPECIAL_RE.sub(
+                        lambda mo: (
+                            (w["name"] or "") if mo.group(1) == "Sheet Name"
+                            else (workbook_name or "") if mo.group(1) == "Workbook Name"
+                            else mo.group(0)
+                        ),
+                        raw,
+                    )
+                    _pmatches = list(_PARAM_TOKEN_RE.finditer(_raw_id))
+                    if len(_pmatches) == 1:
+                        _pm = _pmatches[0]
+                        _pid = _pm.group("pid")
+                        _pref = _raw_id[:_pm.start()]
+                        _suff = _raw_id[_pm.end():]
+                        _rem = _pref + _suff
+                        if not _TITLE_DYNAMIC_RE.search(_rem):
+                            _bound = param_slicers.get(_norm_param_key(_pid))
+                            _pinfo = params.get(_pid) or {}
+                            _has_alias = any(
+                                m.get("alias") and m.get("alias") != m.get("value")
+                                for m in (_pinfo.get("members") or [])
+                            )
+                            if _bound and not (_bound.get("selection_domain") == "raw" and _has_alias):
+                                _pref_clean = re.sub(r"[ \t]+", " ", _pref).lstrip()
+                                _suff_clean = re.sub(r"[ \t]+", " ", _suff).rstrip()
+                                w["dynamic_title_spec"] = {
+                                    "target": "title",
+                                    "field": {
+                                        "entity": _bound["table"],
+                                        "property": _bound["column"],
+                                        "binding": "column",
+                                        "column_rebound": True,
+                                        "caption": _bound["column"],
+                                    },
+                                    "prefix": _pref_clean,
+                                    "suffix": _suff_clean,
+                                    "fallback": resolved,
+                                }
                 warnings.append(_warn(
                     "worksheet", w["name"],
                     "dynamic title resolved to its current parameter display value "
@@ -16924,7 +16971,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         "suffix": _dts.get("suffix") or "",
                         "fallback": _dts.get("fallback") or ws["name"],
                     })
-            elif _dts and _dts.get("field") and ws.get("dynamic_title_raw") and not ws.get("title"):
+            elif _dts and _dts.get("field") and ws.get("dynamic_title_raw") and (
+                    not ws.get("title") or _dts.get("target") == "title"):
                 _dt_ent, _dt_prop, _dt_b = _apply_override(_dts["field"], model_table, field_map)
                 if _dt_b == "column" and _dt_ent and _dt_prop:
                     dynamic_title_bindings.append({
