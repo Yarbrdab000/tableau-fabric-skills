@@ -12,6 +12,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.436.0` -> `2.437.0`): end Turn 1 with a declarative status statement (`task_complete` in Autopilot, plain text with zero tool calls in Interactive) so `ask_user` never blocks file drag-and-drop.**
+  Reframed Gate Rule 1 in `SKILL.md` so invoking the skill without attached files no longer poses
+  an in-turn question that causes Copilot's system prompt to pop an `ask_user` modal (which has no
+  file-upload surface and hides the chat attachment bar). Updated
+  `tests/test_runbook_infocollection_guard.py` accordingly.
+
 ### Changed
 
 - **`tableau-migration` (skill `2.435.0` -> `2.436.0`): run the offline second compiler automatically immediately after STEP 2 whenever stubbed calculations exist (no separate `GO` prompt).**

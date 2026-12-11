@@ -42,9 +42,11 @@ def _run_contract_flat():
 # --------------------------------------------------------------- (a) the six non-negotiable gates
 def test_gate1_turn1_asks_for_files_in_plain_chat_without_ask_user_or_d1_d7_menu():
     rc = _run_contract_flat()
-    assert "provide the file path(s) or drop your tableau workbook(s)" in rc
-    assert "no `ask_user` popups" in rc
-    assert "blocks drag-and-drop file attachments" in rc
+    assert "ready — drop your tableau workbook(s) or datasource(s)" in rc
+    assert "never call `ask_user`" in rc
+    assert "cannot accept file attachments" in rc
+    assert "blocks drag-and-drop file uploads" in rc
+    assert "call `task_complete`" in rc
     # Front door must stay purely local-first: no D1-D7 menu or upfront PAT/Key Vault prompts.
     assert "phase 0a" not in rc
     assert "d1 — source" not in rc

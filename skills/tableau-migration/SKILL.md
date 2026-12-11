@@ -23,13 +23,17 @@ after the "Run contract ends" marker further down.
 
 ### GATE RULES (non-negotiable)
 
-1. **Turn 1 (no files attached or paths supplied yet) = ONE short plain-chat prompt — no tool calls
-   and NO `ask_user` popups.**
-   On invocation without input files, reply in **plain chat text** — issue **no** tool call, shell
-   command, file read, or `ask_user` modal popup (an `ask_user` modal blocks drag-and-drop file
-   attachments):
+1. **Turn 1 (no files attached or paths supplied yet) = END THE TURN with one declarative status
+   statement — NEVER call `ask_user`.**
+   `ask_user` only renders text/form inputs and **cannot accept file attachments** — calling it
+   physically blocks drag-and-drop file uploads. Because no input files exist yet, this turn has no
+   actionable file work: **do NOT ask an in-turn question and do NOT call `ask_user`**, shell, or
+   file tools. Instead, **end the turn immediately** so the main chat composer (with file
+   drag-and-drop) stays unlocked:
+   - **In Autopilot mode:** call `task_complete` with this exact status statement as the summary.
+   - **In Interactive mode:** reply with this exact status statement as plain text and **zero** tool calls.
    ```
-   Provide the file path(s) or drop your Tableau workbook(s) / datasource(s) (.twbx, .twb, .tdsx, .tds) directly here.
+   Ready — drop your Tableau workbook(s) or datasource(s) (.twbx, .twb, .tdsx, .tds) into your next message, or paste their file path(s).
    ```
    Do **not** print a D1–D7 menu and do **not** ask for PAT tokens, Connected App JWT, Key Vault,
    reference images, or a Fabric workspace up front. *(Only if the user explicitly asks to pull live
