@@ -12,18 +12,19 @@ off** to a second compiler.
 > (`check_candidate_dax` + `reference_gate`, plus the local stdlib `reconciliation_oracle.py`
 > veto-only CSV check when CSVs exist). **It NEVER requires Tableau VizQL Data Service (VDS),
 > a Fabric deployment, or a live Power BI Desktop DAX runtime** — not even on a data-bearing
-> `.twbx` / `.tdsx`. It is an **explicit, user-gated opt-in stage**: after the deterministic pass
-> leaves a stub, the agent **presents the stubbed calcs and runs this pass only on an explicit
-> `GO`** — if the user declines, the deterministic result ships as-is with every stub's
-> `TableauFormula` preserved. **Once authorized, it automatically lands every candidate that passes
-> the offline validation gates** (no per-calc human-approval prompt).
+> `.twbx` / `.tdsx`. It **runs automatically immediately after STEP 2** whenever the deterministic
+> pass leaves any stub (`summary.needs_review_total > 0`) — **do NOT pause to ask the user for a
+> separate `GO`** (they already confirmed the migration). It automatically lands every candidate
+> that passes the offline validation gates (no per-calc human-approval prompt), and leaves any calc
+> with no faithful DAX form as an honest inert stub with its original `TableauFormula` preserved.
 
 ---
 
-## Run this now — 3-step quickstart (100% offline; NO VDS / Fabric / Desktop required)
+## Run this now — 3-step quickstart (100% offline; runs automatically after STEP 2)
 
-Once the user replies **`GO`** to the second-compiler offer, execute these three steps immediately.
-**Do NOT stop to ask for a Tableau VDS connection, Fabric workspace, or local DAX execution runtime:**
+Whenever STEP 2 finishes with `summary.needs_review_total > 0`, execute these three steps
+**immediately without asking for `GO`**. **Do NOT stop to ask for a Tableau VDS connection, Fabric
+workspace, or local DAX execution runtime:**
 
 1. **Read the root stubs** from `$RUN\out\report.json` (`translation_handoff.requests` for
    datasources; `model_translation_handoff.requests` for workbooks). Filter to roots with
@@ -112,44 +113,36 @@ writing DAX into `approved_dax.json`.
                          └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Tier 0 emits live DAX for the safe subset; the second compiler (Tier 1) runs **when the user authorizes
-it** — offered the moment the deterministic pass leaves any calc stubbed, and run only on an explicit
-`GO`. Once authorized it lands every candidate that passes validation (the syntactic gate always, plus the
-reconciliation oracle whenever data is landed) through the same `approved_calc_dax` path, with **no
-separate per-calc human-approval step**; what cannot be validated stays an inert stub. If the user declines
-the pass, the deterministic result ships as-is. Nothing lands *unvalidated* — the validation gate, not a
-human prompt, is the faithfulness guarantee. This generalizes the existing assisted-translation landing
-path (see SKILL.md § *Assisted translation*) from a fixed idiom registry to the full categorized handoff.
+Tier 0 emits live DAX for the safe subset; the second compiler (Tier 1) runs **automatically
+immediately after STEP 2** whenever the deterministic pass leaves any calc stubbed — no separate
+`GO` prompt required. It lands every candidate that passes offline validation (the syntactic gate +
+`reference_gate` always, plus the veto-only CSV `reconciliation_oracle` when CSVs exist) through the
+same `--author` / `--approved-dax` / `approved_calc_dax` path, with **no per-calc human-approval
+step**; what cannot be validated stays an honest inert stub. Nothing lands *unvalidated* — the
+validation gate, not a human prompt, is the faithfulness guarantee. This generalizes the existing
+assisted-translation landing path (see SKILL.md § *Assisted translation*) from a fixed idiom registry
+to the full categorized handoff.
 
 ---
 
-## When to start — offer it whenever a stub remains; run it on the user's `GO`
+## When to start — run automatically right after STEP 2 whenever any stub remains
 
-The second compiler is an **explicit, user-gated stage** — you **offer** it the moment the deterministic
-(Tier 0) pass leaves any calc stubbed, and you **run** it only when the user authorizes it. You do not
-proceed on your own; you also never silently skip it: whenever a calc is stubbed you **must present the
-option** (a migration that quietly ships stubs without telling the user an assisted pass exists is a
-process failure, even though the stub itself is a valid outcome).
+The second compiler runs **automatically immediately after STEP 2** whenever the deterministic
+(Tier 0) pass leaves any calc stubbed — **do NOT pause to ask the user for a separate `GO`** (the
+user already authorized the migration when they confirmed `"Run the migration?"`).
 
 Inspect the report the instant the deterministic pass returns:
 `report["summary"]["needs_review_total"]` (estate path) or each datasource's
-`report["translation_handoff"]["summary"]["needs_review"]` (direct path). When it is `> 0`, **STOP and
-offer the pass** — present the stub summary and ask:
+`report["translation_handoff"]["summary"]["needs_review"]` (direct path). When it is `> 0`, **proceed
+immediately into the loop below** — even if one or more workbooks reported
+`definition_of_done.status == "failed"`. Only if `needs_review_total == 0` skip straight to reporting
+results. The estate orchestrator writes the same list into `repair-queue.json` and `summary.md` under
+a **Next step — second compiler (runs automatically after STEP 2)** heading.
 
-> `N of M calculations translated deterministically; K need review: <Calc A>, <Calc B>, …`
-> `— run the LLM-assisted second compiler to attempt these? Reply GO to run it, or skip`
-> `to ship the deterministic result as-is.`
-
-Only **after the user replies `GO`** work the loop below for every needs-review calc. If the user declines,
-ship the deterministic model as-is — every stub keeps its preserved `TableauFormula`, which is a complete,
-honest outcome. The estate orchestrator writes the same list into `summary.md` under a **Next step —
-second compiler (optional — offer to run)** heading, so the option is surfaced even when the run was
-unattended. Never hand back a model with `= 0` stubs without having **offered** this pass.
-
-The **faithful-or-stub** invariant binds at the *landing* step: **once the user authorizes the pass**, a
-calc with no faithful DAX form (an unverifiable `dax_language_gap` approximation, an unrecoverable
-addressing intent) stays an inert stub with its `TableauFormula` preserved. Authorized or not, you never
-land a guess — the validation gate below is what enforces that, in place of a human approval prompt.
+The **faithful-or-stub** invariant binds at the *landing* step: a calc with no faithful DAX form (an
+unverifiable `dax_language_gap` approximation, an unrecoverable addressing intent) stays an inert stub
+with its `TableauFormula` preserved. You never land a guess — the validation gates below enforce that
+in place of a human approval prompt.
 
 ---
 
@@ -389,7 +382,7 @@ layers cleanly:
 - For `dax_language_gap` approximations: keep the honest stub if no safe narrow approximation exists.
   When a narrow approximation is genuinely safe (e.g. fixed-delimiter `PATH`/`SUBSTITUTE`, known
   date format), mark it approximate with a clear caveat: if a live oracle is connected, reconcile
-  it; if running offline with no live oracle, you may still land it under an explicit user `GO` as
+  it; if running offline with no live oracle, you may still land it as
   **gate-passed / approximate / not-yet-reconciled** (or keep the stub if uncertain) — never abort
   the entire second-compiler pass for lack of VDS.
 

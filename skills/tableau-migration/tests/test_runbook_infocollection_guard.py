@@ -60,7 +60,7 @@ def test_gate2_turn2_confirms_receipt_and_asks_to_run_without_auth_or_fabric_pro
 
 def test_gate3_builds_locally_first_and_offers_fabric_upload_only_as_followup():
     rc = _run_contract_flat()
-    assert "once confirmed = build locally immediately" in rc
+    assert "once confirmed = build locally + auto-run the second compiler immediately" in rc
     assert "do you want to upload this to microsoft fabric?" in rc
     assert "resources/live-tableau-and-fabric.md" in rc
 
@@ -125,5 +125,23 @@ def test_live_tableau_opt_in_runbook_preserves_secret_hygiene_and_rebind_contrac
     assert "--include-extract" in flat
     assert "bypath -> byconnection" in flat
     assert "do you want to upload this semantic model / report to a microsoft fabric workspace?" in flat
+
+
+def test_second_compiler_runs_automatically_after_step2_without_asking_go():
+    rc = _run_contract_flat()
+    assert "offer only after step 2 succeeds" not in rc
+    assert "stop and ask only if `definition_of_done.status == \"failed\"`" not in rc
+    assert "step 2.5 — second compiler (automatic whenever" in rc
+    assert "never pause to ask whether to run the second compiler" in rc
+    assert "do not halt before step 2.5" in rc
+    # Verify resources/second-compiler.md and scripts/migrate_estate.py agree (no conflicting GO ask).
+    sc_doc = _flat(os.path.normpath(os.path.join(_HERE, "..", "resources", "second-compiler.md")))
+    assert "runs automatically immediately after step 2" in sc_doc
+    assert "do not pause to ask the user for a separate `go`" in sc_doc
+    me_src = _flat(os.path.normpath(os.path.join(_HERE, "..", "scripts", "migrate_estate.py")))
+    assert "run the second-compiler pass automatically (no separate go prompt)" in me_src
+    assert "offer the second-compiler pass" not in me_src
+
+
 
 

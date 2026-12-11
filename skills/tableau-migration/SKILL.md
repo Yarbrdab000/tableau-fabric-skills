@@ -43,12 +43,15 @@ after the "Run contract ends" marker further down.
    ```
    Do not run `migrate_estate.py` until the user confirms (`yes` / `GO` / `run it`). Do **not** ask
    for Tableau auth, Key Vault, Fabric workspace, or conflict policies before running.
-3. **Once confirmed = build locally immediately.**
+3. **Once confirmed = build locally + auto-run the second compiler immediately.**
    Pin `$SKILL` (verified once with `Test-Path`), mint a fresh `$RUN` via `new_run.py`, copy the
-   exact attached/provided file(s) into `.\in`, run **STEP 1.5 (scan)** and **STEP 2 (build)**,
-   hand the user the **exact absolute `.pbip` path** verbatim, and only **after** the local build
-   succeeds offer follow-ups (second compiler if calcs stubbed, dashboard audit if visuals warned,
-   and *"Do you want to upload this to Microsoft Fabric?"*).
+   exact attached/provided file(s) into `.\in`, run **STEP 1.5 (scan)** and **STEP 2 (build)**.
+   Whenever `report.json` → `summary.needs_review_total > 0`, run **STEP 2.5 (the offline second
+   compiler)** **automatically right after STEP 2 without pausing to ask for `GO`** — even if one
+   or more workbooks reported `definition_of_done.status == "failed"`. Only after STEP 2.5 finishes,
+   hand back every exact absolute `.pbip` path verbatim, report any failed workbook/remaining honest
+   stubs, and offer the optional follow-ups (dashboard audit if visuals warned, and *"Do you want to
+   upload this to Microsoft Fabric?"*).
 4. **A workbook input's rebuilt report is a REQUIRED output.** For a `.twb`/`.twbx` source, an openable,
    model-bound `.pbip` report ships alongside the semantic model; the run's definition-of-done ledger
    (`report.json` → `definition_of_done` + a `summary.md` banner) **fails loud** if one is missing.
@@ -156,9 +159,34 @@ py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out
 - **Standalone-datasource run** → expect one `*.SemanticModel` in `.\out\semantic_models` per
   datasource and `summary.datasources_migrated > 0`.
 
-**STOP and ask only if** `definition_of_done.status == "failed"`, a scoped standalone datasource is
-missing/errored, or a workbook report is unbound. Otherwise skim `.\out\summary.md` for WARN
-follow-ups and hand back the output.
+**If `definition_of_done.status == "failed"`, a scoped standalone datasource is missing/errored, or a
+workbook report is unbound:** record the failing workbook(s) and exact reason verbatim (never
+self-edit or silently hide them), **do NOT halt before STEP 2.5** — still run the automatic second
+compiler below whenever `summary.needs_review_total > 0`, then report the failure alongside every
+openable `.pbip` path and the optional post-build follow-ups.
+
+**STEP 2.5 — second compiler (AUTOMATIC whenever `report.json` → `summary.needs_review_total > 0` — do NOT ask for `GO`)**
+
+If `summary.needs_review_total == 0`, skip straight to reporting results. Whenever
+`summary.needs_review_total > 0`, **run the offline second compiler immediately** (the user already
+authorized the migration at Turn 2 — **never pause to ask whether to run the second compiler**,
+**never let a failed workbook `definition_of_done.status == "failed"` skip it**, and
+**NEVER ask for or block on Tableau VDS, Fabric, or a local Power BI DAX runtime**, even on a
+`.twbx`):
+
+1. Read root stubs (`blocked_by == []`) from `.\out\repair-queue.json` (or `report.json` →
+   `translation_handoff.requests` / `model_translation_handoff.requests`).
+2. Author faithful DAX for each translatable root stub, gate each offline with
+   `translation_router.check_candidate_dax` + `reference_gate.check_candidate_references`, and write
+   `.\approved_dax.json` (`{"Calc Name": "<DAX>", ...}`).
+3. Land immediately via:
+   ```powershell
+   py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --author .\approved_dax.json
+   ```
+   (or `--approved-dax .\approved_dax.json`). `--author` cascades dependents and runs the offline
+   veto-only CSV `reconciliation_oracle.py` automatically. Anything with no faithful DAX form stays
+   an honest inert stub with its original `TableauFormula` preserved. See
+   [second-compiler.md](resources/second-compiler.md).
 
 > **Hand the user the absolute path — don't make them ask.** Read `report.json` →
 > `openable_outputs[].pbip` (also printed to stdout and at the top of `.\out\summary.md`) and give
@@ -168,27 +196,18 @@ follow-ups and hand back the output.
 > shorten the output root or pass `--physical-names` (see
 > [short physical names](resources/migration-report.md#short-physical-names)).
 
-**Post-build follow-ups (offer ONLY after STEP 2 succeeds — never up front):**
+**Post-build follow-ups (offer after STEP 2 / STEP 2.5 finishes — never up front):**
 
-1. **Second compiler (only if `report.json` → `summary.needs_review_total > 0`):** list the stubbed
-   calc names and ask whether to run the LLM-assisted second-compiler pass (`GO` or skip). **When
-   the user replies `GO`, run it immediately 100% offline — NEVER ask for or block on Tableau VDS,
-   Fabric, or a local Power BI DAX runtime (even on a `.twbx`):** author faithful DAX for root stubs
-   (`blocked_by == []`), gate each with `check_candidate_dax` + `reference_gate`, write
-   `.\approved_dax.json`, and land via
-   `py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --author .\approved_dax.json` (or
-   `--approved-dax .\approved_dax.json`). See *Post-Migration* step 3 /
-   [second-compiler.md](resources/second-compiler.md).
-2. **Dashboard audit (only if `summary.visuals_warned > 0`):** list warned visual count/names and
+1. **Dashboard audit (only if `summary.visuals_warned > 0`):** list warned visual count/names and
    offer the Tier-3 dashboard audit (`GO` or skip) per
    [dashboard-audit.md](resources/dashboard-audit.md).
-3. **Upload to Microsoft Fabric? (optional follow-up):** ask:
+2. **Upload to Microsoft Fabric? (optional follow-up):** ask:
    > *"Do you want to upload this to Microsoft Fabric?"*
    If the user says yes, open
    [`resources/live-tableau-and-fabric.md`](resources/live-tableau-and-fabric.md) — ask only then for
    the target Fabric workspace and conflict policy, deploy via `deploy_to_fabric.py`, and queue
    post-bind value reconciliation (`validation-reconciliation.md`).
-4. **Live Tableau pull or reference images (only if requested):** if the user asks to pull directly
+3. **Live Tableau pull or reference images (only if requested):** if the user asks to pull directly
    from Tableau Server/Cloud or capture original Tableau reference images (`reference_images.py`),
    open [`resources/live-tableau-and-fabric.md`](resources/live-tableau-and-fabric.md).
 
@@ -744,8 +763,7 @@ below), and `project_name=` to name the project after the source asset. See
 
 1. **Deploy** with the bundled `scripts/deploy_to_fabric.py` (self-contained Fabric REST), or **deploy & manage** with `semantic-model-authoring` when available (best-practice analysis, refresh, edits).
 2. **Query & explore** with `semantic-model-consumption` and `fabriciq` (natural-language analysis over the migrated model).
-3. **Offer the second compiler on every stubbed calc — an explicit, user-gated opt-in.** _Guard first: this step applies **only** when `report["summary"]["needs_review_total"] > 0`. If it is `0`, nothing is stubbed — there is nothing to offer; move on without re-reading the report._ When the deterministic pass leaves any calc stubbed (`report["summary"]["needs_review_total"] > 0`, also in `summary.md`'s **Next step** section and each `report["datasources"][n]["translation_handoff"]`), **present the stubbed calcs and ask the user whether to run the LLM-assisted second compiler — do not proceed on your own.** You must always *offer* it when there are stubs (never silently ship as if nothing can be done), but you *run* it **only** on an explicit yes/`GO`. If the user declines, the deterministic result ships as-is and every stub keeps its preserved `TableauFormula` — a complete, honest outcome (a stubbed calc is not a failed migration). **Once the user replies `GO`, run the full pass offline and auto-land every gate-passing candidate (no per-calc approval, and NEVER require Tableau VDS, Fabric, or a local Power BI DAX runtime):** work the Tier-1 loop per [second-compiler.md](resources/second-compiler.md): author the leanest *faithful* candidate DAX → `check_candidate_dax` (syntactic gate) + `reference_gate` → write `approved_dax.json` → **land automatically via `--author approved_dax.json` (or `--approved-dax approved_dax.json`)**, which also runs the offline veto-only CSV `reconciliation_oracle.py` when CSVs exist (`PASS` and `INCONCLUSIVE` both land; only proven `FAIL` is rejected). Live Fabric `ExecuteQuery` vs Tableau VDS reconciliation is an optional post-deploy STEP 4 check — **never refuse to run or land the second compiler because VDS or a live DAX runtime isn't connected.** **You ARE the second compiler — there is no script that authors the DAX for you; you write it, the offline gates validate it, and `--author` / `--approved-dax` (estate CLI) or `approved_calc_dax=` (in-process) lands it.** See [second-compiler.md](resources/second-compiler.md) §"Run this now" and §"The estate-CLI loop, exactly" for the verbatim author→gate→`approved_dax.json`→re-run sequence and the exact JSON shape.
-   > _Ask, then run only on `GO` (do not proceed unprompted):_ "N of M calculations translated deterministically; K need review: `<Calc A>`, `<Calc B>`, … — run the LLM-assisted second compiler to attempt these? Reply `GO` to run it, or skip to ship the deterministic result as-is."
+3. **Run the second compiler automatically on every stubbed calc — immediately after STEP 2 (no separate `GO` prompt).** _Guard first: this step applies **only** when `report["summary"]["needs_review_total"] > 0`. If it is `0`, nothing is stubbed — skip without re-reading the report._ Whenever the deterministic pass leaves any calc stubbed (`report["summary"]["needs_review_total"] > 0`, also in `repair-queue.json`, `summary.md`'s **Next step** section, and each `translation_handoff` / `model_translation_handoff`), **run the full second-compiler pass immediately and 100% offline — do NOT pause to ask the user for `GO`, and NEVER require Tableau VDS, Fabric, or a local Power BI DAX runtime:** work the Tier-1 loop per [second-compiler.md](resources/second-compiler.md): author the leanest *faithful* candidate DAX for root stubs (`blocked_by == []`) → `check_candidate_dax` (syntactic gate) + `reference_gate` → write `approved_dax.json` → **land automatically via `--author approved_dax.json` (or `--approved-dax approved_dax.json`)**, which also runs the offline veto-only CSV `reconciliation_oracle.py` when CSVs exist (`PASS` and `INCONCLUSIVE` both land; only proven `FAIL` is rejected). Anything with no faithful DAX form stays an honest inert stub (original `TableauFormula` preserved). Live Fabric `ExecuteQuery` vs Tableau VDS reconciliation is an optional post-deploy STEP 4 check — **never refuse to run or land the second compiler because VDS or a live DAX runtime isn't connected.** **You ARE the second compiler — there is no script that authors the DAX for you; you write it, the offline gates validate it, and `--author` / `--approved-dax` (estate CLI) or `approved_calc_dax=` (in-process) lands it.** See [second-compiler.md](resources/second-compiler.md) §"Run this now" and §"The estate-CLI loop, exactly" for the verbatim author→gate→`approved_dax.json`→re-run sequence and the exact JSON shape.
    > **Author ROOTS first, and read `blocked_by` before you read `fallback_reason`.** A calc that fell back only because a calc it *references* is unmigrated reports the **dependency's** error as its own — so its `fallback_reason` describes a different calc, and authoring against it means solving a problem that calc does not have. Each entry carries `blocked_by` (the referenced calcs that are themselves needs-review); work only the entries whose `blocked_by` is empty, then re-run — the native `measure_refs` cascade usually clears the dependents for free, so `needs_review_total` drops by **more** than the count you landed. Note also that `category_guidance` / `fields` / `formula` ship on `translation_handoff.requests` only, **not** on the concise `needs_review` list. See [second-compiler.md](resources/second-compiler.md) §"Two ways this manifest will mislead you".
 4. **Open the rebuilt reports (preview)** — each workbook with a rebuildable embedded datasource already ships as an openable `pbip/<Workbook>/<Workbook>.pbip` (Tier-1 *structure* — chart type, exact field bindings, layout, slicers — bound to the model). Open it in Power BI Desktop to review the rebuilt pages; check the per-workbook `viz_fidelity` for any `warned` visuals and apply visual *formatting* (colors, fonts, legends) by hand for now — that styling layer is a later pass.
 5. **Offer the dashboard audit (Tier 3) on every warned visual — an explicit, user-gated opt-in, the same procedure as the second compiler.** _Guard first: this step applies **only** when the deterministic viz rebuild flagged something — a workbook with a `viz_fidelity` entry whose `status == "warned"`, or a per-workbook remediation worklist with `summary.visuals_flagged > 0` (equivalently the audit bundle's `summary.needs_attention > 0`). If nothing is warned/flagged, there is nothing to adjudicate; move on._ When there are warned visuals, **present them and ask whether to run the LLM-assisted dashboard audit — do not proceed on your own.** Always *offer* when visuals are warned; *run* it **only** on an explicit `GO`. If the user declines, the deterministic rebuilt reports ship as-is (every faithfully-bound visual intact) — a complete, honest outcome. **Once the user replies `GO`, run the full pass and auto-keep every gate-validated improvement (no per-visual approval):** work the Tier-3 loop per [dashboard-audit.md](resources/dashboard-audit.md): build the per-visual audit bundle (`audit_tier.build_dashboard_audit`, or `twb_to_pbir --audit`) → adjudicate each warned visual (choose a chart type **only** from that visual's listed `alternatives`; never drop, add, or re-role a field) → **run every proposal through `land_dashboard_audit`, which monotonic-gates each visual and keeps the assisted rebuild only when it regresses nothing** (match-or-beat). **You ARE the dashboard-audit compiler — there is no script that redesigns the visual for you; you adjudicate, the monotonic gate validates.** (The first-class on-disk `--approved-viz` re-emit seam — the viz twin of `--approved-dax` — lands in a later version; today the gate-validated result is produced in-process and the deterministic PBIR is the shipped baseline.) The vision/image oracle (next step) is the evidence this adjudication draws on.

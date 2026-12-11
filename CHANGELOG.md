@@ -14,6 +14,16 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Changed
 
+- **`tableau-migration` (skill `2.435.0` -> `2.436.0`): run the offline second compiler automatically immediately after STEP 2 whenever stubbed calculations exist (no separate `GO` prompt).**
+  Promoted the second compiler to automatic **STEP 2.5** across `SKILL.md`,
+  `resources/second-compiler.md`, `resources/migration-orchestrator.md`, and `scripts/migrate_estate.py`
+  (`_pending_gates`, `summary.md`, and CLI `Next step:` output). Whenever STEP 2 finishes with
+  `summary.needs_review_total > 0`, the agent now authors root stubs, validates them offline
+  (`check_candidate_dax` + `reference_gate`), and lands them via `--author approved_dax.json`
+  immediately without pausing to ask for a separate `GO` — and without letting a failed
+  `definition_of_done` gate on one workbook in a batch skip the pass. Added
+  `test_second_compiler_runs_automatically_after_step2_without_asking_go`.
+
 - **`tableau-migration` (skill `2.434.0` -> `2.435.0`): simplify the opening runbook to a local-first two-turn intake flow with opt-in Fabric upload follow-up.**
   Replaced the upfront D1–D7 menu and PAT/Key Vault prompts in `SKILL.md`'s Run Contract with a
   two-turn local-first intake: Turn 1 asks in plain chat (never `ask_user`, which blocks file

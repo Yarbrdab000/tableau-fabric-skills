@@ -8683,12 +8683,14 @@ def _pending_gates(summary):
             # on needs_review[] instead gets the right names with no formula, fields or target table
             # -- enough to report every stub while repairing none.
             "work_order": "repair-queue.json",
-            "offer": (f"OFFER the LLM-assisted second compiler for {needs_review} stubbed "
-                      "calculation(s) before declaring the migration done -- present them and run "
-                      "only on an explicit GO. The per-calc work order (formula, resolved fields, "
-                      "target table, category) is repair-queue.json. If declined, the deterministic "
-                      "result ships as-is (each stub keeps its preserved TableauFormula and a "
-                      "TranslationStubReason annotation naming why it stubbed)."),
+            "offer": (f"RUN the LLM-assisted second compiler automatically for {needs_review} stubbed "
+                      "calculation(s) immediately after STEP 2 -- do NOT pause to ask the user for "
+                      "GO. The per-calc work order (formula, resolved fields, target table, "
+                      "category) is repair-queue.json. Author faithful DAX for root stubs "
+                      "(blocked_by == []), validate offline, and land with --author "
+                      "approved_dax.json (or --approved-dax approved_dax.json). Any calc with no "
+                      "faithful DAX form stays an honest inert stub (keeping its preserved "
+                      "TableauFormula and TranslationStubReason annotation)."),
         })
     warned = summary.get("visuals_warned", 0) or 0
     if warned > 0:
@@ -8978,17 +8980,16 @@ def _render_summary_md(report):
     if review:
         lines += [
             "",
-            "## Next step — second compiler (optional; offer to run)",
+            "## Next step — second compiler (runs automatically after STEP 2)",
             "",
             f"{len(review)} calculation(s) fell back to inert stubs (the original Tableau formula is "
-            "preserved). The second compiler is an **opt-in** stage: offer it to the user, then run it "
-            "only on an explicit GO. If they decline, this deterministic result ships as-is. Once "
-            "authorized: author faithful candidate DAX for root stubs (`blocked_by == []`), validate "
-            "offline with `check_candidate_dax` + `reference_gate`, and land immediately via "
-            "`--author approved_dax.json` / `--approved-dax approved_dax.json` (`approved_calc_dax` "
-            "in-process) -- **no Tableau VDS, Fabric deploy, or live DAX runtime is required to "
-            "land** (offline CSV oracle is veto-only on proven `FAIL`; live VDS reconciliation is an "
-            "optional post-deploy STEP 4 check). "
+            "preserved). Run the second compiler **automatically** right after STEP 2 (do NOT pause "
+            "to ask the user for GO): author faithful candidate DAX for root stubs "
+            "(`blocked_by == []`), validate offline with `check_candidate_dax` + `reference_gate`, "
+            "and land immediately via `--author approved_dax.json` / `--approved-dax "
+            "approved_dax.json` (`approved_calc_dax` in-process) -- **no Tableau VDS, Fabric deploy, "
+            "or live DAX runtime is required to land** (offline CSV oracle is veto-only on proven "
+            "`FAIL`; live VDS reconciliation is an optional post-deploy STEP 4 check). "
             "Anything with no faithful DAX form stays an inert stub. See "
             "[second-compiler.md](resources/second-compiler.md).",
             "",
@@ -9523,10 +9524,10 @@ def main(argv=None):
     for name, notice in path_notices:
         print(f"[WARN] {name}: {notice['message']}")
     if s.get("needs_review_total"):
-        print(f"Next step: OFFER the second-compiler pass -- {s['needs_review_total']} calculation(s) "
-              f"stubbed -> present them to the user and run the second compiler only on an explicit GO "
-              f"(see summary.md 'Next step'); if declined, this deterministic result ships as-is. Land "
-              f"any validated results by re-running with --approved-dax <file.json>.")
+        print(f"Next step: RUN the second-compiler pass automatically (no separate GO prompt) -- "
+              f"{s['needs_review_total']} calculation(s) stubbed -> read repair-queue.json, author "
+              f"faithful DAX for root stubs, validate offline, and land by re-running with "
+              f"--author approved_dax.json (or --approved-dax approved_dax.json).")
     if s.get("visuals_warned"):
         print(f"Next step: OFFER the Tier-3 dashboard audit -- {s['visuals_warned']} visual(s) warned "
               f"-> present them to the user and run the audit only on an explicit GO (see summary.md "

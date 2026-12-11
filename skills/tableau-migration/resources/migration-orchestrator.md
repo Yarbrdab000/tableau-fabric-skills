@@ -114,17 +114,15 @@ A non-`None` `dax` is a real translation; `None` means the formula is outside th
 emitted as an inert `= 0` stub. **Always** attach the original formula as a `TableauFormula` annotation.
 See `calc-to-dax.md`.
 
-**Then offer the second compiler — an explicit, user-gated opt-in.** The deterministic pass above is
-Tier 0; the moment it leaves any calc as a stub (`needs_review_total > 0`), **present the stubbed calcs
-and ask the user whether to run the LLM-assisted second compiler (Tier 1)** — always offer it when a stub
-remains, but run it **only** on an explicit `GO`. If the user declines, the deterministic result ships
-as-is with every stub's `TableauFormula` preserved. Once the user says `GO`, run the pass offline in full:
-for each root stubbed calc (`blocked_by == []`), read its categorized handoff request, author the leanest
-faithful candidate DAX, **validate** it offline (`check_candidate_dax` + `reference_gate`, plus automatic
-veto-only CSV `reconciliation_oracle.py` under `--author`), and **land every gate-passing candidate
-automatically via `--author` / `--approved-dax` / `approved_calc_dax`** (no per-calc approval, and
-**never** block on Tableau VDS, Fabric, or a local DAX runtime). Live VDS reconciliation is an optional
-post-deploy STEP 4 check. Full playbook: `second-compiler.md`.
+**Then run the second compiler automatically (no separate `GO` prompt).** The deterministic pass above
+is Tier 0; whenever it leaves any calc as a stub (`needs_review_total > 0`), **run the LLM-assisted
+second compiler (Tier 1) immediately offline**: for each root stubbed calc (`blocked_by == []`), read
+its categorized handoff request, author the leanest faithful candidate DAX, **validate** it offline
+(`check_candidate_dax` + `reference_gate`, plus automatic veto-only CSV `reconciliation_oracle.py`
+under `--author`), and **land every gate-passing candidate automatically via `--author` /
+`--approved-dax` / `approved_calc_dax`** (no per-calc approval, and **never** block on Tableau VDS,
+Fabric, or a local DAX runtime). Anything with no faithful DAX form stays an honest inert stub. Live
+VDS reconciliation is an optional post-deploy STEP 4 check. Full playbook: `second-compiler.md`.
 
 ## Phase 5 — Connection → M partition + bind
 
