@@ -30,26 +30,29 @@ def _flat(path):
 
 
 # --------------------------------------------------------------- (a) the six non-negotiable gates
-def test_gate1_first_turn_is_the_decision_menu_no_tool_call():
+def test_gate1_first_turn_is_one_plain_text_d1_to_d7_menu_no_tool_call():
     flat = _flat(_SKILL)
-    # First turn MUST be the Decision Menu, verbatim, with no tool/shell/file action that turn.
-    # (Substring starts after the emphasized "no" so markdown ``**no**`` doesn't break the match.)
-    assert "first turn = the decision menu, verbatim" in flat
-    assert "tool call, shell command, or file read in that turn" in flat
+    # First turn prints ONE plain-text D1-D7 menu in chat — no tool/shell/file action and NO
+    # interactive `ask_user` modal form popups.
+    assert "first turn = one plain-text d1–d7 decision menu in chat" in flat
+    assert "tool call, shell command, file read, or interactive `ask_user` modal form" in flat
 
 
-def test_gate2_no_defaults_inferred_stop_and_ask():
+def test_gate2_never_forces_na_answers_or_guesses_applicable_ones():
     flat = _flat(_SKILL)
-    assert "no defaults inferred, no question skipped" in flat
-    # A blank/ambiguous answer stops and asks — never a guess.
+    assert "never force n/a answers" in flat
     assert "stop and ask" in flat and "never guess" in flat
+    # Local files (D1=B) must NEVER require D5 (Tableau Auth) or D6 (Key Vault / credential access).
+    assert "never require or re-ask d5 or d6 for `d1 = b`" in flat
+    # Local-only outputs (D3=C) skip D4 (Fabric workspace conflicts).
+    assert "ignore/skip it for `d3 = c`" in flat
 
 
-def test_gate3_go_gates_the_external_steps():
+def test_gate3_answers_received_runs_immediately_without_extra_go_bounce():
     flat = _flat(_SKILL)
-    # `GO` gates STEP 1+; local setup (pinning vars) is allowed before GO, external work is not.
-    assert "`go` gates step 1+ only" in flat
-    assert "until the confirmation ledger" in flat and "replies `go`" in flat
+    # Once the user replies to D1-D7 (plus live creds when needed), run directly without an extra GO turn.
+    assert "answers received = run immediately" in flat
+    assert "proceed directly into local setup" in flat
 
 
 def test_gate4_workbook_report_is_a_required_output():
@@ -78,16 +81,16 @@ def test_gate6_never_search_the_filesystem_for_the_input():
 
 
 # ---------------------------------------------------------------- (b) the Phase 0A Decision Menu
-def test_phase0a_decision_menu_present_verbatim():
+def test_phase0a_decision_menu_is_plain_text_and_never_uses_ask_user_forms():
     flat = _flat(_SKILL)
     assert "phase 0a" in flat and "decision menu" in flat
-    # It is to be presented VERBATIM (the anchor that keeps the opening identical run-to-run).
-    assert "present verbatim" in flat
+    assert "never use `ask_user` interactive forms" in flat
+    # Phase 0B credentials form is explicitly skipped for local-only runs.
+    assert "skip the credentials form and `migration.vars.local.ps1`" in flat
 
 
-def test_decision_menu_has_all_six_axes():
+def test_decision_menu_has_all_seven_axes_with_explicit_skip_markers():
     flat = _flat(_SKILL)
-    # The six decisions the agent must collect before anything runs.
     for axis in (
         "d1 — source",
         "d2 — scope",
@@ -95,8 +98,11 @@ def test_decision_menu_has_all_six_axes():
         "d4 — conflicts",
         "d5 — auth",
         "d6 — credential access",
+        "d7 — reference images",
     ):
         assert axis in flat, f"Decision Menu is missing the {axis!r} axis"
+    assert "skip if d3=c" in flat
+    assert "skip if d1=b" in flat
 
 
 def test_decision_menu_pins_the_load_bearing_defaults():
@@ -104,14 +110,15 @@ def test_decision_menu_pins_the_load_bearing_defaults():
     # PAT is the default/recommended auth; conflicts default to stop-and-ask (C); D6=A is Key Vault.
     assert "pat" in flat and "default, recommended" in flat
     assert "[default c]" in flat
-    # The reply example keeps the menu answerable in one line.
+    # Both local and live one-line reply examples are present.
+    assert "d1=b, d2=all, d3=c, d7=s" in flat
     assert "d1=a, d2=all" in flat
 
 
-# ----------------------------------------------------------------- (c) the Phase 0C run gate (ledger)
-def test_phase0c_ledger_gates_the_run_on_go():
+# ----------------------------------------------------------------- (c) the Phase 0C run summary
+def test_phase0c_run_summary_runs_immediately_and_omits_na_fields():
     flat = _flat(_SKILL)
-    assert "phase 0c" in flat and "confirmation ledger" in flat
-    # The ledger is echoed, then the run waits for GO — nothing external happens before it.
-    assert "ledger — confirm, then reply go" in flat
-    assert "run nothing until the user replies `go`" in flat
+    assert "phase 0c" in flat and "run summary" in flat
+    assert "start step 1→3 immediately" in flat
+    assert "(omit if d1=b)" in flat
+    assert "(omit if d3=c)" in flat

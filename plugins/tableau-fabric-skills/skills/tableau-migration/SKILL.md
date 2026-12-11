@@ -30,14 +30,23 @@ do not improvise flags or infer answers. The detailed reference body begins afte
 
 ### GATE RULES (non-negotiable)
 
-1. **First turn = the Decision Menu, verbatim.** On invocation your FIRST message MUST be the
-   Phase 0A Decision Menu below — issue **no** tool call, shell command, or file read in that turn.
-2. **No defaults inferred, no question skipped.** Every decision (D1–D5) and every credential comes
-   from the user. A blank or ambiguous answer = **STOP and ASK**, never guess.
-3. **`GO` gates STEP 1+ only.** Pinning `$SKILL` / `$RUN` and writing + dot-sourcing
-   `migration.vars.local.ps1` is **local setup** — it reaches nothing external and spends nothing, so
-   do it *before* `GO`. Run no STEP 1/2/3 script (anything that touches Tableau, Fabric, or writes the
-   bundle) until the Confirmation Ledger (Phase 0C) is filled and the user replies `GO`.
+1. **First turn = ONE plain-text D1–D7 Decision Menu in chat — no tool calls and NO `ask_user` popups.**
+   On invocation, print the Phase 0A D1–D7 menu below as **plain chat text** — issue **no** tool
+   call, shell command, file read, or interactive `ask_user` modal form in that turn. The user
+   replies once in freeform text.
+2. **Never force N/A answers; never guess applicable ones.**
+   - **D4 (Fabric conflicts)** applies **only if `D3 = A` or `D3 = B`** — ignore/skip it for `D3 = C` (local only).
+   - **D5 (Tableau Auth)** and **D6 (Key Vault / credential access)** apply **only if `D1 = A`** —
+     **NEVER require or re-ask D5 or D6 for `D1 = B` (local files)**, and skip Phase 0B credentials
+     completely for local-only runs (`D1 = B, D3 = C`).
+   - **D7 (Reference images)** is optional — if omitted, treat it as `S` (skip).
+   - Only **STOP and ASK** (in plain text) if an *applicable* choice or required live credential is
+     missing or ambiguous — never guess credentials or a Fabric workspace.
+3. **Answers received = run immediately (no extra `GO` round-trip).** Once the user supplies their
+   D1–D7 choices (and any required Phase 0B live Tableau/Fabric details when `D1 = A` or `D3 != C`),
+   echo the short Run Summary (Phase 0C, omitting N/A lines) and **proceed directly into local setup
+   + STEP 1→3**. Do not pause for a second confirmation prompt unless an applicable required value
+   is still missing.
 4. **A workbook input's rebuilt report is a REQUIRED output.** For a `.twb`/`.twbx` source, an openable,
    model-bound `.pbip` report ships alongside the semantic model; the run's definition-of-done ledger
    (`report.json` → `definition_of_done` + a `summary.md` banner) **fails loud** if one is missing.
@@ -67,52 +76,43 @@ do not improvise flags or infer answers. The detailed reference body begins afte
    A failed read means the path is wrong or the step didn't run: re-derive it from `$RUN`/`$SKILL`, never
    broaden a search.
 
-### Phase 0A — Decision Menu (present verbatim; defaults marked)
+### Phase 0A — Decision Menu (print once as plain chat text — NEVER use `ask_user` interactive forms)
+
+Present this single menu as **plain text** in your first reply (do not wrap it in an `ask_user`
+popup or split it into multiple interactive prompts). The user answers once and you run:
 
 ```
-Before I migrate anything, confirm these choices (e.g. reply "D1=A, D2=all, D3=A, D4=C, D5=A, D6=A"):
+Before I migrate anything, reply with your choices (e.g. "D1=B, D2=all, D3=C, D7=S" for a local run, or "D1=A, D2=all, D3=A, D4=C, D5=A, D6=A, D7=S" for a live pull):
 
 D1 — SOURCE
    A) Live pull from Tableau Server/Cloud   (datasources and/or workbooks; needs Tableau creds)
    B) Local files I already have            (.tds/.tdsx datasources or .twb/.twbx workbooks)
 
-D2 — SCOPE   (name datasources, workbooks, or both)
-   all)      migrate every datasource / workbook found in .\in
+D2 — SCOPE   (datasources, workbooks, or both)
+   all)      migrate every attached / staged file
    <names>)  a subset — list the datasource or workbook names
 
-D3 — OUTPUTS  (forces both-vs-one)
-   A) Fabric + local bundle   (deploy AND keep the TMDL on disk)
+D3 — OUTPUTS
+   A) Fabric + local bundle   (deploy AND keep the TMDL/.pbip on disk)
    B) Fabric only             (deploy, don't keep local)
    C) Local only              (build the bundle, do NOT deploy)
 
-D4 — CONFLICTS (a model of the same name already exists in the workspace)
+D4 — CONFLICTS  (Fabric deploy only: D3=A or D3=B — skip if D3=C)
    A) overwrite      B) skip      C) stop and ask   [default C]
 
-D5 — AUTH  (forces the auth choice)
+D5 — AUTH  (live pull only: D1=A — skip if D1=B)
    A) PAT                       (default, recommended)
    B) Connected App JWT (Direct Trust)
 
-D6 — CREDENTIAL ACCESS  (only if D1=A; how I obtain the PAT / Connected-App secret)
-   A) Azure Key Vault           (default — I read it into TABLEAU_PAT_VALUE at run time)
-   B) Local secret file/keyring (no Key Vault — I read it from a git-ignored .env or OS keyring; no prompt, works when I'm driving the run)
-   C) Interactive terminal      (no Key Vault — you type it into a hidden prompt; a real human-attended terminal ONLY)
-```
+D6 — CREDENTIAL ACCESS  (live pull only: D1=A — skip if D1=B)
+   A) Azure Key Vault           (default — read into TABLEAU_PAT_VALUE at run time)
+   B) Local secret file/keyring (no Key Vault — git-ignored .env or OS keyring)
+   C) Interactive terminal      (hidden prompt; human-attended terminal only)
 
-**Then ask D7 — one follow-up question whose options depend on D1.** Present ONLY the branch that
-applies; never show the live options for a local run or vice-versa.
-
-```
-D7 — REFERENCE IMAGES  (optional — a picture of each ORIGINAL Tableau dashboard, for visual checking)
-   when D1=A (live pull):
-      A) Pull them over the Tableau REST API      [default — no extra work for you]
-      S) Skip — migrate without a visual reference
-
-   when D1=B (local files):
-      A) I'll provide an export   (a Print-to-PDF "Entire Workbook", or a PowerPoint export — from
-                                   Tableau Desktop or from the Cloud/Server web UI)
-      B) Capture them here        (I drive your Tableau Desktop: ~20s per workbook, and it takes the
-                                   foreground for about 1.5s. Needs Tableau Desktop installed.)
-      S) Skip — migrate without a visual reference
+D7 — REFERENCE IMAGES  (optional — default S = skip)
+   S) Skip — migrate without a visual reference   [default]
+   A) Live (D1=A): pull over Tableau REST API  |  Local (D1=B): I'll provide a PDF/PPTX export
+   B) Local (D1=B) only: capture from local Tableau Desktop (~20s, takes foreground ~1.5s)
 ```
 
 > **D7 is OPTIONAL and NEVER blocks the migration.** `S` is always available and is accepted *at any
@@ -151,15 +151,20 @@ D7 — REFERENCE IMAGES  (optional — a picture of each ORIGINAL Tableau dashbo
 > rather than an automatic co-migrate. Handle that deliberately at deploy (STEP 3, which flags
 > duplicate models); do **not** apply the local "always migrate first" rule to a Fabric deploy.
 
-### Phase 0B — Credentials form (simple 2-file pattern)
+### Phase 0B — Credentials form (ONLY when D1=A live pull OR D3≠C Fabric deploy)
 
-**Ask D6 first (only when D1=A): "How would you like me to access the Tableau credentials —
-(A) Azure Key Vault, (B) a git-ignored local secret file / OS keyring, or (C) an interactive hidden
-terminal prompt?"** Never accept a secret pasted into chat under any choice. **When I am driving the
-run non-interactively, choose A or B — a hidden terminal prompt (C) opens in a background process you
-cannot see or answer, so it will hang the run.**
+> **Local-only runs (`D1=B` and `D3=C`):** **SKIP the credentials form and `migration.vars.local.ps1`
+> completely.** No Tableau auth, no Key Vault, no Fabric workspace, and no `az` subscription are
+> needed — just pin `$SKILL` and mint `$RUN` below, then show the short Phase 0C ledger.
 
-Collect the values below, then write them into a **git-ignored** local vars file — never paste the
+**When `D1=A` (live Tableau pull), confirm D6 first:** "How would you like me to access the Tableau
+credentials — (A) Azure Key Vault, (B) a git-ignored local secret file / OS keyring, or (C) an
+interactive hidden terminal prompt?" Never accept a secret pasted into chat under any choice. **When
+I am driving the run non-interactively, choose A or B — a hidden terminal prompt (C) opens in a
+background process you cannot see or answer, so it will hang the run.**
+
+Collect only the values that apply (`SITE_URL`/`SITE_NAME`/auth only if `D1=A`; `FABRIC_WORKSPACE`
+only if `D3≠C`), then write them into a **git-ignored** local vars file — never paste the
 PAT/Connected-App secret into chat.
 
 | Variable | Meaning |
@@ -255,24 +260,24 @@ the **real** values and is git-ignored — never commit or mirror it.
 > (`scripts/credential_resolver.py`) the CLI wires end-to-end: explicit flag → `TABLEAU_PAT_VALUE` env
 > var → git-ignored `.env` (`--env-file`) → OS keyring (`--keyring-service`) → masked prompt.
 
-### Phase 0C — Confirmation Ledger (the run gate)
+### Phase 0C — Run Summary (echo resolved choices, then run immediately)
 
-Echo the resolved choices + resources back, then wait for `GO`:
+Once the user replies with their D1–D7 choices (and any needed Phase 0B live Tableau/Fabric details),
+echo the short resolved summary below (omitting N/A lines) and **start STEP 1→3 immediately** — do
+not add an extra confirmation bounce:
 
 ```
-LEDGER — confirm, then reply GO
+RUN SUMMARY
   work dir   : <$RUN>   (scripts run from here; skill at <$SKILL>)
   source     : <D1 A live / B local>   from <SITE_URL/SITE_NAME  or  .\in>
   scope      : <all | datasource and/or workbook names>
-  workbook ds: auto-detected at STEP 1.5 (scan) — never ask the user, never hand-classify (the engine reads the workbook itself)   (omit if no workbook. Embedded → consolidated automatically; published → its datasource is co-migrated FIRST so the report binds. The STEP 1.5 scan names any published datasource that isn't in scope yet and exits non-zero; fetch that name into `.\in` and re-scan until it exits 0 BEFORE STEP 2 — never build an empty workbook-only rebuild.)
+  workbook ds: auto-detected at STEP 1.5 (scan)   (omit if no workbook)
   outputs    : <D3 A both / B Fabric only / C local only>
-  conflicts  : <D4 overwrite | skip | stop>
-  auth       : <D5 PAT | Connected App JWT>   (D6 secret via <Key Vault KV_NAME/SECRET_NAME | .env/keyring file | interactive terminal prompt>)
-  ref images : <D7 A REST pull | A export you provide | B capture from Tableau Desktop | S skip>   (optional; never blocks the build)
+  conflicts  : <D4 overwrite | skip | stop>   (omit if D3=C)
+  auth       : <D5 PAT | Connected App JWT>   (D6 secret via <Key Vault KV_NAME/SECRET_NAME | .env/keyring file | interactive terminal prompt>)   (omit if D1=B)
+  ref images : <D7 S skip (default) | A REST pull / export | B capture>   (optional; never blocks the build)
   fabric ws  : <FABRIC_WORKSPACE>             (omit if D3=C)
 ```
-
-Run nothing until the user replies `GO`.
 
 ### The 3-step runbook (literal flags — do not alter)
 

@@ -14,6 +14,14 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.431.0` -> `2.432.0`): simplify Phase 0 to one plain-text D1–D7 menu and run immediately on reply (no `ask_user` popups, no Auth/Key Vault on local runs).**
+  Fold D1–D7 into one plain-text Decision Menu in `SKILL.md` (explicitly banning `ask_user`
+  interactive modal popups), mark D4 (`skip if D3=C`), D5/D6 (`skip if D1=B`), and D7 (`default S`)
+  cleanly so local migrations never force Tableau Auth, Key Vault, Fabric conflicts, or Phase 0B
+  `migration.vars.local.ps1`, and replace the extra `GO` confirmation bounce with a brief Phase 0C
+  Run Summary that starts STEP 1→3 immediately once the user answers. Update
+  `tests/test_runbook_infocollection_guard.py` accordingly.
+
 - **`tableau-migration` (skill `2.430.0` -> `2.431.0`): remove false VDS / live-DAX-runtime blocker on the second compiler and surface offline landing commands up front.**
   Rewrite the second-compiler validation contract across `resources/second-compiler.md`, `SKILL.md`,
   `resources/tier1-charter.md`, `resources/validation-reconciliation.md`,
