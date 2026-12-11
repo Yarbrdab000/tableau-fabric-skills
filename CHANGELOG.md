@@ -12,6 +12,18 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Changed
+
+- **`tableau-migration` (skill `2.434.0` -> `2.435.0`): simplify the opening runbook to a local-first two-turn intake flow with opt-in Fabric upload follow-up.**
+  Replaced the upfront D1–D7 menu and PAT/Key Vault prompts in `SKILL.md`'s Run Contract with a
+  two-turn local-first intake: Turn 1 asks in plain chat (never `ask_user`, which blocks file
+  drag-and-drop) to drop workbooks or paste file path(s); Turn 2 confirms receipt
+  (`Workbooks received (...). Run the migration?`) and runs locally once confirmed. Moved opt-in
+  Fabric upload (`deploy_to_fabric.py`), live Tableau Server/Cloud pulls (`fetch_tds.py`,
+  `estate_survey.py`, PAT/JWT/Key Vault), and optional reference images (`reference_images.py`) into
+  `resources/live-tableau-and-fabric.md` offered only after STEP 2 succeeds (or on explicit request),
+  and updated `tests/test_runbook_infocollection_guard.py` to lock the new front door.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.433.0` -> `2.434.0`): unblock `self-update` verification in installed-plugin layouts by skipping `_entry_bodies()` and `_skill_version()` when the source repo root is absent.**

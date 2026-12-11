@@ -15,51 +15,54 @@ description: >-
   "convert tableau calculation to dax", "tableau migration troubleshooting".
 ---
 
-> **AUTH MODEL — tableau-migration**
-> **PAT (default, recommended).** Connected App (Direct Trust) **JWT only if the user explicitly
-> selects D5=B.** Never silently switch auth modes or downgrade. The bundled scripts default to
-> `--auth pat`; JWT requires the Connected App client/secret to be supplied on purpose.
-
----
-
 ## ▶ RUN CONTRACT — read before doing anything
 
-This skill is a **gated, deterministic runbook**, not a freeform task. Follow the gates in order;
-do not improvise flags or infer answers. The detailed reference body begins after the
-"Run contract ends" marker further down.
+This skill is a **local-first, deterministic runbook**, not a freeform task. Follow the gates in
+order; do not improvise flags or ask unnecessary setup questions. The detailed reference body begins
+after the "Run contract ends" marker further down.
 
 ### GATE RULES (non-negotiable)
 
-1. **First turn = ONE plain-text D1–D7 Decision Menu in chat — no tool calls and NO `ask_user` popups.**
-   On invocation, print the Phase 0A D1–D7 menu below as **plain chat text** — issue **no** tool
-   call, shell command, file read, or interactive `ask_user` modal form in that turn. The user
-   replies once in freeform text.
-2. **Never force N/A answers; never guess applicable ones.**
-   - **D4 (Fabric conflicts)** applies **only if `D3 = A` or `D3 = B`** — ignore/skip it for `D3 = C` (local only).
-   - **D5 (Tableau Auth)** and **D6 (Key Vault / credential access)** apply **only if `D1 = A`** —
-     **NEVER require or re-ask D5 or D6 for `D1 = B` (local files)**, and skip Phase 0B credentials
-     completely for local-only runs (`D1 = B, D3 = C`).
-   - **D7 (Reference images)** is optional — if omitted, treat it as `S` (skip).
-   - Only **STOP and ASK** (in plain text) if an *applicable* choice or required live credential is
-     missing or ambiguous — never guess credentials or a Fabric workspace.
-3. **Answers received = run immediately (no extra `GO` round-trip).** Once the user supplies their
-   D1–D7 choices (and any required Phase 0B live Tableau/Fabric details when `D1 = A` or `D3 != C`),
-   echo the short Run Summary (Phase 0C, omitting N/A lines) and **proceed directly into local setup
-   + STEP 1→3**. Do not pause for a second confirmation prompt unless an applicable required value
-   is still missing.
+1. **Turn 1 (no files attached or paths supplied yet) = ONE short plain-chat prompt — no tool calls
+   and NO `ask_user` popups.**
+   On invocation without input files, reply in **plain chat text** — issue **no** tool call, shell
+   command, file read, or `ask_user` modal popup (an `ask_user` modal blocks drag-and-drop file
+   attachments):
+   ```
+   Provide the file path(s) or drop your Tableau workbook(s) / datasource(s) (.twbx, .twb, .tdsx, .tds) directly here.
+   ```
+   Do **not** print a D1–D7 menu and do **not** ask for PAT tokens, Connected App JWT, Key Vault,
+   reference images, or a Fabric workspace up front. *(Only if the user explicitly asks to pull live
+   from Tableau Server/Cloud instead of local files, open
+   [`resources/live-tableau-and-fabric.md`](resources/live-tableau-and-fabric.md).)*
+2. **Turn 2 (once files are dropped or paths are provided — or Turn 1 if the user already attached
+   files in their opening message) = confirm receipt and ask to run.**
+   Acknowledge the exact received file name(s) and ask:
+   ```
+   Workbooks received (<filename(s)>). Run the migration?
+   ```
+   Do not run `migrate_estate.py` until the user confirms (`yes` / `GO` / `run it`). Do **not** ask
+   for Tableau auth, Key Vault, Fabric workspace, or conflict policies before running.
+3. **Once confirmed = build locally immediately.**
+   Pin `$SKILL` (verified once with `Test-Path`), mint a fresh `$RUN` via `new_run.py`, copy the
+   exact attached/provided file(s) into `.\in`, run **STEP 1.5 (scan)** and **STEP 2 (build)**,
+   hand the user the **exact absolute `.pbip` path** verbatim, and only **after** the local build
+   succeeds offer follow-ups (second compiler if calcs stubbed, dashboard audit if visuals warned,
+   and *"Do you want to upload this to Microsoft Fabric?"*).
 4. **A workbook input's rebuilt report is a REQUIRED output.** For a `.twb`/`.twbx` source, an openable,
    model-bound `.pbip` report ships alongside the semantic model; the run's definition-of-done ledger
    (`report.json` → `definition_of_done` + a `summary.md` banner) **fails loud** if one is missing.
-5. **No deliberation in the mechanical span.** Between `GO` and the second compiler you do exactly one
-   thing: run the STEP 1→3 scripts in order and read their reports. The scripts determine **everything** —
-   extract vs live, embedded vs published, storage mode, flat-file landing, binding — so you never
-   classify a source, pick a per-source flag, add error-handling, tune timeouts, or reason about a
-   "corrective action." A checkpoint that fails = **STOP and ask**, never self-correct. The **first**
-   place you are permitted to reason is the second compiler (stubbed calcs). **Keep the narration boring:
-   one short status line per step, never a reflective paragraph.** A checkpoint is a pass/fail *glance* at
-   one named field (e.g. `STEP 2 ✅ — bundle built; DoD=warn`) — do not restate what a script does,
-   re-derive why a number is what it is, or write a paragraph before/after `GO`. If you catch yourself
-   explaining an *expected* value to yourself, stop: the run is meant to be fast and uneventful.
+5. **No deliberation in the mechanical span.** Between confirmation and the second compiler you do
+   exactly one thing: run STEP 1 → STEP 1.5 → STEP 2 in order and read their reports. The scripts
+   determine **everything** — extract vs live, embedded vs published, storage mode, flat-file
+   landing, binding — so you never classify a source, pick a per-source flag, add error-handling,
+   tune timeouts, or reason about a "corrective action." A checkpoint that fails = **STOP and ask**,
+   never self-correct. The **first** place you are permitted to reason is the second compiler
+   (stubbed calcs). **Keep the narration boring: one short status line per step, never a reflective
+   paragraph.** A checkpoint is a pass/fail *glance* at one named field (e.g.
+   `STEP 2 ✅ — bundle built; DoD=warn`) — do not restate what a script does, re-derive why a number
+   is what it is, or write a paragraph before/after confirming. If you catch yourself explaining an
+   *expected* value to yourself, stop: the run is meant to be fast and uneventful.
 6. **Never *search* the filesystem for a file — every path is pinned or handed to you.** Both the input
    and every artifact have a known location, so an editor/workspace/code *"search files"* call is the
    wrong tool here and will mislead you. **Inputs:** when the user attaches a Tableau file (or says
@@ -76,144 +79,19 @@ do not improvise flags or infer answers. The detailed reference body begins afte
    A failed read means the path is wrong or the step didn't run: re-derive it from `$RUN`/`$SKILL`, never
    broaden a search.
 
-### Phase 0A — Decision Menu (print once as plain chat text — NEVER use `ask_user` interactive forms)
+### Local Runbook (literal flags — do not alter)
 
-Present this single menu as **plain text** in your first reply (do not wrap it in an `ask_user`
-popup or split it into multiple interactive prompts). The user answers once and you run:
+> **Default = local-only.** No PAT tokens, no Key Vault, no `migration.vars.local.ps1`, and no
+> Fabric deploy happen during STEP 1→2. Every script runs from a fresh `$RUN` folder under
+> `C:\tfmig` (short path near the drive root so nested PBIR paths stay within Windows Desktop
+> limits) and calls `py -3.11 "$SKILL\scripts\<name>.py"`.
 
-```
-Before I migrate anything, reply with your choices (e.g. "D1=B, D2=all, D3=C, D7=S" for a local run, or "D1=A, D2=all, D3=A, D4=C, D5=A, D6=A, D7=S" for a live pull):
-
-D1 — SOURCE
-   A) Live pull from Tableau Server/Cloud   (datasources and/or workbooks; needs Tableau creds)
-   B) Local files I already have            (.tds/.tdsx datasources or .twb/.twbx workbooks)
-
-D2 — SCOPE   (datasources, workbooks, or both)
-   all)      migrate every attached / staged file
-   <names>)  a subset — list the datasource or workbook names
-
-D3 — OUTPUTS
-   A) Fabric + local bundle   (deploy AND keep the TMDL/.pbip on disk)
-   B) Fabric only             (deploy, don't keep local)
-   C) Local only              (build the bundle, do NOT deploy)
-
-D4 — CONFLICTS  (Fabric deploy only: D3=A or D3=B — skip if D3=C)
-   A) overwrite      B) skip      C) stop and ask   [default C]
-
-D5 — AUTH  (live pull only: D1=A — skip if D1=B)
-   A) PAT                       (default, recommended)
-   B) Connected App JWT (Direct Trust)
-
-D6 — CREDENTIAL ACCESS  (live pull only: D1=A — skip if D1=B)
-   A) Azure Key Vault           (default — read into TABLEAU_PAT_VALUE at run time)
-   B) Local secret file/keyring (no Key Vault — git-ignored .env or OS keyring)
-   C) Interactive terminal      (hidden prompt; human-attended terminal only)
-
-D7 — REFERENCE IMAGES  (optional — default S = skip)
-   S) Skip — migrate without a visual reference   [default]
-   A) Live (D1=A): pull over Tableau REST API  |  Local (D1=B): I'll provide a PDF/PPTX export
-   B) Local (D1=B) only: capture from local Tableau Desktop (~20s, takes foreground ~1.5s)
-```
-
-> **D7 is OPTIONAL and NEVER blocks the migration.** `S` is always available and is accepted *at any
-> point* — including after a route has already failed or stalled. Reference images are an additive
-> visual aid: with them, a later pass can compare the rebuilt report against the original; without
-> them, the migration is byte-for-byte identical and completes exactly the same way. **Never let image
-> acquisition stop, gate, or delay a build** — if it fails, record it and move on.
->
-> **Only offer D7=B when it can actually run.** Check first with
-> `py -3.11 "$SKILL\scripts\reference_images.py" --mode capture --preflight --workbook <file>`; it
-> reports Tableau Desktop's presence and any blocker, changes nothing, and exits 0. If it says NOT
-> AVAILABLE, offer A or S only — do not present an option that will fail.
->
-> **Tell the user before running D7=B.** It takes the foreground for ~1.5 seconds while it drives
-> Tableau's Print menu. Warn first; never fire it silently.
-
-> **A workbook's datasource migrates first, then the report binds to it — exactly like an embedded
-> datasource.** You never hand-classify a workbook: `migrate_estate.py` auto-detects whether it
-> **embeds** its datasource or connects to a **published** one (the STEP 1.5 scan, before any build; you
-> never inspect XML) and rebuilds the report against the real schema either way. An **embedded**
-> datasource rides inside the workbook, so it's already in scope and consolidated automatically — nothing
-> extra to do. A **published** datasource is the *same flow* with one extra step: it lives outside the
-> workbook (only a `sqlproxy` stub travels along), so the STEP 1.5 scan names it *before* building —
-> fetch that datasource by name into scope and re-scan, then it migrates first and the workbook binds to
-> it, just like embedded.
->
-> **For local output (D3=C, and the local bundle of D3=A), the STEP 1.5 scan auto-detects immediately —
-> you never ask.** It tells you embedded or published; the only hard rule is that a published
-> datasource's data must be in scope so the report binds. If the scan names one that isn't in scope yet,
-> fetch that name and re-scan so it lands first. There is no workbook-only migration: a published-backed
-> workbook whose datasource is missing rebuilds to an **empty report** — the scan gate stops you before
-> you ever ship that empty result.
->
-> **Fabric outputs (D3=A/B) are a *different decision tree*** — the published datasource may already
-> exist in the target workspace as a semantic model, so it's **bind-to-existing vs. migrate-fresh**
-> rather than an automatic co-migrate. Handle that deliberately at deploy (STEP 3, which flags
-> duplicate models); do **not** apply the local "always migrate first" rule to a Fabric deploy.
-
-### Phase 0B — Credentials form (ONLY when D1=A live pull OR D3≠C Fabric deploy)
-
-> **Local-only runs (`D1=B` and `D3=C`):** **SKIP the credentials form and `migration.vars.local.ps1`
-> completely.** No Tableau auth, no Key Vault, no Fabric workspace, and no `az` subscription are
-> needed — just pin `$SKILL` and mint `$RUN` below, then show the short Phase 0C ledger.
-
-**When `D1=A` (live Tableau pull), confirm D6 first:** "How would you like me to access the Tableau
-credentials — (A) Azure Key Vault, (B) a git-ignored local secret file / OS keyring, or (C) an
-interactive hidden terminal prompt?" Never accept a secret pasted into chat under any choice. **When
-I am driving the run non-interactively, choose A or B — a hidden terminal prompt (C) opens in a
-background process you cannot see or answer, so it will hang the run.**
-
-Collect only the values that apply (`SITE_URL`/`SITE_NAME`/auth only if `D1=A`; `FABRIC_WORKSPACE`
-only if `D3≠C`), then write them into a **git-ignored** local vars file — never paste the
-PAT/Connected-App secret into chat.
-
-| Variable | Meaning |
-|---|---|
-| `SITE_URL` | Tableau host, e.g. `10ay.online.tableau.com` (no `https://`) |
-| `SITE_NAME` | site contentUrl (URL slug; empty string for Default) |
-| `PAT_NAME` | Personal Access Token name (D5=A) |
-| `KV_NAME` | Azure Key Vault holding the secret value (**D6=A only**) |
-| `SECRET_NAME` | the Key Vault secret whose value is the PAT (or Connected-App) secret (**D6=A only**) |
-| `FABRIC_WORKSPACE` | target Fabric workspace name or GUID (only if D3 ≠ C) |
-| `SUBSCRIPTION_ID` | *(optional)* Azure subscription that holds the Key Vault / Fabric capacity — set **only** if your `az` CLI default subscription isn't already it (**D6=A or `--use-az`**) |
-
-If **D5=B**, also collect the Connected App `CLIENT_ID`, `SECRET_ID`, and impersonation
-`JWT_USERNAME` (the secret value comes from Key Vault or the terminal prompt) instead of `PAT_NAME`.
-
-**Working directory — pin once (before anything touches disk; no `GO` needed — this is local setup).**
-Set two paths and run **every** later command from `$RUN`:
-- **`$SKILL`** = the folder holding this SKILL.md (where `scripts\` and `migration.vars.example.ps1`
-  live — the folder you loaded these instructions from).
-- **`$RUN`** = a **fresh, empty** working folder for THIS migration — **you don't name or create it by
-  hand**. The bundled **`new_run.py`** mints the next one and **prints its path**; set `$RUN` to that
-  (the code block below does exactly this). It auto-increments a clean `C:\tfmig\runs\NNNN\` with empty
-  `in\`+`out\` already made, so a **reused root can never carry stale `in\`/`out\` from a prior run** (a
-  recurring foot-gun) and you never have to hunt for "the next free number". Its default root is
-  deliberately **SHORT and near the drive root** (`C:\tfmig`) — **not** the deep session/temp path —
-  because a rebuilt workbook's PBIR report nests many folders deep
-  (`…\<Workbook>.Report\definition\pages\<page>\visuals\<visual>\visual.json`), so a long root can push
-  a file past the Windows **MAX_PATH (260)** limit. The build itself handles this — deep writes and the
-  Fabric deploy use Windows extended-length (`\\?\`) paths, so a long root **no longer fails the build**
-  (and a long root deployed straight to Fabric is fine). On Windows, a rebuilt workbook can use
-  `model.SemanticModel` when shortening only that inner folder brings the project within the
-  observed Desktop Open and model Save limits. The CLI and `summary.md` explain the change; the
-  `.pbip` name and the report folder stay the same. If a path is still over budget, shorten the
-  output root or use `--physical-names` before handing off the local project: **Power BI Desktop
-  can refuse it even with Windows long paths enabled**. To pin a different root, pass
-  `--root <dir>` to `new_run.py`.
-
-`in\` (fetched inputs) and `out\` (the built bundle) live **under `$RUN`, never under `$SKILL`** — that
-keeps the run clear of the skill's bundled sample datasources and never pollutes the installed skill.
-Every script call is `py -3.11 "$SKILL\scripts\<name>.py"`.
-
-Then set up the local vars file (mirrors the repo's `.env.example` → `.env` convention):
+**STEP 1 — resolve `$SKILL`, mint `$RUN`, and stage `.\in`**
 
 ```powershell
 # --- Resolve $SKILL and PROVE it. Never guess this. -------------------------------------------
 # A machine with install history can hold DOZENS of `tableau-migration` folders (self-update
-# backups `*.bak-<timestamp>`, cloned repos under ~/.copilot/chats, personal ~/.claude/skills
-# copies) spanning many versions. Only ONE is the folder the loader is using. `install.ps1` prints
-# it; if you have it, paste it. Otherwise resolve it deterministically:
+# backups, cloned repos, personal copies) spanning many versions. Only ONE is the live plugin.
 $SKILL = "$env:USERPROFILE\.copilot\installed-plugins\tableau-collection\tableau-fabric-skills\skills\tableau-migration"
 if (-not (Test-Path "$SKILL\scripts\new_run.py")) {
     # STOP and ask the user for the path -- do NOT search the filesystem and pick a match, and do
@@ -223,255 +101,46 @@ if (-not (Test-Path "$SKILL\scripts\new_run.py")) {
 "$SKILL is tableau-migration $(Get-Content "$SKILL\VERSION" -Raw)".Trim()   # confirm the version you are about to run
 # ----------------------------------------------------------------------------------------------
 
-$RUN   = (py -3.11 "$SKILL\scripts\new_run.py" --root C:\tfmig)   # auto-mints a clean C:\tfmig\runs\NNNN (empty in\+out\) and prints its path
+$RUN = (py -3.11 "$SKILL\scripts\new_run.py" --root C:\tfmig)   # auto-mints a clean C:\tfmig\runs\NNNN (empty in\+out\)
 Set-Location $RUN
-Copy-Item "$SKILL\migration.vars.example.ps1" .\migration.vars.local.ps1   # once
-# fill migration.vars.local.ps1 with the real values (it is git-ignored), then:
-. .\migration.vars.local.ps1
-if ($SUBSCRIPTION_ID) { az account set --subscription $SUBSCRIPTION_ID }   # only if your az default sub isn't the one holding the KV / Fabric capacity
+# Copy each attached / user-supplied Tableau file verbatim into .\in (NEVER unzip .twbx/.tdsx):
+Copy-Item -LiteralPath "<exact attached or supplied path>" -Destination .\in\
 ```
 
 > **One resolve, then no more asking.** `$SKILL` is established **once**, above, and verified by a
-> `Test-Path`. Every later `py -3.11 "$SKILL\scripts\<name>.py"` in this document then runs without
-> re-confirming the path — a session that re-asks where the skill lives before each script has not
-> done this step. If the `Test-Path` fails, **STOP and ask once** for the path (or tell the user to
-> re-run `.\install.ps1`, which prints the verified one); never probe for candidates and choose.
-
-
-`migration.vars.example.ps1` is committed with **placeholders**; `migration.vars.local.ps1` holds
-the **real** values and is git-ignored — never commit or mirror it.
-
-> **D6=B — Local secret file / keyring (no Azure Key Vault; the path to use when I drive the run).**
-> Key Vault is the default, but it is **not required**. Put the PAT **name and secret** in a
-> git-ignored `.env` (copy [`.env.example`](.env.example)) and pass **`--env-file .env --no-prompt`** on
-> each `fetch_tds.py` call — the secret is read **from the file with no prompt**, the only thing that
-> works when every command runs in its own fresh process. An OS keyring works too
-> (`--keyring-service <name>`, `pip install keyring`). The secret is held **in memory only** — never
-> echoed, written to disk (the `.env` is read, never written), placed in the report, or shown in chat —
-> and an empty entry is rejected (fail fast). Tell the user: *"put your PAT name + secret in `.env`; I
-> read it directly, nothing is pasted into chat."*
+> `Test-Path`. Every later `py -3.11 "$SKILL\scripts\<name>.py"` runs without re-confirming it.
 >
-> **D6=C — Interactive hidden terminal (a genuine human-attended terminal ONLY).** Run `fetch_tds.py`
-> with **`--prompt-secret`** (or leave `TABLEAU_PAT_VALUE` unset): it asks for the PAT secret at a
-> **hidden** `getpass` prompt, exchanges it for a session token, and clears it afterward. **Do NOT
-> choose this when I am driving the run** — each command is a fresh process, so the hidden prompt opens
-> where the user cannot see or answer it (and a terminal canvas blocks paste). Use `--no-prompt` to
-> forbid any prompt in unattended/CI/agent runs. This is the same layered, Key-Vault-free resolver
-> (`scripts/credential_resolver.py`) the CLI wires end-to-end: explicit flag → `TABLEAU_PAT_VALUE` env
-> var → git-ignored `.env` (`--env-file`) → OS keyring (`--keyring-service`) → masked prompt.
-
-### Phase 0C — Run Summary (echo resolved choices, then run immediately)
-
-Once the user replies with their D1–D7 choices (and any needed Phase 0B live Tableau/Fabric details),
-echo the short resolved summary below (omitting N/A lines) and **start STEP 1→3 immediately** — do
-not add an extra confirmation bounce:
-
-```
-RUN SUMMARY
-  work dir   : <$RUN>   (scripts run from here; skill at <$SKILL>)
-  source     : <D1 A live / B local>   from <SITE_URL/SITE_NAME  or  .\in>
-  scope      : <all | datasource and/or workbook names>
-  workbook ds: auto-detected at STEP 1.5 (scan)   (omit if no workbook)
-  outputs    : <D3 A both / B Fabric only / C local only>
-  conflicts  : <D4 overwrite | skip | stop>   (omit if D3=C)
-  auth       : <D5 PAT | Connected App JWT>   (D6 secret via <Key Vault KV_NAME/SECRET_NAME | .env/keyring file | interactive terminal prompt>)   (omit if D1=B)
-  ref images : <D7 S skip (default) | A REST pull / export | B capture>   (optional; never blocks the build)
-  fabric ws  : <FABRIC_WORKSPACE>             (omit if D3=C)
-```
-
-### The 3-step runbook (literal flags — do not alter)
-
-> Flags below are exactly what the bundled scripts accept (`--help`-verified). `fetch_tds.py`
-> downloads **one datasource per call** (there is no `--all`) and writes with `--out`;
-> `migrate_estate.py` takes `-i/-o` and emits `<out>/semantic_models/<Name>.SemanticModel` +
-> `report.json` + `summary.md`; `deploy_to_fabric.py` deploys **one** `--model-dir` per call.
-
-PowerShell (Windows lead). Run every command from `$RUN` (pinned in Phase 0B); call scripts as
-`"$SKILL\scripts\…"`. Starting a fresh shell? Re-run `Set-Location $RUN ; . .\migration.vars.local.ps1`
-first.
-
-**STEP 0.5 (D1=A live, estate scope only) — survey the site before you size or order anything**
-
-Skip this for D1=B (local files) and for a single named asset. When the scope is "an estate" — several
-workbooks, or "all" — run the read-only survey **first**. It downloads nothing:
-
-```powershell
-py -3.11 "$SKILL\scripts\estate_survey.py" --server $SITE_URL --site $SITE_NAME `
-  --auth pat --pat-name $PAT_NAME --json .\out\survey.json
-```
-
-> **⛔ Never size a Tableau estate from workbook-local fields.** A workbook bound to a **published**
-> datasource keeps its calculated fields in that *datasource* — only a `sqlproxy` stub travels with
-> the workbook. So the Metadata API's `embeddedDatasources` (the natural one-call way to size an
-> estate) scores exactly the **hardest** workbooks as the **easiest**: measured on a live site, it
-> reported **0 of 13** published-datasource dependencies where REST showed **9 of 13**. Any workbook
-> the survey marks `complexity_understated` cannot be sized until its datasource is in scope.
-
-The survey answers three planning questions from REST ground truth, and **exits non-zero** while any
-dependency is unresolved:
-
-- **`fetch_order`** — every required published datasource **before** the workbooks that need it. A
-  `sqlproxy` edge is a hard predecessor, not a preference (STEP 1.5 enforces the same rule later).
-- **`unresolved_dependencies`** — a name that matches **several** datasources across projects is
-  reported `ambiguous` and resolved to nothing; pick the project yourself. One that matches none is
-  `not_found`. Neither is ever guessed.
-- **`complexity_understated`** — per workbook, whether a size estimate built on its own fields lies.
-
-> **Join published-datasource dependencies by NAME, never by the connection's `datasource.id`.** That
-> id is *not* the datasource's site LUID; joining on it matches nothing and reads as "no
-> dependencies" — failing in the same silent, safe-looking direction as the sizing gap above. The
-> survey records the id but never joins on it.
-
-Feed `fetch_order` straight into STEP 1.
-
-**STEP 1 — assemble `.\in`: get every scoped name into the folder (one `fetch_tds.py` call each)**
-
-Every name in D2 scope — datasource **or** workbook — is fetched the same way, always with
-`--include-extract`. You do **not** classify sources, choose per-source flags, or decide
-embedded-vs-published; STEP 2 auto-detects all of that.
-
-- **D1=B (local):** **the file(s) the user already attached / handed you ARE the inputs — copy them
-  verbatim into `.\in`, then go straight to STEP 1.5.** Do **not** search the repo, working directory,
-  or disk for a workbook (the installed skill folder ships **no** user file, so a filesystem scan finds
-  nothing and only wastes turns). The harness writes each attachment to disk and hands you its
-  **absolute path in the message** — copy **that exact path** into `.\in`; never run a recursive or
-  disk-wide scan to "find" it, which grabs a **stale duplicate** from another folder (OneDrive, an old
-  run) instead of the version just attached. Only if **no** attachment path is surfaced at all, **ASK
-  the user for the path — never scavenge.** Copy the exported files in **as-is** (`.tds`/`.tdsx`
-  **datasources** and/or `.twb`/`.twbx` **workbooks**) — **never unzip** a packaged `.tdsx`/`.twbx`;
-  STEP 2 ingests packaged files directly and the packaging carries any extract/flat-file data inside.
-  The **file extension alone decides the mode, and you never hand-classify beyond it**: `.twb`/`.twbx`
-  → a **workbook** run (report **and** model rebuilt together — the report is a required output);
-  `.tds`/`.tdsx` → a **datasource** run (model only). Never treat a `.twbx` as datasource-only or go
-  looking for a separate datasource to migrate instead of it. A packaged export and its unpacked twin
-  of the **same stem** (`Sales.tdsx` + `Sales.tds`) count as **one** asset — dropping both is safe.
-  Go to STEP 1.5 (scan).
-- **D1=A (live):** run this block exactly — fill the two name lists from D2 scope (leave a list empty
-  if that kind isn't in scope):
-
-```powershell
-$env:TABLEAU_PAT_VALUE = az keyvault secret show --vault-name $KV_NAME --name $SECRET_NAME --query value -o tsv   # D6=A only; omit for D6=B (.env/keyring) and D6=C (prompt)
-New-Item -ItemType Directory -Force -Path .\in | Out-Null
-foreach ($name in @("<Datasource A>","<Published DS>")) {   # D2 datasource scope
-  py -3.11 "$SKILL\scripts\fetch_tds.py" --server $SITE_URL --site $SITE_NAME `
-    --datasource-name $name --include-extract --auth pat --pat-name $PAT_NAME --out .\in
-}
-foreach ($name in @("<Workbook A>")) {                       # D2 workbook scope
-  py -3.11 "$SKILL\scripts\fetch_tds.py" --server $SITE_URL --site $SITE_NAME `
-    --workbook-name $name --include-extract --auth pat --pat-name $PAT_NAME --out .\in
-}
-```
-
-> **One process, one call — read the secret and fetch in the SAME call.** Every PowerShell/terminal call
-> is a **fresh process**, so an env var set in one call (like `TABLEAU_PAT_VALUE` from the `az keyvault`
-> line) is **gone** by the next. Run the `az keyvault` read and the fetch loop as the **single block
-> above** — never "verify" the Key Vault read in its own separate call (that read evaporates and you just
-> re-do it).
-
-`--include-extract` is **always on** — required for an extract/flat-file source, harmless on a live DB
-source (Tableau returns the `.tds` with no `.hyper`) — so it is never a per-source decision. Auth/secret
-flags come straight from the menu, never re-derived here: **D6=B (.env/keyring)** → omit the `az keyvault`
-line, leave `TABLEAU_PAT_VALUE` unset, and add **`--env-file .env --no-prompt`** (or
-`--keyring-service <name> --no-prompt`) to each call — the secret is read from the git-ignored file/keyring
-with no prompt (the path to use when the agent drives the run). **D6=C (interactive)** → add
-`--prompt-secret` instead, and only in a genuine human-attended terminal (never when the agent is driving —
-the hidden prompt opens where the user can't answer it). **D5=B (JWT)** → replace
-`--auth pat --pat-name $PAT_NAME` with
-`--auth jwt --client-id $CA_CLIENT_ID --secret-id $CA_SECRET_ID --jwt-username $JWT_USERNAME`. A name
-with spaces, parentheses, or an apostrophe (e.g. `Sales (Lod's)`) is fine inside the `@("…")` list — it
-is already a quoted PowerShell string; only a literal `"` inside a name must be doubled (`""`).
-
-> **⛔ The one and only download path — do not improvise around a perceived gap.** `fetch_tds.py` is the
-> sole downloader: never hand-roll a Tableau REST call, never unzip a `.twbx` (STEP 2 ingests packaged
-> files directly). A workbook is just another name to fetch (`--workbook-name`); whether it embeds its
-> datasource or connects to a **published** one, the STEP 1.5 scan auto-detects and binds it — you never
-> inspect XML or read a connection class. The **only** requirement is that a published workbook's
-> datasource is itself a name in your D2 scope, so it's already in the datasource list above and the two
-> migrate together. If the STEP 1.5 scan names a published datasource that is **not** yet in scope,
-> **fetch that name into `.\in` and re-scan** so it migrates first and the workbook binds — never
-> hand-roll a workaround.
-
-**Checkpoint 1:** `.\in` holds one file per scoped name — and **only** those. `migrate_estate.py` has
-**no name filter**: it migrates *everything* in `-i`, so scope is enforced solely by what's in `.\in` (a
-fresh `$RUN\in` can't pick up the skill's bundled samples). Fewer files than scoped, or any extra →
-**STOP and ask** (do not re-derive or substitute names).
-
-> **Stage every run into a FRESH, EMPTY `.\in` — never reuse a prior run's input folder.** This is the
-> one structural guarantee that a local run migrates the bytes the user just attached and not a stale
-> like-named copy: if `.\in` contains exactly the attached file(s) and nothing else, a same-name
-> collision is impossible by construction. As a backstop, every run writes **`input_manifest.json`**
-> (the absolute path, `size_bytes`, and `sha256` of each file actually consumed); if the same asset
-> name is found at two different paths, `summary.md` prints a loud **`⚠️ INPUT IDENTITY WARNING`** —
-> treat that as a **STOP**, re-stage the intended file alone in a clean `.\in`, and re-run. (The
-> warning is a signal, not a hard failure, because a genuine multi-workbook estate may legitimately
-> hold like-named workbooks in different subfolders.)
+> **Stage every run into a FRESH, EMPTY `.\in` — never reuse a prior run's input folder.** Copy the
+> files in **as-is** (`.twbx`/`.twb` **workbooks** or `.tdsx`/`.tds` **datasources**) — **never
+> unzip** a packaged `.twbx`/`.tdsx`; STEP 2 ingests packaged files directly and preserves any
+> embedded extract/flat-file data. The file extension alone decides the mode: `.twb`/`.twbx` →
+> workbook (model + report rebuilt together); `.tds`/`.tdsx` → datasource (model only).
+>
+> **Checkpoint 1:** `.\in` holds exactly the file(s) the user provided — nothing missing, nothing
+> extra. `migrate_estate.py` has no name filter and migrates everything in `-i`. If `summary.md`
+> later prints `⚠️ INPUT IDENTITY WARNING`, treat it as a **STOP**, re-stage the intended file
+> alone in a clean `.\in`, and re-run.
 
 **STEP 1.5 — scan first: never build a workbook before its datasource is in scope**
 
-Before building, run the read-only scan (no creds, no build, no unzip). It reports, per workbook,
-whether it binds to a **published** datasource and whether that datasource is already in `.\in`, and it
-**exits non-zero** while any published datasource is missing:
+Run the read-only scan (no creds, no build, no unzip). It auto-detects whether each workbook embeds
+its datasource or connects to a **published** datasource, and **exits non-zero** while any published
+datasource is missing:
 
 ```powershell
 py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --scan
 ```
 
-For every name under `missing_published_datasources` in `.\out\scan.json` (echoed on the `[ACTION]`
-line), fetch it into `.\in` with the **same** `fetch_tds.py` call as STEP 1, then **re-scan** — repeat
-until the scan prints `[OK]` and exits `0`:
+> **⛔ Hard gate — do not run STEP 2 until the scan exits `0`.** Datasource-only runs and
+> embedded-datasource workbooks scan clean immediately (`[OK]`). If `.\out\scan.json` lists any
+> `missing_published_datasources`, **STOP and ask** the user to drop those published datasource
+> `.tdsx`/`.tds` files into chat (or open
+> [`resources/live-tableau-and-fabric.md`](resources/live-tableau-and-fabric.md) if they want to
+> pull them from Tableau Server/Cloud), copy them into `.\in`, and re-scan until exit `0`.
 
-```powershell
-py -3.11 "$SKILL\scripts\fetch_tds.py" --server $SITE_URL --site $SITE_NAME `
-  --datasource-name "<missing name>" --include-extract --auth pat --pat-name $PAT_NAME --out .\in   # D1=A live
-# D1=B local: drop that published datasource's packaged .tdsx into .\in instead, then re-scan
-```
+**Checkpoint 1.5:** `.\out\scan.json` shows `missing_published_datasources: []` and the command exited `0`.
 
-> **⛔ Hard gate — do not run STEP 2 until the scan exits `0`.** A published-backed workbook built while
-> its datasource is missing rebinds to nothing and ships an **empty report**; the scan exists to stop
-> exactly that, *before* any build. Datasource-only runs and embedded-datasource workbooks scan clean
-> immediately (nothing to fetch). This is still not "inspecting XML" — the script reads the workbook and
-> tells you; you only fetch the name it prints.
-
-**Checkpoint 1.5:** `.\out\scan.json` shows `missing_published_datasources: []` and the command exited
-`0`. If not, fetch the named datasource(s) and re-scan — never proceed to STEP 2 with a missing one.
-
-**STEP 1.6 — reference images (D7; optional, never blocks)**
-
-Skip this entirely when D7=S. Otherwise run **one** command per the D7 answer — it writes
-`.\out\reference_images\` plus a `manifest.json` and **always exits 0**:
-
-```powershell
-# D7=A, live (D1=A): server-rendered, row-level security applied as the signed-in user
-py -3.11 "$SKILL\scripts\reference_images.py" --mode rest --run $RUN `
-  --workbook ".\in\<Workbook>.twbx" --server $SITE_URL --site $SITE_NAME --pat-name $PAT_NAME
-
-# D7=A, local (D1=B): an export the user provides -- a Print-to-PDF, a PowerPoint, or a folder of PNGs
-py -3.11 "$SKILL\scripts\reference_images.py" --mode export --run $RUN `
-  --workbook ".\in\<Workbook>.twbx" --source "<the .pdf / .pptx / folder>"
-
-# D7=B, local (D1=B): drive Tableau Desktop here (preflight FIRST -- see D7 above)
-py -3.11 "$SKILL\scripts\reference_images.py" --mode capture --run $RUN `
-  --workbook ".\in\<Workbook>.twbx"
-```
-
-> **This step can fail and the migration still ships.** It exits `0` whatever happens — coverage lives
-> in the manifest, never in the exit code — so **never gate STEP 2 on it**. That is the opposite of the
-> STEP 1.5 scan above, which *is* a hard gate. If images are missing, say so plainly and continue.
->
-> **A PowerPoint export is the best-labelled source**, and worth preferring when the user has a choice:
-> Tableau writes each sheet's name onto the slide's picture, so the dashboard↔image pairing is exact.
-> A PDF is matched by page content instead, which is reliable but inferred — the manifest records
-> `confidence` (`named` > `content` > `content-weak` > `tab-order`) per image, and `format_manifest`
-> prints a `[VERIFY]` line for any weak match. Surface those to the user rather than trusting them.
->
-> **The join key is the dashboard NAME** (`manifest["images"][n]["dashboard"]`), which equals the
-> rebuilt report page's `displayName`. **Never pair images by filename** — this script, the REST path
-> and the PBIR emitter all sanitize differently and none can be derived from another.
-
-**Checkpoint 1.6:** `.\out\reference_images\manifest.json` exists. `summary.acquired` vs
-`summary.declared` tells you the coverage; anything in `missing` simply has no visual reference.
-
-**STEP 2 — build the Fabric bundle**
+**STEP 2 — build the local Power BI bundle**
 
 ```powershell
 py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out
@@ -488,87 +157,40 @@ py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out
   datasource and `summary.datasources_migrated > 0`.
 
 **STOP and ask only if** `definition_of_done.status == "failed"`, a scoped standalone datasource is
-missing/errored, or a workbook report is unbound (its published datasource wasn't co-migrated — the
-STEP 1.5 scan gate is designed to prevent exactly that; re-check the scan exited `0`). Otherwise skim
-`.\out\summary.md` for the WARN follow-ups and continue. Never self-diagnose, re-fetch, or re-run — the
-scripts have already done their own detection and binding; a shortfall is a STOP-and-ask, never
-something for you to fix by hand.
+missing/errored, or a workbook report is unbound. Otherwise skim `.\out\summary.md` for WARN
+follow-ups and hand back the output.
 
-> **Hand the user the absolute path — don't make them ask.** The run prints the absolute openable
-> `.pbip` path(s) to stdout (`Openable projects: …`), lists them at the top of `.\out\summary.md`
-> (**Openable output(s)**), and records them in `report.json` → `openable_outputs[].pbip` (each entry
-> also carries `project_folder` / `report_folder` / `model_folder`). When you report the result, give
-> the user the **absolute `.pbip` path verbatim** from there — never a bare filename and never the
-> `pbip/<Name>/<Name>.pbip` template. It is a real, copy-pasteable path they double-click to open in
-> Power BI Desktop.
+> **Hand the user the absolute path — don't make them ask.** Read `report.json` →
+> `openable_outputs[].pbip` (also printed to stdout and at the top of `.\out\summary.md`) and give
+> the user the **exact absolute `.pbip` path verbatim** so they can double-click it in Power BI
+> Desktop. On Windows, a rebuilt workbook can use `model.SemanticModel` when shortening only that
+> inner folder brings the project within Desktop Open/Save path limits; if still over budget,
+> shorten the output root or pass `--physical-names` (see
+> [short physical names](resources/migration-report.md#short-physical-names)).
 
-> **Second-compiler gate — read `report.json` → `summary.needs_review_total` and branch on it:** if it
-> is **`0`**, no calc was left stubbed, so there is nothing to offer — continue (do not re-read the report
-> to "make sure"). When it is **`> 0`**, **STOP and OFFER the second compiler**: show the user the stubbed
-> calcs (count + names) and ask whether to run the LLM-assisted second-compiler pass. Run it **only** on an
-> explicit `GO`; if the user declines, ship the deterministic result as-is — every stub keeps its preserved
-> `TableauFormula` (a complete, honest outcome). **When the user replies `GO`, run it immediately 100%
-> offline — NEVER ask for or block on Tableau VDS, Fabric, or a local Power BI DAX runtime (even on a
-> `.twbx`):** author faithful DAX for root stubs (`blocked_by == []`), gate each with
-> `check_candidate_dax` + `reference_gate`, write `.\approved_dax.json`, and land via
-> `py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --author .\approved_dax.json` (or
-> `--approved-dax .\approved_dax.json`). See *Post-Migration* step 3 /
-> [second-compiler.md](resources/second-compiler.md).
+**Post-build follow-ups (offer ONLY after STEP 2 succeeds — never up front):**
 
-**STEP 3 — deploy (skip entirely if D3=C / local only)**
-
-Deploy each model folder (one `--model-dir` per call):
-
-```powershell
-Get-ChildItem .\out\semantic_models -Directory | ForEach-Object {
-  py -3.11 "$SKILL\scripts\deploy_to_fabric.py" --model-dir $_.FullName --workspace $FABRIC_WORKSPACE --use-az
-}
-```
-
-The deployed **model name** defaults to the `.SemanticModel` folder stem, except for a bundle
-built with `--physical-names`: that model uses its original `.platform` display name.
-`--model-name "<Real Name>"` overrides either default. See
-[short physical names](resources/migration-report.md#short-physical-names) for the local-build option.
-
-> **Avoid duplicate models for the same datasource.** The name a datasource gets depends on **how** it was
-> migrated: **standalone** it takes the sanitized folder stem above; **inside a workbook** it lands in that
-> workbook's consolidated model (named from the workbook / its primary datasource). So deploying both — or
-> re-running the other way — can create **two near-duplicate models** for one datasource. If a model for
-> this datasource already exists in the workspace, pass `--model-name "<the existing model's name>"` so the
-> deploy **overwrites** it instead of spawning a duplicate.
-
-D4 handling — the script does **createOrUpdate only** (it always overwrites a same-named model; there is
-no skip/error flag). **D4=A (overwrite):** the loop above is correct as-is. **D4=B (skip) / D4=C (stop):**
-list the workspace first and branch yourself — pre-fetch existing model names, then for B exclude those
-folders from the loop, and for C halt and ask on the first name that already exists. If a model binds an
-on-prem source, add `--gateway-id <id>`.
-
-> Each deploy also fires a **credential-free ProcessRecalc** by default so the model opens without
-> benign "needs refresh" warning triangles (see *After deploy: the credential-binding wall* below). It is
-> **best-effort and asynchronous — started, not polled to completion** (unlike the model-deploy LRO that
-> Checkpoint 3 waits on), so its `202` means *accepted*, not *finished*. Pass `--no-recalc` to skip it.
-
-**Checkpoint 3:** each deploy completes its **model-deploy LRO** without error (the follow-on ProcessRecalc
-is best-effort/async — started, not awaited; a non-`2xx` there is logged non-fatal, not a stop). Any deploy
-failure → **STOP and ask**, do not continue or retry with altered flags.
-If D3=B (Fabric only), remove `.\out` after a clean deploy; if D3=A, keep it. Either way the fetched
-inputs in `.\in` are **sensitive** (they carry the datasource's connection details and any embedded
-extract data) — delete `.\in` once the run is verified, unless the user asked to keep it. Never commit
-`.\in` or `.\out`.
-
-bash equivalent: same flags with `python3.11` instead of `py -3.11`; export the same variables in
-your shell (or a local, git-ignored file you `source`) and read the secret with
-`az keyvault secret show --vault-name "$KV_NAME" --name "$SECRET_NAME" --query value -o tsv` into
-`TABLEAU_PAT_VALUE`.
-
-**STEP 4 — value reconciliation (post-bind; the check that makes "migrated" mean "numbers match")**
-
-Deploy proves the model is **structurally** correct; it does **not** prove the numbers match Tableau. That
-proof is **value reconciliation** — `executeQueries` DAX vs the Tableau VDS — and it is **blocked until the
-human credential bind** (see *After deploy: the credential-binding wall* below), because the model can't be
-queried until its connection is bound. So **queue it as an explicit follow-up**, never skip it silently: the
-moment credentials are bound, run the reconciliation per [validation-reconciliation.md](resources/validation-reconciliation.md).
-Until then, report the model as **structurally migrated — numbers not yet verified**, never as "verified."
+1. **Second compiler (only if `report.json` → `summary.needs_review_total > 0`):** list the stubbed
+   calc names and ask whether to run the LLM-assisted second-compiler pass (`GO` or skip). **When
+   the user replies `GO`, run it immediately 100% offline — NEVER ask for or block on Tableau VDS,
+   Fabric, or a local Power BI DAX runtime (even on a `.twbx`):** author faithful DAX for root stubs
+   (`blocked_by == []`), gate each with `check_candidate_dax` + `reference_gate`, write
+   `.\approved_dax.json`, and land via
+   `py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --author .\approved_dax.json` (or
+   `--approved-dax .\approved_dax.json`). See *Post-Migration* step 3 /
+   [second-compiler.md](resources/second-compiler.md).
+2. **Dashboard audit (only if `summary.visuals_warned > 0`):** list warned visual count/names and
+   offer the Tier-3 dashboard audit (`GO` or skip) per
+   [dashboard-audit.md](resources/dashboard-audit.md).
+3. **Upload to Microsoft Fabric? (optional follow-up):** ask:
+   > *"Do you want to upload this to Microsoft Fabric?"*
+   If the user says yes, open
+   [`resources/live-tableau-and-fabric.md`](resources/live-tableau-and-fabric.md) — ask only then for
+   the target Fabric workspace and conflict policy, deploy via `deploy_to_fabric.py`, and queue
+   post-bind value reconciliation (`validation-reconciliation.md`).
+4. **Live Tableau pull or reference images (only if requested):** if the user asks to pull directly
+   from Tableau Server/Cloud or capture original Tableau reference images (`reference_images.py`),
+   open [`resources/live-tableau-and-fabric.md`](resources/live-tableau-and-fabric.md).
 
 <!-- ===== Run contract ends; detailed reference body below ===== -->
 
@@ -627,6 +249,7 @@ This skill is **self-contained** — the bundled scripts cover the full migratio
 
 | Topic | Reference |
 |---|---|
+| **Live Tableau Pull & Fabric Upload** (opt-in) | [live-tableau-and-fabric.md](resources/live-tableau-and-fabric.md) |
 | **Migration Orchestrator** | [migration-orchestrator.md](resources/migration-orchestrator.md) |
 | API-Driven Migration Workflow | [§ API-Driven Migration Workflow](#api-driven-migration-workflow) |
 | Migration Phases (ordered) | [§ Migration Phases](#migration-phases-execute-in-order) |
@@ -654,6 +277,7 @@ This skill is **self-contained** — the bundled scripts cover the full migratio
 
 | When | Read This File | Lines |
 |---|---|---|
+| User asks to upload to Fabric, pull live from Tableau Server/Cloud, or capture reference images | [live-tableau-and-fabric.md](resources/live-tableau-and-fabric.md) | ~160 |
 | User asks to migrate a datasource (full orchestration) | [migration-orchestrator.md](resources/migration-orchestrator.md) | ~210 |
 | Deciding storage mode for a datasource | [storage-mode-selection.md](resources/storage-mode-selection.md) | ~150 |
 | Generating the TMDL model (types, columns, relationships) | [semantic-model-rebuild.md](resources/semantic-model-rebuild.md) | ~180 |
