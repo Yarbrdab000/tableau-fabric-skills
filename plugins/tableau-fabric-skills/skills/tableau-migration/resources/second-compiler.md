@@ -8,13 +8,45 @@ off** to a second compiler.
 
 > **The second compiler is the agent running this skill — not an embedded LLM API and not value
 > materialization.** Tier 0 emits a structured, *categorized* translation request; the agent reads
-> it, supplies the missing intent, authors a candidate DAX, and **validates** it (syntactic always,
-> reconciliation oracle when data is landed). It is an **explicit, user-gated opt-in stage**: after the
-> deterministic pass leaves a stub, the agent **presents the stubbed calcs and runs this pass only on an
-> explicit `GO`** — if the user declines, the deterministic result ships as-is with every stub's
+> it, supplies the missing intent, authors candidate DAX, and **validates** it **offline**
+> (`check_candidate_dax` + `reference_gate`, plus the local stdlib `reconciliation_oracle.py`
+> veto-only CSV check when CSVs exist). **It NEVER requires Tableau VizQL Data Service (VDS),
+> a Fabric deployment, or a live Power BI Desktop DAX runtime** — not even on a data-bearing
+> `.twbx` / `.tdsx`. It is an **explicit, user-gated opt-in stage**: after the deterministic pass
+> leaves a stub, the agent **presents the stubbed calcs and runs this pass only on an explicit
+> `GO`** — if the user declines, the deterministic result ships as-is with every stub's
 > `TableauFormula` preserved. **Once authorized, it automatically lands every candidate that passes
-> validation** (no per-calc human-approval prompt). The deterministic guarantees never change, and
-> **nothing goes live *unvalidated*** (an unverifiable candidate stays an inert stub).
+> the offline validation gates** (no per-calc human-approval prompt).
+
+---
+
+## Run this now — 3-step quickstart (100% offline; NO VDS / Fabric / Desktop required)
+
+Once the user replies **`GO`** to the second-compiler offer, execute these three steps immediately.
+**Do NOT stop to ask for a Tableau VDS connection, Fabric workspace, or local DAX execution runtime:**
+
+1. **Read the root stubs** from `$RUN\out\report.json` (`translation_handoff.requests` for
+   datasources; `model_translation_handoff.requests` for workbooks). Filter to roots with
+   `blocked_by == []` first — landing a root lets the native cascade clear its dependents for free.
+2. **Author faithful candidate DAX** using the resolved model `'Table'[Column]` identifiers from
+   `fields[]` (never Tableau captions) and validate each candidate offline in pure Python:
+   - `translation_router.check_candidate_dax(dax, request=req)` → must return `ok: True`
+   - `reference_gate.check_candidate_references(dax, surface)` → proves every table/column/measure
+     reference exists in the built TMDL (`$RUN\out\...\*.tmdl`)
+3. **Write `.\approved_dax.json` (`{"Calc Name": "<DAX>", ...}`) and land it immediately:**
+
+   ```powershell
+   # Recommended: seeds your keystones, cascades dependents, and automatically runs offline
+   # reference_gate.py + veto-only CSV reconciliation_oracle.py over .\out:
+   py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --author .\approved_dax.json
+
+   # Direct landing (no cascade / prepass; lands your exact map):
+   py -3.11 "$SKILL\scripts\migrate_estate.py" -i .\in -o .\out --approved-dax .\approved_dax.json
+   ```
+
+   Re-read `$RUN\out\report.json` → `summary.needs_review_total` to see how many roots + cascaded
+   dependents cleared. If root stubs remain, repeat once; otherwise report what landed (stamped
+   *gate-passed / not-yet-reconciled* if no live Fabric + VDS oracle was run) and continue.
 
 This doc is the agent's operating contract. The deterministic *router* that categorizes each
 fallback lives in [`scripts/translation_router.py`](../scripts/translation_router.py); the handoff
@@ -312,55 +344,54 @@ For every candidate you propose, supply:
 
 ---
 
-## The validation gate — never skip it
+## The validation gate — offline gates authorize landing; live VDS is OPTIONAL
 
-A candidate is **not** acceptable just because it parses.
+**NEVER refuse to author or land second-compiler DAX because Power BI Desktop, Fabric
+`ExecuteQuery`, or Tableau VizQL Data Service (VDS) is unavailable.** Separate the two validation
+layers cleanly:
 
-- **Always** run the deterministic syntactic gate `translation_router.check_candidate_dax(dax, request=req)`
-  first. It returns `{"ok", "issues", "warnings"}`: it balances parens **and** brackets and quotes
-  (stricter than `calc_to_dax.validate_dax`, which checks parens/quotes only), rejects a candidate
-  that is merely the inert stub (`0` / `BLANK()`), and rejects leftover un-translated Tableau idioms
-  (`{FIXED …}` / `{INCLUDE …}` / `{EXCLUDE …}` braces, `[Parameters].[…]` references). If `ok` is
-  `False`, **fix the candidate before going further** — never propose a candidate the gate rejects.
-  (`calc_to_dax.validate_dax(dax)` remains available as the lower-level parens/quotes check.)
-- **When data is landed**, run the **reconciliation oracle** ([`validation-reconciliation.md`](validation-reconciliation.md)):
-  evaluate the candidate against the live Power BI model and compare to the Tableau value (VizQL Data
-  Service) **at a fixed grain** within tolerance. Accept only on match; otherwise keep the honest
-  stub and mark it review-needed. This is the non-circular proof of faithfulness. The deterministic
-  core of this compare is [`scripts/translation_reconcile.py`](../scripts/translation_reconcile.py)
-  (`reconcile` / `reconcile_request` / `reconcile_all`): it gates the candidate, builds the
-  `EVALUATE ROW(…)` probe, and applies the tolerance policy, taking the Fabric and Tableau backends
-  as **injected** `fabric_oracle` / `tableau_value` hooks (nothing runs silently). It returns a
-  `verified` / `mismatch` / `not-evaluated` record per candidate.
-  - **"Data is landed" does NOT mean "deployed to Fabric."** It means the model has real rows to
-    query. A `.twbx` / `.tdsx` **embeds its extract**, so a local migration of one has data you can
-    reconcile against **without any Fabric deploy** — land the extract into the model and run the
-    oracle. Do not reason "this run is local-only, therefore there is no data, therefore skip
-    reconciliation": that is the exact trap that ships unverified DAX. Reconciliation is only
-    genuinely unavailable when the source truly carries no rows anywhere (a bare `.tds` / `.twb`
-    with neither an embedded extract nor a reachable live connection). In that one case, land the
-    gate-passing candidate but **stamp it gate-passed / not-yet-reconciled** (medium confidence) and
-    say so plainly — never call it verified.
-- **When you author more than one candidate**, rank them by the oracle rather than by eye:
-  `translation_reconcile.rank_candidates(name, [dax1, dax2, …], fabric_oracle=…, tableau_value=…)`
-  reconciles each (gate → numeric oracle) and returns them **best-first**, each with a `confidence`
-  (`high` = verified against the Tableau value · `medium` = passed the gate but not yet reconciled ·
-  `low` = proven wrong or malformed) and a one-line `reason`, plus `best` (the top non-`low`
-  candidate, or `None` when every candidate is low — author a better one). Each candidate may be a
-  raw DAX **string** or a suggestion dict carrying it under `dax` (the `suggest_assisted_dax` shape),
-  so you can rank the idiom-registry suggestions directly; `best` is always the resolved DAX string,
-  ready to hand to `approved_calc_dax`. Each ranked entry also carries an auditable `signals`
-  breakdown (`{gate, oracle, category}`) behind its grade, and a `requires_oracle` flag: for a
-  `dax_language_gap` approximation the oracle match is **mandatory**, so such a candidate is **never**
-  returned as `best` until it is VERIFIED (it stays listed at its medium grade for you to reconcile or
-  revise) — the same faithful-or-stub rule the gate enforces, applied to selection. This is the
-  optional acceleration tier's **selection** step: it ranks by **semantic equivalence, not string
-  similarity**, and — like everything in Tier 1 — lands nothing itself; the chosen candidate still flows
-  through `approved_calc_dax` after clearing the validation gate. Its `confidence` is the **semantic**
-  signal that feeds the §output-contract `confidence` field above.
-- For a `dax_language_gap` approximation, the oracle match is **mandatory** before proposing — an
-  unverifiable approximation stays a stub. (The syntactic gate emits a warning reminder for this
-  category when you thread the request through as `request=`.)
+### 1. Required offline gates (ALWAYS run; zero external services required)
+
+1. **Syntactic gate (mandatory):** run `translation_router.check_candidate_dax(dax, request=req)`.
+   It returns `{"ok", "issues", "warnings"}`: it balances parens, brackets, and quotes, rejects
+   inert stubs (`0` / `BLANK()`), and rejects leftover un-translated Tableau idioms
+   (`{FIXED …}` / `{INCLUDE …}` / `{EXCLUDE …}` braces, `[Parameters].[…]`). If `ok` is `False`,
+   fix or drop the candidate before landing.
+2. **Model reference gate (recommended / automatic under `--author`):**
+   `reference_gate.check_candidate_references(dax, surface)` verifies every `'Table'[Column]` and
+   `[Measure]` reference exists in the built TMDL (catching sanitized column names and `(copy)_NNNN`
+   collisions offline).
+3. **Offline local CSV oracle (`reconciliation_oracle.py`, automatic under `--author` /
+   `--second-compile`):**
+   - **"Data is landed" does NOT mean "deployed to Fabric" or "connected to Tableau VDS."**
+     When a local `.twbx` / `.tdsx` run already materialized extract/flat-file CSVs under `.\out`,
+     `migrate_estate.py --author .\approved_dax.json` (and `--second-compile`) automatically runs
+     the pure-Python stdlib [`scripts/reconciliation_oracle.py`](../scripts/reconciliation_oracle.py)
+     over those local CSVs — **zero Fabric deploy, zero Power BI Desktop runtime, zero Tableau VDS**.
+   - **Veto-only on proven divergence (`FAIL`):** per `reconciliation_oracle.py` and
+     `second_compiler._oracle_ok`, the local oracle rejects **`FAIL`** (proven numeric mismatch)
+     and **nothing else**. Both **`PASS`** and **`INCONCLUSIVE`** (outside its narrow single-table
+     arithmetic subset, or no CSVs on disk) **LAND**!
+   - Any candidate that clears `check_candidate_dax` + `reference_gate` and is not vetoed by `FAIL`
+     **lands immediately**. When live numeric reconciliation has not run, report it honestly as
+     **gate-passed / not-yet-reconciled** (medium confidence) — never call it "numerically verified",
+     and **never** block landing just because no live DAX engine or VDS server is connected.
+
+### 2. Optional live reconciliation (STEP 4 — post-deploy ONLY, never blocks landing)
+
+- **Only when BOTH** a live Power BI / Fabric semantic model (`ExecuteQuery`) **AND** a live
+  Tableau ground-truth source (VizQL Data Service) are actually connected, you may run
+  [`scripts/translation_reconcile.py`](../scripts/translation_reconcile.py)
+  (`reconcile` / `reconcile_request` / `reconcile_all` — see
+  [`validation-reconciliation.md`](validation-reconciliation.md)) to upgrade candidates from
+  *gate-passed* to *numerically verified* (`verified` / `mismatch` / `not-evaluated`), or use
+  `translation_reconcile.rank_candidates` when comparing multiple candidates against a live oracle.
+- For `dax_language_gap` approximations: keep the honest stub if no safe narrow approximation exists.
+  When a narrow approximation is genuinely safe (e.g. fixed-delimiter `PATH`/`SUBSTITUTE`, known
+  date format), mark it approximate with a clear caveat: if a live oracle is connected, reconcile
+  it; if running offline with no live oracle, you may still land it under an explicit user `GO` as
+  **gate-passed / approximate / not-yet-reconciled** (or keep the stub if uncertain) — never abort
+  the entire second-compiler pass for lack of VDS.
 
 ---
 
@@ -412,9 +443,12 @@ call Python. You author a JSON file and re-run the same command with `--approved
 3. **Author the DAX** for each one you can, per its category playbook above. Write column refs as
    **resolved MODEL identifiers** — `'Table'[Column_Sanitized]`, the sanitized names in the built
    model — never Tableau captions like `[Sales]`.
-4. **Gate every candidate:** `check_candidate_dax(dax, request=req)` must return `ok: True`. When
-   data is landed, also reconcile against the oracle. Fix or drop anything that fails — a stub is an
-   acceptable outcome; unvalidated live DAX is not.
+4. **Gate every candidate offline:** `check_candidate_dax(dax, request=req)` must return `ok: True`
+   (and `reference_gate.check_candidate_references` verifies model column/measure names). **Do NOT
+   require a live Power BI DAX runtime, Fabric deploy, or Tableau VDS connection to land.** When
+   you land via `--author` below, the pure-Python `reconciliation_oracle.py` automatically runs
+   offline over any materialized CSVs as a veto-only guard on proven `FAIL` (`PASS` and
+   `INCONCLUSIVE` both land). Fix or drop anything that fails a gate.
 5. **Write `approved_dax.json`** — a single JSON **object** mapping the calc's name to the DAX you
    authored (name match is case-insensitive). Two accepted value shapes, freely mixed:
 
@@ -430,10 +464,13 @@ call Python. You author a JSON file and re-run the same command with `--approved
    The loader is UTF-8-BOM tolerant and **fail-fast**: any other shape (a list, a bare string, a
    non-string `dax`) aborts the run rather than silently dropping an approval. So the file must be an
    object at the top level, nothing else.
-6. **Re-run the same migrate command with `--approved-dax`:**
+6. **Re-run the same migrate command with `--approved-dax` (or `--author` to also cascade dependents
+   and run offline reference + CSV guards automatically):**
 
    ```text
    py -3.11 "$SKILL\scripts\migrate_estate.py" -i <input> -o <output> --approved-dax approved_dax.json
+   # Or, to cascade dependents and apply offline reference_gate + veto-only CSV oracle automatically:
+   py -3.11 "$SKILL\scripts\migrate_estate.py" -i <input> -o <output> --author approved_dax.json
    ```
 
    Point `-o` at the **same** output bundle — the `--approved-dax` re-run is an intentional

@@ -8983,10 +8983,13 @@ def _render_summary_md(report):
             f"{len(review)} calculation(s) fell back to inert stubs (the original Tableau formula is "
             "preserved). The second compiler is an **opt-in** stage: offer it to the user, then run it "
             "only on an explicit GO. If they decline, this deterministic result ships as-is. Once "
-            "authorized: for each calc author a candidate DAX, validate it with "
-            "`check_candidate_dax` (and the reconciliation oracle when data is landed), then land every "
-            "validated candidate via `approved_calc_dax` and redeploy. Anything with no faithful DAX "
-            "form stays an inert stub. See "
+            "authorized: author faithful candidate DAX for root stubs (`blocked_by == []`), validate "
+            "offline with `check_candidate_dax` + `reference_gate`, and land immediately via "
+            "`--author approved_dax.json` / `--approved-dax approved_dax.json` (`approved_calc_dax` "
+            "in-process) -- **no Tableau VDS, Fabric deploy, or live DAX runtime is required to "
+            "land** (offline CSV oracle is veto-only on proven `FAIL`; live VDS reconciliation is an "
+            "optional post-deploy STEP 4 check). "
+            "Anything with no faithful DAX form stays an inert stub. See "
             "[second-compiler.md](resources/second-compiler.md).",
             "",
             "| Datasource | Calculation | Role | Category | Fallback reason | Suggestion ready |",

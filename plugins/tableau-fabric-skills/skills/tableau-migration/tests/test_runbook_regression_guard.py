@@ -81,8 +81,27 @@ def test_second_compiler_runbook_shows_exact_approved_dax_shape():
 
 def test_second_compiler_runbook_kills_the_no_data_reconcile_trap():
     text = _read(os.path.join(_RES, "second-compiler.md")).lower()
-    # A local-only run of a .twbx still has embedded extract data to reconcile against.
+    # Offline local reconciliation (reconciliation_oracle.py) does not mean deployed to Fabric or
+    # connected to Tableau VDS -- and MUST NEVER block landing on a local .twbx/.tdsx run.
     assert "does not mean" in text and "deployed to fabric" in text
+    assert "never refuse to author or land" in text
+    assert "veto-only" in text
+    assert "reconciliation_oracle.py" in text
+
+
+def test_second_compiler_runbook_opens_with_offline_quickstart_and_no_vds_gate():
+    text = _read(os.path.join(_RES, "second-compiler.md"))
+    head = text[:3200].lower()
+    assert "run this now" in head
+    assert "--author" in head and "--approved-dax" in head
+    assert "no vds" in head or "never requires tableau" in head
+    # Regression guard: SKILL.md must expose second_compiler.py + reference_gate.py +
+    # reconciliation_oracle.py and explicitly forbid blocking on VDS / live DAX runtime.
+    skill = _read(_SKILL)
+    for mod in ("second_compiler.py", "reference_gate.py", "reconciliation_oracle.py"):
+        assert mod in skill, f"SKILL.md must list {mod} so the agent can find the second-compiler tools"
+    assert "never ask for or block on tableau vds" in skill.lower()
+    assert "accept it **only** if reconciliation passes" not in skill.lower()
 
 
 def test_calc_runbook_has_no_banned_rerun_language():

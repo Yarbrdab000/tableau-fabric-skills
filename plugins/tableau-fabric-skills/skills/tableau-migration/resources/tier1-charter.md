@@ -155,15 +155,19 @@ The charter only *classifies*; these components *act* (full contract in
    request (formula, typed fields, target grain, category, guidance).
 4. **Agent** supplies the missing intent for the category and authors the **leanest faithful**
    candidate (the leanness ladder in `second-compiler.md`).
-5. **Validation gate (always):** `check_candidate_dax` — balanced delimiters, not an inert stub, no
-   leftover Tableau idioms.
-6. **Reconciliation oracle (when data is landed):**
-   [`translation_reconcile.py`](../scripts/translation_reconcile.py) evaluates the candidate against
-   the live model and compares to the Tableau value at a fixed grain within tolerance (see
-   [`validation-reconciliation.md`](validation-reconciliation.md)). For a `dax_language_gap`
-   approximation this match is **mandatory** before landing.
-7. **Landing** — only a human-approved candidate flips live via `approved_calc_dax` (the `!` prefix
-   marks "not from the trusted deterministic path").
+5. **Offline validation gates (always):** `check_candidate_dax` (syntactic) + `reference_gate`
+   (TMDL column/measure existence) + automatic offline veto-only CSV `reconciliation_oracle.py`
+   under `--author` / `--second-compile` (rejects proven `FAIL` only; `PASS` and `INCONCLUSIVE`
+   both land). **No Fabric deploy, Power BI Desktop runtime, or Tableau VDS connection is required
+   to land.**
+6. **Optional live reconciliation (post-deploy STEP 4):** when BOTH a live Fabric model and
+   Tableau VDS are connected, [`translation_reconcile.py`](../scripts/translation_reconcile.py)
+   compares live values at a fixed grain within tolerance (see
+   [`validation-reconciliation.md`](validation-reconciliation.md)) to upgrade candidates from
+   *gate-passed* to *numerically verified*.
+7. **Landing** — once the user replies `GO` to the second-compiler offer, gate-passing candidates
+   land automatically via `--author` / `--approved-dax` / `approved_calc_dax` (the `!` prefix marks
+   "not from the trusted deterministic path").
 
 ---
 

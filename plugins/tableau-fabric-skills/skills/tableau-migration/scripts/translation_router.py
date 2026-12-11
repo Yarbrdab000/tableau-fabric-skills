@@ -87,10 +87,11 @@ _GUIDANCE = {
         "builds a field-parameter table per swap, and emit_value_parameters() builds the what-if "
         "table + value measure and returns a param_resolver that inlines the selection. Parse the "
         "parameter definitions from the .twb/.tds with parse_parameters() first. Rebind the calc to "
-        "the selected value; oracle-verify at a fixed selection when data is landed. If a finite "
-        "string parameter instead switches a row-level date between Daily, Weekly, and Monthly, "
-        "do not put SELECTEDVALUE in a refresh-time column. Create one static date column per "
-        "grain, using the source week start, and build a field parameter over those columns. Use "
+        "the selected value; gate offline with check_candidate_dax + reference_gate before landing "
+        "(live VDS reconciliation is an optional post-deploy STEP 4 check, never required to land). "
+        "If a finite string parameter instead switches a row-level date between Daily, Weekly, and "
+        "Monthly, do not put SELECTEDVALUE in a refresh-time column. Create one static date column "
+        "per grain, using the source week start, and build a field parameter over those columns. Use "
         "that field parameter in a single-select slicer and replace the stub in the visual's "
         "grouping field well with the field parameter. Save the Tableau default and verify the "
         "grouping and values at each selection. This is manual; keep the stub in review. See "
@@ -111,7 +112,8 @@ _GUIDANCE = {
         "guess. Decide the intended grain and outer aggregation: INCLUDE adds a group to the current "
         "context (CALCULATE over a SUMMARIZE/added column), EXCLUDE removes dimensions "
         "(CALCULATE(..., REMOVEFILTERS(dims))), and a bare LOD usually needs an explicit outer "
-        "aggregate. Choose the leanest faithful shape and oracle-verify it before proposing."
+        "aggregate. Choose the leanest faithful shape and validate offline with check_candidate_dax + "
+        "reference_gate before landing (live VDS reconciliation is optional post-deploy, never a blocker)."
     ),
     DAX_LANGUAGE_GAP: (
         "No faithful native DAX form exists for this construct: regex (no DAX engine); "
@@ -122,7 +124,8 @@ _GUIDANCE = {
         "internal addressing/row order); case-sensitive ordered text comparison. Any candidate is an "
         "APPROXIMATION -- author it only if the real usage is narrow enough to be safe (e.g. a fixed "
         "delimiter via PATH/SUBSTITUTE, a known date format), mark it approximate with a clear caveat, "
-        "and oracle-verify. If it cannot be made faithful, keep the honest stub."
+        "and gate offline with check_candidate_dax + reference_gate (reconcile live post-deploy if "
+        "available, never block offline landing on VDS). If no safe approximation exists, keep the honest stub."
     ),
     TYPE_OR_SHAPE_MISMATCH: (
         "The deterministic engine refused on a typing/parse/shape mismatch (inconsistent IF/CASE "
@@ -133,24 +136,25 @@ _GUIDANCE = {
         "calc to a measure instead of a calculated column, or -- for a row-level expression with no "
         "aggregation (e.g. IF [Region]=\"east\" THEN [Sales] END) -- either wrap it in the intended "
         "aggregation (SUM/MIN/...) to write the measure, exactly as the SUM(...) West-Sales form "
-        "shows, or write it as a calculated column. Then run check_candidate_dax and (when data is "
-        "landed) the reconciliation oracle before proposing -- there is no deterministic re-run; the "
-        "repaired expression is yours."
+        "shows, or write it as a calculated column. Then run check_candidate_dax + reference_gate "
+        "and land via --author / --approved-dax (no live VDS/Fabric runtime required) -- there is "
+        "no deterministic re-run; the repaired expression is yours."
     ),
     UNRESOLVED_REFERENCE: (
         "A referenced field, dimension, or calc could not be bound (unresolved/ambiguous name, terms "
         "spanning multiple tables, or an unsupported field type). Resolve the binding yourself: choose "
         "the correct 'Table'[Column] qualifier or the relationship path, and if it points at another "
         "stubbed calc, author that calc's DAX first. Then write the faithful expression using the "
-        "resolved model identifiers and validate it (check_candidate_dax, plus the reconciliation "
-        "oracle when data is landed). Resolving the reference does not re-invoke Tier 0 -- once it "
-        "binds, YOU author the DAX."
+        "resolved model identifiers and validate offline (check_candidate_dax + reference_gate) "
+        "before landing via --author / --approved-dax (no live VDS/Fabric runtime required). "
+        "Resolving the reference does not re-invoke Tier 0 -- once it binds, YOU author the DAX."
     ),
     UNSUPPORTED_OTHER: (
         "Not matched to a specific category. A faithful DAX form may still exist (for example "
         "CORR/COVAR/COVARP via a VAR/RETURN closed form, or an aggregate the deterministic tier has "
         "not yet wired). Assess the formula, author a candidate at the right grain, and validate "
-        "(oracle when data is landed) before proposing it; otherwise keep the stub."
+        "offline (check_candidate_dax + reference_gate) before landing via --author / --approved-dax "
+        "(no live VDS/Fabric runtime required); otherwise keep the stub."
     ),
 }
 

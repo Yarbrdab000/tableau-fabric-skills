@@ -118,12 +118,13 @@ See `calc-to-dax.md`.
 Tier 0; the moment it leaves any calc as a stub (`needs_review_total > 0`), **present the stubbed calcs
 and ask the user whether to run the LLM-assisted second compiler (Tier 1)** — always offer it when a stub
 remains, but run it **only** on an explicit `GO`. If the user declines, the deterministic result ships
-as-is with every stub's `TableauFormula` preserved. Once the user says `GO`, run the pass in full: for
-each stubbed calc, read its categorized handoff request, author the leanest faithful candidate DAX,
-**validate** it (`check_candidate_dax` always; the reconciliation oracle when data is landed), and **land
-every validated candidate automatically via `approved_calc_dax`** (no per-calc approval). The validation
-gate, not a person, is the faithfulness guarantee — a candidate that cannot be validated stays an inert
-stub. Full playbook: `second-compiler.md`.
+as-is with every stub's `TableauFormula` preserved. Once the user says `GO`, run the pass offline in full:
+for each root stubbed calc (`blocked_by == []`), read its categorized handoff request, author the leanest
+faithful candidate DAX, **validate** it offline (`check_candidate_dax` + `reference_gate`, plus automatic
+veto-only CSV `reconciliation_oracle.py` under `--author`), and **land every gate-passing candidate
+automatically via `--author` / `--approved-dax` / `approved_calc_dax`** (no per-calc approval, and
+**never** block on Tableau VDS, Fabric, or a local DAX runtime). Live VDS reconciliation is an optional
+post-deploy STEP 4 check. Full playbook: `second-compiler.md`.
 
 ## Phase 5 — Connection → M partition + bind
 

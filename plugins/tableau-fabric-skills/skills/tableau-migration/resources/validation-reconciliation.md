@@ -105,13 +105,14 @@ What the module guarantees, matching the policy above:
 
 ---
 
-## Optional: validation-gated LLM fallback
+## Optional: live verification of second-compiler measures
 
-For measures that currently fall back to a `= 0` stub, an agent — grounded by the preserved `TableauFormula`
-annotation and `semantic-model-authoring`'s `dax-guidelines` — may *attempt* a DAX translation. **Accept it
-only if this reconciliation passes**; otherwise keep the inert stub. This widens effective coverage without
-weakening the deterministic core, but it is **opt-in** because it introduces an LLM into an otherwise
-deterministic pipeline.
+Live `ExecuteQuery` vs Tableau VDS reconciliation is an **optional post-deploy verification step
+(STEP 4)** — **never a prerequisite** to authoring or landing second-compiler DAX on a local run
+(where offline `check_candidate_dax` + `reference_gate` + veto-only CSV `reconciliation_oracle.py`
+govern landing; see [`second-compiler.md`](second-compiler.md)). Once a model IS deployed and
+credentials are bound, running this live reconciliation upgrades gate-passed second-compiler
+measures from *gate-passed / not-yet-reconciled* to *verified* (or flags a proven `mismatch`).
 
 ---
 

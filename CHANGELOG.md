@@ -14,6 +14,19 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.430.0` -> `2.431.0`): remove false VDS / live-DAX-runtime blocker on the second compiler and surface offline landing commands up front.**
+  Rewrite the second-compiler validation contract across `resources/second-compiler.md`, `SKILL.md`,
+  `resources/tier1-charter.md`, `resources/validation-reconciliation.md`,
+  `resources/migration-orchestrator.md`, `scripts/translation_router.py`, and `scripts/migrate_estate.py`
+  so agents never refuse to author or land second-compiler DAX on local runs (including data-bearing
+  `.twbx`/`.tdsx` workbooks) for lack of Tableau VizQL Data Service (VDS), Fabric `ExecuteQuery`, or
+  a local Power BI Desktop DAX runtime. Add a 3-step offline quickstart (`--author` / `--approved-dax`)
+  at the top of `second-compiler.md`, list `second_compiler.py`, `reference_gate.py`,
+  `reconciliation_oracle.py`, and `translation_reconcile.py` in `SKILL.md`'s Bundled Scripts table,
+  align prose with `reconciliation_oracle.py` / `second_compiler._oracle_ok`'s actual veto-only
+  `FAIL` contract (`PASS` and `INCONCLUSIVE` both land; live VDS is an optional post-deploy STEP 4
+  check), and add regression guards in `tests/test_runbook_regression_guard.py`.
+
 - **`tableau-migration` (skill `2.429.0` -> `2.430.0`): collision-proof `picker_domains_by_table` and separate `dynamic_label_spec` vs `dynamic_title_spec` emission.**
   Emit `picker_domains_by_table` keyed by unique table name in `parameters.emit_value_parameters`
   (and reject ambiguous fallback keys in `assemble_model._classify_parameters`) so colliding
