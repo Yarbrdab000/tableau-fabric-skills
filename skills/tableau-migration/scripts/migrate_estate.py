@@ -2396,9 +2396,31 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                     json.dumps(field, sort_keys=True),
                     tuple((rf["table"], rf["predicate_dax"]) for rf in row_filters),
                 )
-                pending.append((proj, key, base_dax))
+                pending.append((proj, "field", proj, key, base_dax))
             if failed:
                 break
+        if not failed and _vt == "cardVisual":
+            for ref_entry in ((vis.get("objects") or {}).get("referenceLabel") or []):
+                if not isinstance(ref_entry, dict):
+                    continue
+                val_box = (ref_entry.get("properties") or {}).get("value")
+                field = val_box.get("expr") if isinstance(val_box, dict) else None
+                if not (isinstance(field, dict) and ("Measure" in field or "Aggregation" in field)):
+                    continue
+                base_dax = _projection_base_dax(field)
+                if not base_dax:
+                    failed = True
+                    break
+                key = (
+                    json.dumps(field, sort_keys=True),
+                    tuple((rf["table"], rf["predicate_dax"]) for rf in row_filters),
+                )
+                ref_name = (
+                    ((field.get("Measure") or {}).get("Property"))
+                    or ((((field.get("Aggregation") or {}).get("Expression") or {}).get("Column") or {}).get("Property"))
+                    or "KPI"
+                )
+                pending.append((val_box, "expr", {"field": field, "nativeQueryRef": ref_name}, key, base_dax))
         if failed:
             continue
         if not pending:
@@ -2495,15 +2517,15 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
             continue
 
         field_remap = {}
-        for proj, key, base_dax in pending:
-            old_field = proj.get("field")
+        for target_dict, target_key, name_proj, key, base_dax in pending:
+            old_field = target_dict.get(target_key)
             wrap = wrap_cache.get(key)
             if wrap is None:
                 srcs = sorted(
                     {s.get("token") for s in (specs or []) if s.get("token")}
                     | {b.get("calc_name") for b in active_buckets if b.get("calc_name")}
                 )
-                name = _wrapper_measure_name(proj, row_filters, reserved_lower)
+                name = _wrapper_measure_name(name_proj, row_filters, reserved_lower)
                 filters = ", ".join(
                     f"FILTER({_dax_table_ref(rf['table'])}, {rf['predicate_dax']})"
                     for rf in row_filters
@@ -2521,7 +2543,7 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                     "filtered by %s" % ", ".join(srcs) if srcs else "",
                     dax,
                     translated_by=tby,
-                    format_string=_inherited_format_string(proj.get("field"), format_index))
+                    format_string=_inherited_format_string(old_field, format_index))
                 wrap = {"name": name, "block": block, "dax": dax}
                 wrap_cache[key] = wrap
                 measure_blocks.append(block)
@@ -2533,7 +2555,7 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
             }
             if isinstance(old_field, dict):
                 field_remap[json.dumps(old_field, sort_keys=True)] = new_field
-            proj["field"] = new_field
+            target_dict[target_key] = new_field
 
         # Keep visual.query.sortDefinition synchronized with wrapped projections: Power BI silently
         # ignores any sortDefinition whose field is no longer in queryState (falling back to
@@ -3230,18 +3252,44 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
         active_lit = _dax_param_literal(first_pair.get("active_val"), p_dtype)
         complete_pair_ids = set()
 
-        # Case 1: equal-slot KPI card swap (multiRowCard / cardVisual) — supports 2-way and N-way swaps
+        # Case 1: equal-slot KPI card swap (multiRowCard / cardVisual) — supports 2-way and N-way swaps,
+        # including hero + stacked referenceLabel cardVisuals (swapping both values and dynamic labels).
         card_pairs = [p for p in vpairs if p.get("collapsed_visual_type") == "card"]
         if vtype in ("multiRowCard", "cardVisual") and card_pairs:
             role = "Values" if "Values" in qs else ("Data" if "Data" in qs else None)
             a_projs = (qs.get(role) or {}).get("projections") or [] if role else []
-            if role and a_projs:
+            active_slots = [
+                (ap, "field", ap.get("nativeQueryRef") or "KPI", None)
+                for ap in a_projs
+            ]
+            if vtype == "cardVisual":
+                ref_entries = []
+                for idx_r, re_item in enumerate(((vis.get("objects") or {}).get("referenceLabel") or [])):
+                    if not isinstance(re_item, dict):
+                        continue
+                    val_box = (re_item.get("properties") or {}).get("value")
+                    if not (isinstance(val_box, dict) and isinstance(val_box.get("expr"), dict)):
+                        continue
+                    sel = re_item.get("selector") or {}
+                    order_v = sel.get("order") if isinstance(sel.get("order"), int) else idx_r
+                    ef = val_box["expr"]
+                    rname = (
+                        ((ef.get("Measure") or {}).get("Property"))
+                        or ((((ef.get("Aggregation") or {}).get("Expression") or {}).get("Column") or {}).get("Property"))
+                        or "KPI"
+                    )
+                    ref_entries.append((order_v, idx_r, val_box, "expr", rname, sel.get("id")))
+                ref_entries.sort(key=lambda t: (t[0], t[1]))
+                for _ov, _ir, vb, vk, rn, rid in ref_entries:
+                    active_slots.append((vb, vk, rn, rid))
+
+            if role and active_slots:
                 valid_states = []
                 for cp_pair in card_pairs:
                     c_projs = (((cp_pair.get("collapsed_state") or {}).get("Values")
                                 or (cp_pair.get("collapsed_state") or {}).get("Data")
                                 or {}).get("projections") or [])
-                    if len(c_projs) == len(a_projs):
+                    if len(c_projs) == len(active_slots):
                         valid_states.append((
                             _dax_param_literal(cp_pair.get("collapsed_val"), p_dtype),
                             c_projs,
@@ -3250,8 +3298,9 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                         ))
                 if valid_states:
                     slot_failed = False
-                    for slot_i, ap in enumerate(a_projs):
-                        af = ap.get("field")
+                    ref_titles_list = ((vis.get("objects") or {}).get("referenceLabelTitle") or [])
+                    for slot_i, (target_dict, target_key, slot_label, ref_id) in enumerate(active_slots):
+                        af = target_dict.get(target_key)
                         if not isinstance(af, dict):
                             slot_failed = True
                             continue
@@ -3283,27 +3332,73 @@ def _apply_parameter_sheet_swap_merges(report_parts, model_parts, rebuilt, param
                             if fmt is None:
                                 fmt = _inherited_format_string(cf, format_index)
                             state_branches.append((clit, c_dax))
-                        if not (state_branches and any_diff):
-                            continue
-                        sw_args = [f"{active_lit}, {a_dax}"] + [f"{cl}, {cd}" for cl, cd in state_branches]
-                        sw_dax = f"SWITCH({p_ref}, {', '.join(sw_args)})"
-                        ws_desc = " <-> ".join([str(first_pair.get("active_ws") or "")]
-                                               + [str(st[3].get("collapsed_ws") or "") for st in valid_states])
-                        mname = _unique_swap_measure_name(
-                            ap.get("nativeQueryRef") or "KPI", "(Swap)", reserved_lower)
-                        measure_blocks.append(_tg.generate_measure_tmdl(
-                            mname,
-                            f"sheet swap {ws_desc}",
-                            sw_dax,
-                            translated_by="deterministic (parameter sheet-swap merge)",
-                            format_string=fmt))
-                        ap["field"] = {
-                            "Measure": {
-                                "Expression": {"SourceRef": {"Entity": "_Measures"}},
-                                "Property": mname,
+                        if state_branches and any_diff:
+                            sw_args = [f"{active_lit}, {a_dax}"] + [f"{cl}, {cd}" for cl, cd in state_branches]
+                            sw_dax = f"SWITCH({p_ref}, {', '.join(sw_args)})"
+                            ws_desc = " <-> ".join([str(first_pair.get("active_ws") or "")]
+                                                   + [str(st[3].get("collapsed_ws") or "") for st in valid_states])
+                            mname = _unique_swap_measure_name(slot_label, "(Swap)", reserved_lower)
+                            measure_blocks.append(_tg.generate_measure_tmdl(
+                                mname,
+                                f"sheet swap {ws_desc}",
+                                sw_dax,
+                                translated_by="deterministic (parameter sheet-swap merge)",
+                                format_string=fmt))
+                            target_dict[target_key] = {
+                                "Measure": {
+                                    "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                    "Property": mname,
+                                }
                             }
-                        }
-                        changed = True
+                            changed = True
+                        # When a referenceLabel slot carries differing custom prefix text across
+                        # swap branches (e.g. "vs PY" <-> "vs Goal"), emit a live SWITCH text
+                        # measure and bind referenceLabelTitle.titleText to it.
+                        if ref_id and isinstance(ref_titles_list, list):
+                            title_entry = next(
+                                (te for te in ref_titles_list
+                                 if isinstance(te, dict) and (te.get("selector") or {}).get("id") == ref_id),
+                                None,
+                            )
+                            if title_entry is not None:
+                                tprops = title_entry.get("properties") or {}
+                                raw_lit = (((tprops.get("titleText") or {}).get("expr") or {}).get("Literal") or {}).get("Value")
+                                if isinstance(raw_lit, str) and len(raw_lit) >= 2 and raw_lit[0] == "'" and raw_lit[-1] == "'":
+                                    a_pref = raw_lit[1:-1].replace("''", "'")
+                                    pref_branches = []
+                                    pref_diff = False
+                                    for clit, _cp_projs, _ef, _cp in valid_states:
+                                        cprefs = _cp.get("collapsed_kpi_prefixes")
+                                        if isinstance(cprefs, list) and slot_i < len(cprefs) and cprefs[slot_i]:
+                                            c_pref = str(cprefs[slot_i])
+                                            if c_pref != a_pref:
+                                                pref_diff = True
+                                            pref_branches.append((clit, c_pref))
+                                    if pref_diff and pref_branches:
+                                        esc_a = a_pref.replace('"', '""')
+                                        lbl_args = [f'{active_lit}, "{esc_a}"'] + [
+                                            f'{cl}, "{cp_txt.replace(chr(34), chr(34) * 2)}"'
+                                            for cl, cp_txt in pref_branches
+                                        ]
+                                        lbl_dax = f"SWITCH({p_ref}, {', '.join(lbl_args)})"
+                                        lbl_name = _unique_swap_measure_name(
+                                            f"{a_pref} Label", "(Swap)", reserved_lower)
+                                        measure_blocks.append(_tg.generate_measure_tmdl(
+                                            lbl_name,
+                                            f"sheet swap label {a_pref}",
+                                            lbl_dax,
+                                            translated_by="deterministic (parameter sheet-swap merge)"))
+                                        tprops["show"] = {"expr": {"Literal": {"Value": "true"}}}
+                                        tprops["titleContentType"] = {"expr": {"Literal": {"Value": "'custom'"}}}
+                                        tprops["titleText"] = {
+                                            "expr": {
+                                                "Measure": {
+                                                    "Expression": {"SourceRef": {"Entity": "_Measures"}},
+                                                    "Property": lbl_name,
+                                                }
+                                            }
+                                        }
+                                        changed = True
                     if changed and not slot_failed:
                         complete_pair_ids.update(id(st[3]) for st in valid_states)
 

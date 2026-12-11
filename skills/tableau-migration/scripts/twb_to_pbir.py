@@ -5547,12 +5547,103 @@ def _parse_customized_label_meta(all_panes):
                             "token": htok,
                             "suffix": (" " + suff) if suff else "",
                         }
+        # Extract per-token font sizes and hero-vs-submetric line structure from customized-label
+        # so multi-metric Tableau BAN cards (1 big hero value over stacked delta/baseline lines)
+        # rebuild as a single-hero Power BI cardVisual with stacked native referenceLabels instead
+        # of 3 equal-sized side-by-side callout columns.
+        token_sizes = {}
+        for r in runs:
+            txt = _strip_label_control(r.text or "")
+            if not txt:
+                continue
+            try:
+                sz = float(r.get("fontsize")) if r.get("fontsize") else 0.0
+            except (TypeError, ValueError):
+                sz = 0.0
+            for m_tok in _LABEL_TOKEN_REF_RE.finditer(txt):
+                tk = _split_token(m_tok.group(1))
+                if tk not in token_sizes or sz > token_sizes[tk]:
+                    token_sizes[tk] = sz
+
+        hero_kpi_sub_meta = None
+        if headline_token and best_size >= 14.0 and len(tokens_in_order) >= 2:
+            # Locate the headline token at its largest-font occurrence in the concatenated template
+            # (so a smaller occurrence in a header line cannot swallow the hero line).
+            m_head = None
+            offset = 0
+            for r in runs:
+                raw_r = r.text or ""
+                try:
+                    rsz = float(r.get("fontsize")) if r.get("fontsize") else 0.0
+                except (TypeError, ValueError):
+                    rsz = 0.0
+                if rsz == best_size:
+                    for m_tok in _LABEL_TOKEN_REF_RE.finditer(raw_r):
+                        if _split_token(m_tok.group(1)) == headline_token:
+                            m_head = offset + m_tok.end()
+                            break
+                if m_head is not None:
+                    break
+                offset += len(raw_r)
+            if m_head is None:
+                for m_tok in _LABEL_TOKEN_REF_RE.finditer(full):
+                    if _split_token(m_tok.group(1)) == headline_token:
+                        m_head = m_tok.end()
+                        break
+            if m_head is not None:
+                tail = full[m_head:]
+                sub_meta = {}
+                for raw_line in re.split(r"\r?\n", tail):
+                    line_matches = list(_LABEL_TOKEN_REF_RE.finditer(raw_line))
+                    if not line_matches:
+                        continue
+                    for idx_m, m_cur in enumerate(line_matches):
+                        tk = _split_token(m_cur.group(1))
+                        if tk == headline_token or tk in sub_meta:
+                            continue
+                        prev_end = line_matches[idx_m - 1].end() if idx_m > 0 else 0
+                        seg_before = raw_line[prev_end:m_cur.start()]
+                        prefix_text = re.sub(r"\s+", " ", seg_before.replace("\u00c6", "")).strip()
+                        # Collect adjacent preceding tokens on the same line separated only by
+                        # whitespace / Æ (e.g. mutually exclusive ▲/▼/● glyph arrow calcs).
+                        preceding_tokens = []
+                        if not prefix_text:
+                            j = idx_m - 1
+                            while j >= 0:
+                                gap = raw_line[line_matches[j].end():line_matches[j + 1].start()]
+                                if gap.replace("\u00c6", "").strip():
+                                    break
+                                preceding_tokens.insert(0, _split_token(line_matches[j].group(1)))
+                                j -= 1
+                        following_token = None
+                        suffix_text = ""
+                        if idx_m + 1 < len(line_matches):
+                            gap_after = raw_line[m_cur.end():line_matches[idx_m + 1].start()]
+                            if not gap_after.replace("\u00c6", "").strip():
+                                following_token = _split_token(line_matches[idx_m + 1].group(1))
+                        else:
+                            seg_after = raw_line[m_cur.end():]
+                            suffix_text = re.sub(r"\s+", " ", seg_after.replace("\u00c6", "")).strip()
+                        sub_meta[tk] = {
+                            "prefix_text": prefix_text,
+                            "suffix_text": suffix_text,
+                            "preceding_tokens": preceding_tokens,
+                            "following_token": following_token,
+                            "size": token_sizes.get(tk, 0.0),
+                        }
+                # Confirm at least one sub-metric token genuinely has a smaller font than the hero.
+                if any(info["size"] < best_size for info in sub_meta.values()):
+                    hero_kpi_sub_meta = sub_meta
+
         is_bold_label = any((r.get("bold") or "").lower() == "true"
                             for r in _findall_local(ft, "run"))
         return {
             "has_customized_label": True,
             "tokens_in_order": tokens_in_order,
             "headline_token": headline_token,
+            "headline_size": best_size,
+            "token_sizes": token_sizes,
+            "hero_kpi_sub_meta": hero_kpi_sub_meta,
             "static_header": static_header,
             "static_template": static_template,
             "single_token_template": single_token_template,
@@ -9246,46 +9337,7 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
             # single-glyph trend-arrow string indicators (▲/▼/●/↑/↓) when numeric KPI measures exist
             # so multiRowCard/cardVisual never renders blank arrow rows, while preserving real text
             # KPIs (e.g. Status / Category) and disclosing any overflow beyond 6 slots.
-            _GLYPH_CHARS = set("\u25b2\u25bc\u25cf\u25b3\u25bd\u2191\u2193\u2192\u2190\u25c0\u25b6\u2605\u25a0\u25c6\u2022")
-
-            def _is_glyph_indicator(field):
-                if (field.get("datatype") or "").lower() != "string":
-                    return False
-                f_str = field.get("formula") or ""
-                if f_str:
-                    lits = [m.group(1) if m.group(1) is not None else m.group(2)
-                            for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'', f_str)]
-                    if lits and all(len(s.strip()) == 0 or (len(s.strip()) <= 2 and any(ch in _GLYPH_CHARS for ch in s))
-                                    for s in lits):
-                        return True
-                return False
-
-            vals = _dedupe(values(rows) + values(cols)
-                           + values(label_fields)
-                           + ([size] if size and size["kind"] == "value" else []))
-            num_vals = [f for f in vals if (f.get("datatype") or "").lower() != "string"]
-            clm = ws.get("custom_label_meta") or {}
-            if num_vals and clm.get("has_customized_label") and len(num_vals) < len(vals):
-                non_glyph = [f for f in vals if not _is_glyph_indicator(f)]
-                if non_glyph:
-                    vals = non_glyph
-            if len(vals) > 1 and clm.get("tokens_in_order"):
-                order_map = {tok: idx for idx, tok in enumerate(clm["tokens_in_order"])}
-                headline_tok = clm.get("headline_token")
-                # Keep measures referenced in the customized-label (in template order, headline first).
-                in_tmpl = [f for f in vals if f.get("label_token") in order_map]
-                if in_tmpl:
-                    in_tmpl.sort(key=lambda f: (
-                        0 if f.get("label_token") == headline_tok else 1,
-                        order_map.get(f.get("label_token"), 999),
-                    ))
-                    if len(in_tmpl) > 6:
-                        warnings.append(_warn(
-                            "worksheet", ws["name"],
-                            f"KPI card displays {len(in_tmpl)} measures in its customized label; "
-                            f"truncated to the first 6 for Power BI cardVisual readability"))
-                        in_tmpl = in_tmpl[:6]
-                    vals = in_tmpl
+            vals = _card_ordered_value_fields(ws, warnings=warnings)
             if vals:
                 _pairs = []
                 _projs = _role_projections(vals, model_table, field_map, used_refs,
@@ -12759,6 +12811,333 @@ def _short_kpi_display_name(raw_name):
     return s or raw_name
 
 
+_GLYPH_INDICATOR_CHARS = set("\u25b2\u25bc\u25cf\u25b3\u25bd\u2191\u2193\u2192\u2190\u25c0\u25b6\u2605\u25a0\u25c6\u2022")
+
+
+def _is_glyph_indicator_field(field):
+    """True when ``field`` is a Tableau string calc that emits only single-glyph trend arrows."""
+    if not isinstance(field, dict) or (field.get("datatype") or "").lower() != "string":
+        return False
+    f_str = field.get("formula") or ""
+    if f_str:
+        lits = [m.group(1) if m.group(1) is not None else m.group(2)
+                for m in re.finditer(r'"([^"]*)"|\'([^\']*)\'', f_str)]
+        if lits and all(len(s.strip()) == 0 or (len(s.strip()) <= 2 and any(ch in _GLYPH_INDICATOR_CHARS for ch in s))
+                        for s in lits):
+            return True
+    return False
+
+
+def _card_ordered_value_fields(ws, warnings=None):
+    """Return ordered value-kind fields for a ``VT_CARD`` worksheet (headline first, glyph arrows omitted)."""
+    rows = ws.get("rows") or []
+    cols = ws.get("cols") or []
+    enc = ws.get("encodings") or {}
+    label = enc.get("label")
+    label_fields = enc.get("label_fields") or ([label] if label else [])
+    size = enc.get("size")
+    vals = _dedupe([f for f in rows if f["kind"] == "value"]
+                   + [f for f in cols if f["kind"] == "value"]
+                   + [f for f in label_fields if f["kind"] == "value"]
+                   + ([size] if size and size["kind"] == "value" else []))
+    num_vals = [f for f in vals if (f.get("datatype") or "").lower() != "string"]
+    clm = ws.get("custom_label_meta") or {}
+    if num_vals and clm.get("has_customized_label") and len(num_vals) < len(vals):
+        non_glyph = [f for f in vals if not _is_glyph_indicator_field(f)]
+        if non_glyph:
+            vals = non_glyph
+    if len(vals) > 1 and clm.get("tokens_in_order"):
+        order_map = {tok: idx for idx, tok in enumerate(clm["tokens_in_order"])}
+        headline_tok = clm.get("headline_token")
+        in_tmpl = [f for f in vals if f.get("label_token") in order_map]
+        if in_tmpl:
+            in_tmpl.sort(key=lambda f: (
+                0 if f.get("label_token") == headline_tok else 1,
+                order_map.get(f.get("label_token"), 999),
+            ))
+            if len(in_tmpl) > 6:
+                if warnings is not None:
+                    warnings.append(_warn(
+                        "worksheet", ws["name"],
+                        f"KPI card displays {len(in_tmpl)} measures in its customized label; "
+                        f"truncated to the first 6 for Power BI cardVisual readability"))
+                in_tmpl = in_tmpl[:6]
+            vals = in_tmpl
+    return vals
+
+
+def _build_hero_kpi_refs(ws, state, model_table, field_map):
+    """Build Hero + stacked Reference Label metadata for a Tableau BAN KPI card, or ``None``.
+
+    Fires ONLY when:
+      1. ``ws["custom_label_meta"]["hero_kpi_sub_meta"]`` detected a strictly larger headline
+         token above smaller secondary tokens;
+      2. ``state["Values"]["projections"]`` has 2..6 clean model projections (no hidden or
+         ``NativeVisualCalculation`` COALESCE projections); and
+      3. slot 0 matches ``headline_token``.
+
+    Equal-peer KPI strips (e.g. ``[:Measure Names]`` / ``[Multiple Values]``) and single-value
+    cards return ``None`` and stay untouched.
+    """
+    if not isinstance(ws, dict) or ws.get("header_label_card"):
+        return None
+    clm = ws.get("custom_label_meta") or {}
+    sub_meta = clm.get("hero_kpi_sub_meta")
+    headline_tok = clm.get("headline_token")
+    if not (sub_meta and headline_tok):
+        return None
+    projs = ((state or {}).get("Values") or {}).get("projections") or []
+    if not (2 <= len(projs) <= 6):
+        return None
+    if any(p.get("hidden") or "NativeVisualCalculation" in (p.get("field") or {}) for p in projs):
+        return None
+    vals = _card_ordered_value_fields(ws)
+    if len(vals) != len(projs) or vals[0].get("label_token") != headline_tok:
+        return None
+    headline_size = float(clm.get("headline_size") or 0.0)
+    # Every sub-metric must be strictly smaller than the hero headline (ignoring excluded glyph
+    # indicator tokens); equal-sized peer metrics stay a multi-projection cardVisual.
+    sub_tokens = [f.get("label_token") for f in vals[1:]]
+    if not any((sub_meta.get(tk) or {}).get("size", 0.0) < headline_size for tk in sub_tokens):
+        return None
+
+    enc = ws.get("encodings") or {}
+    label = enc.get("label")
+    label_fields = enc.get("label_fields") or ([label] if label else [])
+    glyph_tokens = {f.get("label_token") for f in label_fields
+                    if f.get("label_token") and _is_glyph_indicator_field(f)}
+    dim_by_token = {f.get("label_token"): f for f in label_fields
+                    if f.get("label_token") and f.get("kind") != "value"}
+
+    subs = []
+    for f, p in zip(vals[1:], projs[1:]):
+        tok = f.get("label_token")
+        info = sub_meta.get(tok) or {}
+        has_arrow = any(pt in glyph_tokens for pt in (info.get("preceding_tokens") or ()))
+        detail_expr = None
+        ftok = info.get("following_token")
+        if ftok and ftok in dim_by_token:
+            ent, prop, binding = _apply_override(dim_by_token[ftok], model_table, field_map)
+            if binding == "column" and ent and prop:
+                detail_expr = {
+                    "Aggregation": {
+                        "Expression": {
+                            "Column": {
+                                "Expression": {"SourceRef": {"Entity": ent}},
+                                "Property": prop,
+                            }
+                        },
+                        "Function": 3,
+                    }
+                }
+        subs.append({
+            "prefix_text": info.get("prefix_text") or "",
+            "suffix_text": info.get("suffix_text") or "",
+            "has_arrow_prefix": has_arrow,
+            "detail_expr": detail_expr,
+            "format": p.get("format"),
+            "nativeQueryRef": p.get("nativeQueryRef") or f.get("caption") or "",
+        })
+    return {
+        "headline_size": clm.get("headline_size") or 24.0,
+        "subs": subs,
+    }
+
+
+def _arrow_custom_format(base_fmt, *, has_arrow=False, suffix_text=""):
+    """Build a Power BI custom format string with optional ``▲``/``▼`` arrows and quoted suffix."""
+    fmt = (base_fmt or "").strip()
+    if not fmt and not has_arrow and not suffix_text:
+        return None
+    if not fmt:
+        fmt = "#,##0;-#,##0;0"
+    suf = ""
+    if suffix_text:
+        escaped = suffix_text.replace('"', '""')
+        suf = f'" {escaped}"'
+    if not has_arrow:
+        if not suf:
+            return fmt
+        parts = fmt.split(";")
+        return ";".join(p + suf for p in parts[:3])
+    parts = [p.strip() for p in fmt.split(";")]
+    pos = parts[0] or "#,##0"
+    neg = parts[1] if len(parts) >= 2 and parts[1] else f"-{pos}"
+    if len(parts) >= 3 and parts[2]:
+        zero = parts[2]
+    else:
+        zero = "0.0%" if "%" in pos else ("0.0" if ".0" in pos else "0")
+    if "\u25b2" not in pos and "\u25bc" not in pos:
+        pos = f"\u25b2 {pos}"
+    if "\u25bc" not in neg and "\u25b2" not in neg:
+        neg = f"\u25bc {neg}"
+    return f"{pos}{suf};{neg}{suf};{zero}{suf}"
+
+
+def _apply_hero_kpi_reference_labels(visual, hero_kpi_refs, *, has_title=False, card_height=None):
+    """Reshape a hero + sub-metric ``cardVisual`` into 1 hero callout + stacked ``referenceLabel`` rows."""
+    if not (isinstance(hero_kpi_refs, dict) and hero_kpi_refs.get("subs")):
+        return
+    data_slot = ((visual.get("query") or {}).get("queryState") or {}).get("Data")
+    projs = (data_slot or {}).get("projections") or []
+    subs_meta = hero_kpi_refs["subs"]
+    if len(projs) != 1 + len(subs_meta):
+        return
+    hero = projs[0]
+    hero_qref = hero.get("queryRef")
+    if not hero_qref:
+        return
+    sub_projs = projs[1:]
+    data_slot["projections"] = [hero]
+
+    objs = visual.setdefault("objects", {})
+    # Preserve authored hero colour; size prominently (28pt on >=120px cards, else 24pt).
+    val_entries = objs.get("value")
+    val_props = (
+        dict(val_entries[0].get("properties") or {})
+        if isinstance(val_entries, list) and val_entries and isinstance(val_entries[0], dict)
+        else {}
+    )
+    hl_sz = float(hero_kpi_refs.get("headline_size") or 24.0)
+    target_pt = 28 if (hl_sz >= 24.0 and (card_height is None or float(card_height) >= 120.0)) else max(20, min(26, int(round(hl_sz))))
+    val_props["fontSize"] = {"expr": {"Literal": {"Value": f"{target_pt}D"}}}
+    val_props["horizontalAlignment"] = {"expr": {"Literal": {"Value": "'center'"}}}
+    val_props["labelDisplayUnits"] = {"expr": {"Literal": {"Value": "1D"}}}
+    objs["value"] = _card_instance(val_props)
+
+    # Hide the redundant category label below the hero when a top title already names the KPI.
+    objs["label"] = _card_instance({
+        "show": _bool_literal(not has_title),
+        "horizontalAlignment": {"expr": {"Literal": {"Value": "'center'"}}},
+        "position": {"expr": {"Literal": {"Value": "'aboveValue'"}}},
+        "fontSize": {"expr": {"Literal": {"Value": "10D"}}},
+        "fontColor": {"solid": {"color": {"expr": {"Literal": {"Value": "'#666666'"}}}}},
+    })
+    objs["layout"] = _card_instance({
+        "paddingUniform": {"expr": {"Literal": {"Value": "0L"}}},
+        "alignment": {"expr": {"Literal": {"Value": "'middle'"}}},
+    })
+    objs["divider"] = _card_instance({"show": _bool_literal(False)})
+    objs["spacing"] = _card_instance({"verticalSpacing": {"expr": {"Literal": {"Value": "0L"}}}})
+    objs["referenceLabelLayout"] = _card_instance({
+        "position": {"expr": {"Literal": {"Value": "'below'"}}},
+        "arrangement": {"expr": {"Literal": {"Value": "'rows'"}}},
+        "style": {"expr": {"Literal": {"Value": "'sentence'"}}},
+        "horizontalAlignment": {"expr": {"Literal": {"Value": "'center'"}}},
+        "verticalAlignment": {"expr": {"Literal": {"Value": "'top'"}}},
+        "valueArea": {"expr": {"Literal": {"Value": "55D"}}},
+        "labelSpace": {"expr": {"Literal": {"Value": "0D"}}},
+        "outerPadding": {"expr": {"Literal": {"Value": "0D"}}},
+        "customizePadding": _bool_literal(True),
+        "paddingBeforeDivider": {"expr": {"Literal": {"Value": "0D"}}},
+        "paddingAfterDivider": {"expr": {"Literal": {"Value": "0D"}}},
+    })
+
+    grey = {"solid": {"color": {"expr": {"Literal": {"Value": "'#666666'"}}}}}
+    ref_labels = _card_instance({
+        "backgroundShow": _bool_literal(False),
+        "paddingUniform": {"expr": {"Literal": {"Value": "0L"}}},
+    })
+    base_title_props = {
+        "titleFontColor": grey,
+        "titleFontSize": {"expr": {"Literal": {"Value": "10D"}}},
+        "titleBold": _bool_literal(False),
+    }
+    ref_titles = [
+        {"properties": dict(base_title_props), "selector": {"id": "default"}},
+        {"properties": dict(base_title_props), "selector": {"metadata": hero_qref}},
+    ]
+    base_val_props = {
+        "valueFontColor": grey,
+        "valueFontSize": {"expr": {"Literal": {"Value": "10D"}}},
+        "valueBold": _bool_literal(False),
+        "valueDisplayUnits": {"expr": {"Literal": {"Value": "1D"}}},
+    }
+    ref_values = [
+        {"properties": dict(base_val_props), "selector": {"id": "default"}},
+        {"properties": dict(base_val_props), "selector": {"metadata": hero_qref}},
+    ]
+    ref_details = _card_instance({
+        "show": _bool_literal(False),
+        "detailFontColor": grey,
+        "detailFontSize": {"expr": {"Literal": {"Value": "10D"}}},
+    })
+
+    for idx, (sp, meta) in enumerate(zip(sub_projs, subs_meta)):
+        rid = f"field-kpi-ref-{idx}"
+        ref_labels.append({
+            "properties": {"value": {"expr": sp["field"]}},
+            "selector": {
+                "data": [{"dataViewWildcard": {"matchingOption": 0}}],
+                "metadata": hero_qref,
+                "id": rid,
+                "order": idx,
+            },
+        })
+        prefix = meta.get("prefix_text") or ""
+        if prefix:
+            ref_titles.append({
+                "properties": {
+                    "show": _bool_literal(True),
+                    "titleContentType": {"expr": {"Literal": {"Value": "'custom'"}}},
+                    "titleText": {"expr": {"Literal": {"Value": _semantic_string_literal(prefix)}}},
+                },
+                "selector": {"metadata": hero_qref, "id": rid},
+            })
+        elif meta.get("has_arrow_prefix") or meta.get("suffix_text"):
+            ref_titles.append({
+                "properties": {"show": _bool_literal(False)},
+                "selector": {"metadata": hero_qref, "id": rid},
+            })
+        else:
+            fallback_lbl = _short_kpi_display_name(meta.get("nativeQueryRef") or sp.get("nativeQueryRef") or "")
+            ref_titles.append({
+                "properties": {
+                    "show": _bool_literal(bool(fallback_lbl)),
+                    "titleContentType": {"expr": {"Literal": {"Value": "'custom'"}}},
+                    "titleText": {"expr": {"Literal": {"Value": _semantic_string_literal(fallback_lbl)}}},
+                },
+                "selector": {"metadata": hero_qref, "id": rid},
+            })
+
+        cfmt = _arrow_custom_format(
+            meta.get("format"),
+            has_arrow=bool(meta.get("has_arrow_prefix")),
+            suffix_text=meta.get("suffix_text") or "",
+        )
+        if cfmt:
+            ref_values.append({
+                "properties": {
+                    "valueDisplayUnits": {"expr": {"Literal": {"Value": "-1D"}}},
+                    "customFormatString": {"expr": {"Literal": {"Value": _semantic_string_literal(cfmt)}}},
+                },
+                "selector": {"metadata": hero_qref, "id": rid},
+            })
+
+        if meta.get("detail_expr"):
+            ref_details.append({
+                "properties": {
+                    "show": _bool_literal(True),
+                    "detailFontColor": grey,
+                    "detailFontSize": {"expr": {"Literal": {"Value": "10D"}}},
+                },
+                "selector": {"metadata": hero_qref, "id": rid},
+            })
+            ref_details.append({
+                "properties": {"detailValue": {"expr": meta["detail_expr"]}},
+                "selector": {
+                    "data": [{"dataViewWildcard": {"matchingOption": 0}}],
+                    "metadata": hero_qref,
+                    "id": rid,
+                },
+            })
+
+    objs["referenceLabel"] = ref_labels
+    objs["referenceLabelTitle"] = ref_titles
+    objs["referenceLabelValue"] = ref_values
+    objs["referenceLabelDetail"] = ref_details
+
+
 def _card_label_objects(ws, vtype, *, hide_category=False, multi_kpi_count=1):
     """Map caption visibility, callout size and colours to the emitted card."""
     if vtype not in _CARD_VALUE_OBJECT:
@@ -13791,7 +14170,7 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
                  show_title=None, container_fill=None, continuous_axis=False,
                  lipstick_overlap=False, lipstick_series_colors=None,
                  lipstick_series_transparency=None, categorical_axis_caption=None,
-                 header_label_card=False, vertical_kpi=False):
+                 header_label_card=False, vertical_kpi=False, hero_kpi_refs=None):
     # Power BI refuses a Legend alongside several measures and renders an error tile instead of a
     # chart. Enforced HERE so every emit path is covered by construction rather than by each
     # caller remembering.
@@ -13969,6 +14348,12 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
         }
     if vtype == _SINGLE_VALUE_CARD:
         _compact_card_chrome(visual, header_card=header_label_card, vertical_kpi=vertical_kpi)
+        if hero_kpi_refs:
+            _has_card_title = bool(show_title and title) or bool(hero_kpi_refs.get("has_dynamic_title"))
+            _apply_hero_kpi_reference_labels(
+                visual, hero_kpi_refs,
+                has_title=_has_card_title,
+                card_height=(position or {}).get("height"))
     # The worksheet's own canvas colour -> this container's background. Merged with ``setdefault``
     # AFTER the title block above, which assigns ``visualContainerObjects`` wholesale, so it composes
     # instead of being clobbered by whichever title branch ran.
@@ -16459,6 +16844,11 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
                     "value": sel["values"][0],
                     "datatype": cf.get("datatype") or "",
                 })
+            c_hero_refs = _build_hero_kpi_refs(cws, cstate, model_table, field_map) if can_merge_card else None
+            c_kpi_prefixes = (
+                [None] + [sub.get("prefix_text") or "" for sub in c_hero_refs["subs"]]
+                if c_hero_refs else None
+            )
             pairs.append({
                 "dashboard": db.get("name"),
                 "page_name": page_name,
@@ -16473,6 +16863,7 @@ def _collect_dashboard_swap_pairs(db, page_name, sheet_swaps, ws_by_name, ws_vis
                 "active_visuals": active_visuals,
                 "collapsed_visual_type": cws.get("visual_type"),
                 "collapsed_state": cstate,
+                "collapsed_kpi_prefixes": c_kpi_prefixes,
                 "collapsed_ref_lines": cref_lines,
                 "collapsed_has_running_sum": has_running_sum,
                 "collapsed_extra_filters": extra_filters,
@@ -17037,6 +17428,16 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         _dash_axis_hidden.append("valueAxis")
                     if "categoryAxis" not in _dash_axis_titles:
                         _dash_axis_titles["categoryAxis"] = {"text": None, "hide": True}
+            _hero_kpi_refs = (
+                _build_hero_kpi_refs(ws, state, model_table, field_map)
+                if (vtype == _SINGLE_VALUE_CARD and not _vertical_kpi) else None
+            )
+            if _hero_kpi_refs is not None:
+                _dls = ws.get("dynamic_label_spec")
+                _hero_kpi_refs["has_dynamic_title"] = bool(
+                    (_dls and _dls.get("target") != "data")
+                    or (ws.get("dynamic_title_spec") and zone.get("show_title", True))
+                )
             visuals.append(_visual_json(
                 vname, vtype, pos, state,
                 sort_def,
@@ -17058,7 +17459,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 lipstick_series_transparency=ws.get("lipstick_series_transparency"),
                 container_fill=ws.get("canvas_fill"),
                 header_label_card=bool(ws.get("header_label_card")),
-                vertical_kpi=_vertical_kpi))
+                vertical_kpi=_vertical_kpi,
+                hero_kpi_refs=_hero_kpi_refs))
             ws_visual_names.setdefault(ws["name"], []).append(vname)
             _append_dynamic_title_bindings(
                 dynamic_title_bindings, ws, page_name, vname,

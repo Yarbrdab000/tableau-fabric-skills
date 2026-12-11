@@ -12,6 +12,21 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.437.0` -> `2.438.0`): rebuild Tableau hero-plus-submetric BAN KPI cards as single-hero Power BI `cardVisual` visuals with stacked native `referenceLabel` rows.**
+  Extended `_parse_customized_label_meta` and `_apply_hero_kpi_reference_labels` in `twb_to_pbir.py`
+  to detect Tableau `<customized-label>` KPI templates with a larger headline metric above smaller
+  delta/baseline lines and emit 1 centered hero callout (`Data`) over stacked `referenceLabel` rows
+  (`position: 'below'`, `arrangement: 'rows'`, `style: 'sentence'`, `horizontalAlignment: 'center'`)
+  with `▲`/`▼` custom format strings (`valueDisplayUnits: -1D`), literal prefixes (`vs PY` /
+  `vs. Goal`), trailing suffix text, and trailing dimension detail (`referenceLabelDetail`, e.g.
+  `vs PY 28 Grocery Bags`) while keeping equal-peer KPI strips and `NativeVisualCalculation` cards
+  untouched. Updated `migrate_estate.py`'s `_apply_row_predicate_wrapped_measures` and
+  `_apply_parameter_sheet_swap_merges` to wrap/swap `referenceLabel` measures and emit live
+  `SWITCH` label measures (`vs PY` ↔ `vs Goal`) for `referenceLabelTitle.titleText`. Added
+  `tests/test_hero_kpi_reference_labels.py`.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.436.0` -> `2.437.0`): end Turn 1 with a declarative status statement (`task_complete` in Autopilot, plain text with zero tool calls in Interactive) so `ask_user` never blocks file drag-and-drop.**
