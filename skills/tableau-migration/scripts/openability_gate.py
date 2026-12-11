@@ -382,6 +382,72 @@ _CALC_COLUMN_DECL_RE = re.compile(
     re.MULTILINE | re.DOTALL)
 
 
+def _strip_dax_non_code(expr):
+    """Strip DAX comments, string literals, single-quoted table names, and ``[...]`` identifiers
+    from ``expr``, replacing each with a space so adjacent tokens never fuse.
+
+    Without stripping ``[...]`` identifiers, a reference to an ad-hoc Tableau measure whose NAME
+    contains a Tableau function call after a prefix — e.g.
+    ``[IF NOT ISNULL(SUM(Current Year Quantity)) THEN RUNNING_SUM(...]`` — trips ``_NON_DAX_CALL_RE``
+    even though ``ISNULL(`` is part of a bracketed DAX measure identifier, not a function call.
+    """
+    if not expr:
+        return ""
+    out = []
+    i, n = 0, len(expr)
+    while i < n:
+        ch = expr[i]
+        nxt = expr[i + 1] if i + 1 < n else ""
+        if (ch == "-" and nxt == "-") or (ch == "/" and nxt == "/"):
+            out.append(" ")
+            i += 2
+            while i < n and expr[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            out.append(" ")
+            i += 2
+            while i + 1 < n and not (expr[i] == "*" and expr[i + 1] == "/"):
+                i += 1
+            i = i + 2 if i + 1 < n else n
+        elif ch == '"':
+            out.append(" ")
+            i += 1
+            while i < n:
+                if expr[i] == '"':
+                    if i + 1 < n and expr[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif ch == "'":
+            out.append(" ")
+            i += 1
+            while i < n:
+                if expr[i] == "'":
+                    if i + 1 < n and expr[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif ch == "[":
+            out.append(" ")
+            i += 1
+            while i < n:
+                if expr[i] == "]":
+                    if i + 1 < n and expr[i + 1] == "]":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _expression_body(text):
     """Strip metadata lines from an object body, leaving only DAX expression text.
 
@@ -1024,7 +1090,7 @@ def check_model_openability(parts, flatfile_headers=None, expected_endpoints=Non
         for decl, kind in ((_MEASURE_DECL_RE, "measure"), (_CALC_COLUMN_DECL_RE, "column")):
             for m in decl.finditer(text):
                 owner = _unquote(m.group("name"))
-                body = _expression_body(m.group("expr"))
+                body = _strip_dax_non_code(_expression_body(m.group("expr")))
                 for fname in sorted({f.upper() for f in _NON_DAX_CALL_RE.findall(body)}):
                     use = _NON_DAX_FUNCTIONS.get(fname)
                     fix = ("use %s instead" % use) if use else (

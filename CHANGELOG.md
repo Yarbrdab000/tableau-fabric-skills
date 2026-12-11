@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.432.0` -> `2.433.0`): ignore bracketed `[...]` identifiers, string literals, table names, and comments in `openability_gate` non-DAX call scanning.**
+  Add `_strip_dax_non_code` in `openability_gate.py` so references to valid ad-hoc Tableau measures
+  whose names embed Tableau syntax after a prefix (e.g.
+  `[IF NOT ISNULL(SUM(Current Year Quantity)) THEN RUNNING_SUM(...]`) are not falsely flagged as
+  illegal `ISNULL()` calls that fail `definition_of_done` on openable workbooks like Salesforce
+  Nonprofit Case Management (`0088`).
+
 - **`tableau-migration` (skill `2.431.0` -> `2.432.0`): simplify Phase 0 to one plain-text D1–D7 menu and run immediately on reply (no `ask_user` popups, no Auth/Key Vault on local runs).**
   Fold D1–D7 into one plain-text Decision Menu in `SKILL.md` (explicitly banning `ask_user`
   interactive modal popups), mark D4 (`skip if D3=C`), D5/D6 (`skip if D1=B`), and D7 (`default S`)

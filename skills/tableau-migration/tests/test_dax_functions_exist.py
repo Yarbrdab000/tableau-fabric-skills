@@ -167,3 +167,24 @@ def test_a_bad_name_embedded_in_a_longer_identifier_is_not_flagged():
     """``MYTEXT(`` and ``Table.TEXT(`` are not calls to ``TEXT``."""
     parts = _model([("measure", "M", 'MYTEXT([A]) + CONTEXTUAL([B])')])
     assert _flags(parts) == []
+
+
+def test_2433_bracketed_measure_name_strings_and_comments_containing_non_dax_calls_are_not_flagged():
+    """Live 0088 regression: ``SWITCH(..., 2, [IF NOT ISNULL(SUM(Current Year Quantity)) THEN RUNNING_SUM(...)])``
+    references a valid measure whose NAME contains ``ISNULL(`` and ``RUNNING_SUM(``. Bracketed
+    identifiers, string literals, single-quoted table names, and DAX comments must not be scanned
+    as live function calls, while a genuine call alongside them is still flagged."""
+    clean_parts = _model([
+        ("measure", "IF NOT ISNULL(SUM(Current Year Quantity)) THEN RUNNING_SUM(...", "1"),
+        ("measure", "Swap",
+         'SWITCH([M], 1, SUM(\'ISNULL(tbl)\'[Qty]), 2, [IF NOT ISNULL(SUM(Current Year Quantity)) THEN RUNNING_SUM(...)]) & "ISNULL(x)" -- IIF(a,b,c)'),
+    ])
+    assert _flags(clean_parts) == []
+
+    dirty_parts = _model([
+        ("measure", "SwapBad",
+         'SWITCH([M], 1, ISNULL([Qty]), 2, [IF NOT ISNULL(SUM(Current Year Quantity)) THEN RUNNING_SUM(...)])'),
+    ])
+    flags = _flags(dirty_parts)
+    assert len(flags) == 1 and "calls ISNULL()" in flags[0]["detail"]
+
