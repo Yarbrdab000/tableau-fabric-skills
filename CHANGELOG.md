@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.433.0` -> `2.434.0`): unblock `self-update` verification in installed-plugin layouts by skipping `_entry_bodies()` and `_skill_version()` when the source repo root is absent.**
+  In `tests/test_changelog_version_chain.py`, `_entry_bodies()` previously opened
+  `os.path.join(_find_repo_root(), "CHANGELOG.md")` before calling `_entries()`, raising
+  `TypeError` whenever pytest ran inside an installed plugin folder outside the source repository
+  and forcing `self-update` to roll back. Guarded `_entry_bodies()` and `_skill_version()` against
+  a missing repo root and added `test_installed_skill_context_skips_cleanly_without_repo_root`.
+
 - **`tableau-migration` (skill `2.432.0` -> `2.433.0`): ignore bracketed `[...]` identifiers, string literals, table names, and comments in `openability_gate` non-DAX call scanning.**
   Add `_strip_dax_non_code` in `openability_gate.py` so references to valid ad-hoc Tableau measures
   whose names embed Tableau syntax after a prefix (e.g.

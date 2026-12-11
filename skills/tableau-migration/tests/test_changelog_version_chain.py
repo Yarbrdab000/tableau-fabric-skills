@@ -118,7 +118,11 @@ def _entries():
 
 def _skill_version():
     root = _find_repo_root()
+    if root is None:
+        pytest.skip("repo layout not present (installed-skill context)")
     path = os.path.join(root, "skills", "tableau-migration", "VERSION")
+    if not os.path.isfile(path):
+        pytest.skip("no skills/tableau-migration/VERSION")
     with open(path, encoding="utf-8-sig") as fh:
         return fh.read().strip()
 
@@ -136,10 +140,12 @@ def _entry_bodies():
     ``### Added`` and ``### Fixed``, so the last entry in a section would otherwise absorb the next
     section's header as content.
     """
+    entries = _entries()
     root = _find_repo_root()
+    if root is None:
+        pytest.skip("repo layout not present (installed-skill context)")
     with open(os.path.join(root, "CHANGELOG.md"), encoding="utf-8") as fh:
         lines = fh.read().split("\n")
-    entries = _entries()
     starts = [e[0] for e in entries]
     out = []
     for idx, (line_no, _frm, to) in enumerate(entries):
@@ -289,3 +295,27 @@ def test_the_sentinel_is_wider_than_the_parser_it_guards(tmp_path, monkeypatch):
         "the sentinel matches %d line(s) but the strict parser found %d entries -- the sentinel is "
         "NARROWER than the parser it guards, so a format it cannot see would read as a clean absence"
         % (shaped, len(strict)))
+
+
+def test_installed_skill_context_skips_cleanly_without_repo_root(monkeypatch):
+    """Self-update runs pytest inside the installed-plugin folder (no root CHANGELOG.md or plugins/).
+
+    Every repo-dependent helper and gate in this module MUST skip cleanly rather than raising
+    TypeError on ``os.path.join(None, "CHANGELOG.md")`` — otherwise self-update rolls back every
+    client upgrade.
+    """
+    monkeypatch.setattr(sys.modules[__name__], "_find_repo_root", lambda: None)
+    for fn in (
+        _entries,
+        _entry_bodies,
+        _skill_version,
+        test_the_declared_version_chain_is_continuous,
+        test_no_version_is_produced_by_two_entries,
+        test_the_newest_entry_matches_the_shipped_version_stamp,
+        test_every_entry_has_a_body,
+    ):
+        with pytest.raises(BaseException) as excinfo:
+            fn()
+        assert excinfo.typename == "Skipped", (
+            "%s raised %s instead of skipping when repo root is absent"
+            % (fn.__name__, excinfo.typename))
