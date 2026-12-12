@@ -72,6 +72,31 @@ SQL_SERVER_TDS_FAMILY = (
     "microsoft_fabric_sql_endpoint",
 )
 
+# The Starburst / Trino / Presto SQL-engine family. Power BI ships the official certified
+# Starburst connector built-in (GA since Oct 2023; ``DataSourceKind: StarburstPresto``,
+# ``StarburstPresto.Contents(Host as text, Port as number, optional options as record)``), plus
+# ``StarburstAad.Contents`` for Microsoft Entra ID DirectQuery SSO. Both support Import,
+# DirectQuery, 3-hop catalog->schema->table ``[Name, Kind]`` navigation (``[Data]``), and native
+# custom SQL via the catalog's ``[NativeData]`` handle (verified directly against Starburst's
+# shipped ``StarburstEnterprise.pq`` v5.4.4 connector and Microsoft Learn).
+#
+# Verified Tableau connection-class strings reaching Starburst Enterprise (SEP) / Galaxy / Trino:
+#   'trino_jdbc'            -> Official "Starburst by Starburst" Tableau Exchange .taco connector
+#                              (verified: Starburst docs ``<dbclass>trino_jdbc</dbclass>``).
+#   'presto'                -> Legacy Tableau built-in Presto connector (commonly used for SEP).
+#   'trino'                 -> Explicit Trino connector class.
+#   'starburst' (+ variants)-> Explicit Starburst Enterprise / Galaxy / JDBC / ODBC classes.
+STARBURST_FAMILY = (
+    "starburst",
+    "starburst_enterprise",
+    "starburst_galaxy",
+    "starburst_jdbc",
+    "starburst_odbc",
+    "trino_jdbc",
+    "trino",
+    "presto",
+)
+
 # Verified facts (Microsoft Power Query M / connector docs):
 #  * Sql/PostgreSQL/MySQL/AmazonRedshift.Database take (server, database) + flat [Schema, Item].
 #    The whole SQL_SERVER_TDS_FAMILY above binds through Sql.Database on this same shape.
@@ -89,6 +114,11 @@ SQL_SERVER_TDS_FAMILY = (
 #    is a connection parameter (#"HttpPath") that is not stored portably in the .tds (the user
 #    supplies it at bind time); the emitted M has been reconciled against a live Databricks
 #    instance and resolves end-to-end.
+#  * StarburstPresto.Contents(Host as text, Port as number, [options]) (official MS Learn doc +
+#    shipped StarburstEnterprise.pq v5.4.4): navigation is catalog -> schema -> table keyed
+#    [Name=.., Kind="Database"|"Schema"|"Table"] (reusing "database_schema_table"), and native
+#    Custom SQL drills through the catalog row's ``[NativeData]`` field (not ``[Data]``, which is
+#    a synthetic schema navigation table) before calling ``Value.NativeQuery(..., [EnableFolding=true])``.
 DIRECT_CONNECTORS = {
     # Microsoft SQL Server TDS family -> Sql.Database(server, database) + flat [Schema, Item].
     **{cls: ("Sql.Database", "server_database", "schema_item") for cls in SQL_SERVER_TDS_FAMILY},
@@ -98,38 +128,27 @@ DIRECT_CONNECTORS = {
     "oracle":       ("Oracle.Database",         "server_only",      "schema_item"),
     "snowflake":    ("Snowflake.Databases",     "server_warehouse", "database_schema_table"),
     "databricks":   ("Databricks.Catalogs",     "server_httppath",  "database_schema_table"),
+    **{cls: ("StarburstPresto.Contents", "server_port", "database_schema_table")
+       for cls in STARBURST_FAMILY},
 }
 
 # Connectors whose custom-SQL native query is auto-emitted via the catalog drill --
-# Source{[Name=<catalog>, Kind="Database"]}[Data] -> Value.NativeQuery(<handle>, sql) -- because
-# that exact shape has been reconciled against a LIVE instance. The drilled [Data] handle exposes
-# the native-query capability; the connector's root collection (e.g. Databricks.Catalogs(...))
-# does NOT, so a native query against the root is rejected ("Native queries aren't supported by
-# this value"). Membership here therefore means "the DRILLED form is verified", never the root.
+# Source{[Name=<catalog>, Kind="Database"]}[<field>] -> Value.NativeQuery(<handle>, sql) -- because
+# that exact shape is verified. The drilled catalog handle exposes the native-query capability; the
+# connector's root collection does NOT, so a native query against the root is rejected.
 #
-#   * databricks -- live-verified 2026-06 (Databricks.Catalogs -> Kind="Database" drill).
-#   * snowflake  -- promoted 2026-08 (#162). Verified against a live instance we do not own: a
-#     reader's SHIPPED, working model emits exactly this shape --
-#       Database = Snowflake.Databases(#"Server", #"Warehouse"){[Name="UDP_DB", Kind="Database"]}[Data],
-#       Source   = Value.NativeQuery(Database, "<sql>", null, [EnableFolding=true])
-#     confirmed across 2 workbooks / 10+ tables including ~90-line multi-join SQL, and derived
-#     independently a second time from the connector's own navigation semantics. Stated plainly
-#     because it matters for how much this claim is worth: the confirmation is somebody else's
-#     production estate, not our live probe. The three doubts this comment previously recorded are
-#     each answered rather than waived --
-#       * drilled-handle native-query capability: that IS the shipped shape, so it demonstrably works;
-#       * mandatory compute warehouse: already threaded, `_connect_expr` emits
-#         Snowflake.Databases(#"Server", #"Warehouse") on the table path today;
-#       * uppercase identifier folding: not touched by the drill. The custom SQL passes through
-#         VERBATIM as Tableau wrote it, against the same Snowflake it was authored against, so this
-#         path introduces no identifier rewriting that could fold differently.
-#     Measured before promoting: the Snowflake TABLE path already emits the identical drill
-#     (Source{[Name=<db>, Kind="Database"]}[Data]), so the custom-SQL branch was reaching the
-#     scaffold on set membership alone, not for want of an emitter.
-#
-# Snowflake shares the database_schema_table nav shape and IS now included (above). Promotion
-# remains a one-line addition here once a connector's drilled native query is confirmed live.
-NATIVE_QUERY_CATALOG_DRILL = {"databricks", "snowflake"}
+#   * databricks -- live-verified 2026-06 (Databricks.Catalogs -> Kind="Database" [Data] drill).
+#   * snowflake  -- promoted 2026-08 (#162) (Snowflake.Databases -> Kind="Database" [Data] drill).
+#   * starburst family -- verified against StarburstEnterprise.pq v5.4.4 (NativeQueryProperties
+#     declares FieldAccess = "NativeData" on [Name=Catalog, Kind="Database"], DefaultOptions =
+#     [EnableFolding=true]) and Microsoft Learn Power Query Starburst connector docs.
+NATIVE_QUERY_CATALOG_DRILL = {"databricks", "snowflake"} | set(STARBURST_FAMILY)
+
+# Per-connector field access on the drilled ``Kind="Database"`` catalog row for ``Value.NativeQuery``.
+# Databricks & Snowflake expose the native-query target on ``[Data]``; Starburst's ``ToCatalogNavigation``
+# wraps ``[Data]`` in a custom schema navigation table and exposes the raw ODBC catalog target on
+# ``[NativeData]`` (confirmed by ``NativeQueryProperties.NavigationSteps[0].FieldAccess = "NativeData"``).
+NATIVE_QUERY_CATALOG_FIELD = {cls: "NativeData" for cls in STARBURST_FAMILY}
 
 # Recognized live connectors that are deliberately NOT auto-emitted yet: their navigation
 # selector or required identifiers cannot be verified offline, so emitting a call body would be
@@ -178,24 +197,15 @@ FLAT_FILE_CLASSES = {
 # (it cannot load Java drivers), so a JDBC source stays on the land-to-Delta fallback.
 ODBC_CLASSES = {"genericodbc"}
 
-# Native Tableau query-engine classes (Spark / Presto / Trino / Starburst). Power BI has no
-# first-party connector that transfers these cleanly without a live-verified scaffold, but each
-# engine ships an ODBC driver -- so we promote them to first-class by binding over the SAME
-# engine-agnostic ODBC emitter as ODBC_CLASSES (Odbc.Query for custom SQL / Odbc.DataSource for
-# tables), Import by default, and NEVER landing in Delta. Unlike a 'genericodbc' .tds these carry
-# no odbc-driver attribute (Tableau used its bundled native driver), but the inner <connection>
-# still records server / port / catalog, so the connection IS reconstructable; the one missing
-# value -- the ODBC driver NAME -- is supplied per-engine below and flagged confirm-required.
-NATIVE_ODBC_ENGINES = {"spark", "presto", "trino", "starburst"}
+# Native Tableau query-engine classes with no first-party Power BI connector (Spark). Starburst,
+# Trino, and Presto now route through Power BI's built-in StarburstPresto.Contents connector above
+# (STARBURST_FAMILY); Spark remains on the engine-agnostic ODBC emitter (Odbc.Query /
+# Odbc.DataSource), Import by default, and NEVER landing in Delta.
+NATIVE_ODBC_ENGINES = {"spark"}
 
-# Per-engine default ODBC driver name. The exact registered name varies by installer version (hence
-# the confirm-required follow-up). Trino and its enterprise distribution Starburst share the
-# Starburst Trino driver; Spark and Presto bind through the Simba drivers Tableau bundles.
+# Per-engine default ODBC driver name for NATIVE_ODBC_ENGINES.
 NATIVE_ODBC_DRIVER = {
     "spark": "Simba Spark ODBC Driver",
-    "presto": "Simba Presto ODBC Driver",
-    "trino": "Starburst ODBC Driver for Trino",
-    "starburst": "Starburst ODBC Driver for Trino",
 }
 
 # Connector classes a hyper extract may sit over; used only to report whether a live
@@ -303,6 +313,16 @@ _DATABRICKS_FOLLOWUP = ('Databricks: set the SQL-warehouse HTTP Path parameter (
 # Snowflake.Databases needs a real warehouse to run queries, so flag it when it's missing.
 _SNOWFLAKE_WAREHOUSE_FOLLOWUP = ('Snowflake: the .tds carried no compute warehouse; set the #"Warehouse" '
                                  "parameter to a valid warehouse before refresh.")
+# StarburstPresto.Contents ships built-in to Power BI Desktop (Oct 2023+) and Gateway, and requires
+# the Starburst ODBC Driver V3 ("Starburst ODBC Driver"; or V2 >= 2.0.15.1021) + an on-premises
+# data gateway for Power BI Service / Fabric refresh (Traits = [GatewayRequired = true]).
+_STARBURST_FOLLOWUP = (
+    'Starburst (StarburstPresto.Contents): install the Starburst ODBC Driver V3 '
+    '("Starburst ODBC Driver"; or V2 >= 2.0.15.1021) on Power BI Desktop and on the on-premises '
+    'data gateway (gateway required for Fabric / Power BI Service, including Starburst Galaxy). '
+    'Confirm #"Port" matches your cluster (443 TLS / 8443 SEP / 8080 HTTP). For Microsoft Entra ID '
+    'DirectQuery SSO, switch StarburstPresto.Contents to StarburstAad.Contents (identical parameters) '
+    'and enable tenant Starburst SSO.')
 
 
 def _decision(mode, connector, **kw):
@@ -660,6 +680,8 @@ def _select_storage_mode(descriptor):
         base_followups = base_followups + [_DATABRICKS_FOLLOWUP]
     if cls == "snowflake" and not (descriptor.get("warehouse") or "").strip():
         base_followups = base_followups + [_SNOWFLAKE_WAREHOUSE_FOLLOWUP]
+    if cls in STARBURST_FAMILY:
+        base_followups = base_followups + [_STARBURST_FOLLOWUP, _GATEWAY_FOLLOWUP]
 
     # 0. Analysis Services (SSAS / MSOLAP): the source is already a tabular/multidimensional
     #    semantic model. It is NOT a datasource->M rebuild and must NOT be routed to the
@@ -782,6 +804,20 @@ def _select_storage_mode(descriptor):
             manual_followups=followups,
         )
 
+    # 1.65 Starburst / Trino / Presto without a server/host -> cannot construct
+    #      StarburstPresto.Contents(#"Server", #"Port") -> fail closed to needs-storage-decision.
+    if cls in STARBURST_FAMILY and not (descriptor.get("server") or "").strip():
+        return _decision(
+            None, None,
+            fallback=FALLBACK_NEEDS_DECISION,
+            score=SCORE_FALLBACK,
+            rationale=(f"{cls.capitalize()} source carried no server/host, so StarburstPresto.Contents "
+                       "cannot be constructed; storage decision required -- default Import once a "
+                       "server/port is supplied, or opt in to land-to-Delta + DirectLake "
+                       "(never auto-selected)."),
+            manual_followups=base_followups + [_NEEDS_DECISION_FOLLOWUP],
+        )
+
     # 1.7 extract-backed source on an UNMAPPED connector (SaaS such as Salesforce) -> land the
     #     bundled extract as an offline Import (one CSV per table), the same faithful snapshot home a
     #     flat-file extract gets. Placed BEFORE branch 2 (unknown-connector) so a SaaS extract lands
@@ -850,7 +886,9 @@ def _select_storage_mode(descriptor):
     # 5. live relational -> DirectQuery.
     connector = connector_function(cls)
     fully = cls in DIRECT_CONNECTORS
-    followups = base_followups + [_GATEWAY_FOLLOWUP]
+    followups = list(base_followups)
+    if _GATEWAY_FOLLOWUP not in followups:
+        followups.append(_GATEWAY_FOLLOWUP)
     if uses_native:
         followups.append(_NATIVE_QUERY_FOLLOWUP)
     if not fully:

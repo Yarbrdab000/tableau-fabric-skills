@@ -418,13 +418,15 @@ def _engine_desc(cls, **kw):
 
 _EXPECTED_DRIVER = {
     "spark": "Simba Spark ODBC Driver",
-    "presto": "Simba Presto ODBC Driver",
-    "trino": "Starburst ODBC Driver for Trino",
-    "starburst": "Starburst ODBC Driver for Trino",
 }
 
+_STARBURST_CLASSES = (
+    "starburst", "starburst_enterprise", "starburst_galaxy",
+    "starburst_jdbc", "starburst_odbc", "trino_jdbc", "trino", "presto",
+)
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+
+@pytest.mark.parametrize("cls", ["spark"])
 def test_native_engine_custom_sql_is_import_via_odbc_query(cls):
     d = select_storage_mode(_engine_desc(cls))
     assert d["mode"] == "Import"
@@ -440,7 +442,7 @@ def test_native_engine_custom_sql_is_import_via_odbc_query(cls):
     assert any("native query" in f.lower() for f in d["manual_followups"])
 
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+@pytest.mark.parametrize("cls", ["spark"])
 def test_native_engine_table_relation_is_import_via_odbc_datasource(cls):
     table_rel = {"kind": "table", "name": "orders", "item": "orders",
                  "columns": [{"model_name": "region", "tmdl_type": "string"}]}
@@ -452,7 +454,7 @@ def test_native_engine_table_relation_is_import_via_odbc_datasource(cls):
 
 
 def test_native_engine_without_server_needs_decision():
-    # no server/host -> no ODBC connection string can be reconstructed -> fail closed.
+    # no server/host -> cannot construct StarburstPresto.Contents or ODBC -> fail closed.
     d = select_storage_mode(_engine_desc("presto", server=""))
     assert d["mode"] is None
     assert d["fallback"] == FALLBACK_NEEDS_DECISION
@@ -460,21 +462,47 @@ def test_native_engine_without_server_needs_decision():
     assert d["recommended_mode"] == "Import"
 
 
-def test_native_engine_extract_still_routes_over_odbc_not_plain_scaffold():
-    # an extract-enabled native-engine source must take the ODBC path (branch 1.6 precedes the
-    # extract branch), not the unknown-connector / plain-extract scaffold.
-    d = select_storage_mode(_engine_desc("starburst", is_extract=True))
-    assert d["mode"] == "Import"
-    assert d["connector"] == "Odbc.Query"
+@pytest.mark.parametrize("cls", _STARBURST_CLASSES)
+def test_starburst_family_live_is_directquery_via_starburst_presto_contents(cls):
+    table_rel = {"kind": "table", "name": "orders", "item": "orders", "catalog": "hive",
+                 "schema": "sales", "columns": [{"model_name": "region", "tmdl_type": "string"}]}
+    d = select_storage_mode(_engine_desc(cls, relations=[table_rel]))
+    assert d["mode"] == "DirectQuery"
+    assert d["connector"] == "StarburstPresto.Contents"
+    assert d["fully_supported"] is True
     assert d["fallback"] is None
+    assert d["score"] == 95
+    fu = " || ".join(d["manual_followups"])
+    assert "Starburst ODBC Driver" in fu
+    assert "StarburstAad.Contents" in fu
+    assert "gateway" in fu.lower()
 
 
-def test_native_engine_trino_and_starburst_share_driver_presto_differs():
-    # Trino and its enterprise distribution Starburst share the Starburst Trino driver; Presto and
-    # Spark use the Simba drivers -- lock the per-engine mapping so a rename is caught.
-    def driver_in(cls):
-        return " || ".join(select_storage_mode(_engine_desc(cls))["manual_followups"])
-    assert "Starburst ODBC Driver for Trino" in driver_in("trino")
-    assert "Starburst ODBC Driver for Trino" in driver_in("starburst")
-    assert "Simba Presto ODBC Driver" in driver_in("presto")
-    assert "Simba Spark ODBC Driver" in driver_in("spark")
+@pytest.mark.parametrize("cls", _STARBURST_CLASSES)
+def test_starburst_family_custom_sql_is_directquery_with_native_query_flag(cls):
+    d = select_storage_mode(_engine_desc(cls))
+    assert d["mode"] == "DirectQuery"
+    assert d["connector"] == "StarburstPresto.Contents"
+    assert d["fully_supported"] is True
+    assert d["uses_native_query"] is True
+    assert d["fallback"] is None
+    assert d["score"] == 85
+    assert any("native query" in f.lower() for f in d["manual_followups"])
+
+
+@pytest.mark.parametrize("cls", _STARBURST_CLASSES)
+def test_starburst_family_extract_is_import_with_direct_upstream_available(cls):
+    d = select_storage_mode(_engine_desc(cls, is_extract=True))
+    assert d["mode"] == "Import"
+    assert d["connector"] == "StarburstPresto.Contents"
+    assert d["fully_supported"] is True
+    assert d["direct_upstream_available"] is True
+    assert d["fallback"] is None
+    assert any("gateway" in f.lower() for f in d["manual_followups"])
+
+
+def test_starburst_without_server_needs_decision():
+    d = select_storage_mode(_engine_desc("trino_jdbc", server=""))
+    assert d["mode"] is None
+    assert d["fallback"] == FALLBACK_NEEDS_DECISION
+    assert d["recommended_mode"] == "Import"

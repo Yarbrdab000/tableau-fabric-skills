@@ -20,6 +20,7 @@ written to the output.
 """
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 
@@ -29,16 +30,16 @@ try:  # works whether imported as a package or run with scripts/ on sys.path
     from .storage_mode import (
         ANALYSIS_SERVICES_CLASSES, CONTAINER_RELATION_TYPES, DIRECT_CONNECTORS, FLAT_FILE_CLASSES,
         NATIVE_ODBC_DRIVER, NATIVE_ODBC_ENGINES,
-        NATIVE_QUERY_CATALOG_DRILL, ODBC_CLASSES, PARTIAL_LIVE_CONNECTORS,
-        UNION_RELATION_TYPES, connector_spec)
+        NATIVE_QUERY_CATALOG_DRILL, NATIVE_QUERY_CATALOG_FIELD, ODBC_CLASSES,
+        PARTIAL_LIVE_CONNECTORS, STARBURST_FAMILY, UNION_RELATION_TYPES, connector_spec)
 except ImportError:
     from tmdl_generate import (clean_col, generate_column_tmdl, q, tableau_default_format_to_pbi,
                                tableau_measure_format_to_pbi, tableau_geo_role_to_data_category)
     from storage_mode import (
         ANALYSIS_SERVICES_CLASSES, CONTAINER_RELATION_TYPES, DIRECT_CONNECTORS, FLAT_FILE_CLASSES,
         NATIVE_ODBC_DRIVER, NATIVE_ODBC_ENGINES,
-        NATIVE_QUERY_CATALOG_DRILL, ODBC_CLASSES, PARTIAL_LIVE_CONNECTORS,
-        UNION_RELATION_TYPES, connector_spec)
+        NATIVE_QUERY_CATALOG_DRILL, NATIVE_QUERY_CATALOG_FIELD, ODBC_CLASSES,
+        PARTIAL_LIVE_CONNECTORS, STARBURST_FAMILY, UNION_RELATION_TYPES, connector_spec)
 
 
 # -- disambiguated caption resolution -----------------------------------------
@@ -614,24 +615,109 @@ def _primary_connection_el(datasource):
     return None
 
 
+# Match non-secret host/port/catalog/schema from a Trino/Presto JDBC URL on Tableau's "Other
+# Databases (JDBC)" connector (``class='genericjdbc'``). Everything from ``?`` onward is
+# deliberately ignored so inline credentials (``?user=...&password=...``) can never leak.
+_TRINO_JDBC_URL_RE = re.compile(
+    r"^jdbc:(?:trino|presto)://([^/:?#\s]+)(?::(\d+))?(?:/([^/?#\s]+))?(?:/([^/?#\s]+))?",
+    re.IGNORECASE,
+)
+
+
+def _parse_trino_jdbc_url(raw_url):
+    """Extract non-secret ``(host, port, catalog, schema)`` from a ``jdbc:trino://`` or
+    ``jdbc:presto://`` URL, or ``None`` if ``raw_url`` is not a Trino/Presto JDBC URL."""
+    if not raw_url:
+        return None
+    m = _TRINO_JDBC_URL_RE.match(str(raw_url).strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2), m.group(3), m.group(4)
+
+
+def _role_of(conn):
+    """Return the non-secret connection system role (Starburst/Snowflake), or None."""
+    if conn is None:
+        return None
+    for attr in ("role", "v-role"):
+        v = (conn.get(attr) or "").strip()
+        if v:
+            return v
+    return None
+
+
+_STARBURST_HOST_PORT_RE = re.compile(
+    r"^(?:https?://)?([^/:?#\s]+)(?::(\d+))?(/[^?#\s]*)?$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_trino_jdbc_connection(cls, server, dbname, port, schema, elem=None):
+    """Normalize Starburst / Trino / Presto connections into clean ``StarburstPresto.Contents`` facts.
+
+    * A Tableau ``genericjdbc`` connection whose URL is ``jdbc:trino://`` or ``jdbc:presto://`` is
+      promoted to ``trino_jdbc`` with host/port/catalog/schema parsed (query-string stripped so
+      inline credentials never leak). Non-Trino ``genericjdbc`` stays untouched / fail-closed.
+    * Any ``STARBURST_FAMILY`` connection whose ``server`` carries a scheme (``https://``) or an
+      embedded ``:port`` (e.g. ``sep.example.com:8443``) has the scheme stripped and the port lifted
+      into ``port`` when absent, while preserving a trailing Galaxy OAuth ``/public-reference`` path.
+    """
+    low = (cls or "").lower()
+    if low == "genericjdbc":
+        candidates = [server]
+        if elem is not None:
+            for attr in ("url", "jdbc-url", "connection-string"):
+                candidates.append(elem.get(attr))
+        for raw in candidates:
+            parsed = _parse_trino_jdbc_url(raw)
+            if parsed is not None:
+                host, jport, jcat, jsch = parsed
+                return "trino_jdbc", host, (dbname or jcat), (port or jport), (schema or jsch)
+        return cls, server, dbname, port, schema
+    if low in STARBURST_FAMILY and server:
+        m = _STARBURST_HOST_PORT_RE.match(str(server).strip())
+        if m:
+            host = m.group(1) + (m.group(3) or "").rstrip("/")
+            return cls, host, dbname, (port or m.group(2)), schema
+    return cls, server, dbname, port, schema
+
+
+def _starburst_port_int(raw_port):
+    """Parse a Starburst/Trino TCP port into an int (1..65535), or ``None`` if absent/invalid."""
+    s = str(raw_port or "").strip()
+    if s.isdigit():
+        n = int(s)
+        if 1 <= n <= 65535:
+            return n
+    return None
+
+
 # Non-secret routing facts lifted from one inner <connection>. A federated datasource can carry
 # several named connections (one per upstream), each driving its OWN connector/navigation, so we
 # capture each connection's facts to route per relation. STRICT secret boundary: only the class,
-# server, database, warehouse, HTTP path, schema, and the authentication LABEL are read -- never
-# username / password / token / oauth-config-id / instanceurl.
+# server, database, warehouse, HTTP path, schema, role, and the authentication LABEL are read --
+# never username / password / token / oauth-config-id / instanceurl.
 def _connection_facts(c):
-    return {
-        "connection_class": c.get("class"),
-        "server": c.get("server"),
-        "database": c.get("dbname"),
+    odbc = _odbc_facts(c)
+    cls, server, dbname, port, schema = _normalize_trino_jdbc_connection(
+        c.get("class"), c.get("server"), c.get("dbname"), odbc.get("port"), c.get("schema"), elem=c)
+    odbc["port"] = port
+    out = {
+        "connection_class": cls,
+        "server": server,
+        "database": dbname,
         "warehouse": c.get("warehouse"),
         "http_path": _http_path_of(c),
-        "schema": c.get("schema"),
+        "schema": schema,
         "auth_method": c.get("authentication"),
         "filename": c.get("filename"),
         "directory": c.get("directory"),
-        **_odbc_facts(c),
+        **odbc,
     }
+    role = _role_of(c)
+    if role:
+        out["role"] = role
+    return out
 
 
 def _flatfile_location(datasource):
@@ -2669,7 +2755,13 @@ def parse_tds(xml_text, select=None):
     # Non-secret ODBC facts from the primary connection (all-None for non-ODBC sources). A real
     # generic-ODBC .tds is single-named-connection, so _effective_connection returns the descriptor
     # itself -- the ODBC facts must therefore live ON the descriptor for the emitter to read them.
-    odbc_facts = _odbc_facts(_primary_connection_el(datasource))
+    primary_el = _primary_connection_el(datasource)
+    odbc_facts = _odbc_facts(primary_el)
+    role = _role_of(primary_el)
+    cls, server, dbname, norm_port, _norm_schema = _normalize_trino_jdbc_connection(
+        cls, server, dbname, odbc_facts.get("port"),
+        primary_el.get("schema") if primary_el is not None else None, elem=primary_el)
+    odbc_facts["port"] = norm_port
 
     relations = _extract_relations(datasource, cols_by_parent, nc_map)
     # An EXTRACTED datasource's live relations are its PRE-extract logical shape; Tableau refiles all
@@ -2748,6 +2840,7 @@ def parse_tds(xml_text, select=None):
         "database": dbname,
         "warehouse": warehouse,
         "http_path": http_path,
+        "role": role,
         "auth_method": auth_method,
         "is_extract": is_extract,
         "extract_hyper_members": [b["member"] for b in extract_bindings],
@@ -2851,7 +2944,7 @@ def extract_calcs(xml_text, select=None):
 # mixed-storage combined model still emits every table against its own source.
 _COMBINE_SCALAR_KEYS = (
     "datasource_name", "connection_class", "server", "database", "warehouse", "http_path",
-    "auth_method", "is_extract", "named_connection_count", "flatfile_filename",
+    "port", "role", "auth_method", "is_extract", "named_connection_count", "flatfile_filename",
     "flatfile_directory", "flatfile_path",
 )
 
@@ -2894,6 +2987,7 @@ def _self_connection_facts(desc):
         "database": desc.get("database"),
         "warehouse": desc.get("warehouse"),
         "http_path": desc.get("http_path"),
+        "role": desc.get("role"),
         "schema": None,
         "auth_method": desc.get("auth_method"),
         "filename": desc.get("flatfile_filename"),
@@ -3054,6 +3148,7 @@ def combine_descriptors(descriptors, *, captions=None):
 
 # -- M / TMDL emission ---------------------------------------------------------
 _PARAM_META = 'meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]'
+_PARAM_META_NUMBER = 'meta [IsParameterQuery=true, Type="Number", IsParameterQueryRequired=true]'
 
 
 def _param_token(text):
@@ -3070,7 +3165,7 @@ def _connection_identity(conn):
     """
     c = conn or {}
     return (c.get("connection_class"), c.get("server"), c.get("database"),
-            c.get("warehouse"), c.get("http_path"))
+            c.get("warehouse"), c.get("http_path"), c.get("port"), c.get("role"))
 
 
 def connection_parameter_suffixes(descriptor):
@@ -3141,7 +3236,7 @@ def _one_connection_param_specs(conn, suffix):
     sfx = f"_{suffix}" if suffix else ""
     spec = connector_spec(conn.get("connection_class"))
     connect_style = spec[1] if spec else None
-    no_database = ("server_only", "server_warehouse", "server_httppath")
+    no_database = ("server_only", "server_warehouse", "server_httppath", "server_port")
     out = []
     if conn.get("server"):
         out.append((f"Server{sfx}", conn["server"], None))
@@ -3159,22 +3254,34 @@ def _one_connection_param_specs(conn, suffix):
             f'TODO: the Databricks HTTP path was not found in the .tds; set #"HttpPath{sfx}" '
             "to the SQL warehouse HTTP path before refresh")
         out.append((f"HttpPath{sfx}", raw, todo))
+    if connect_style == "server_port":
+        port_int = _starburst_port_int(conn.get("port"))
+        if port_int is not None:
+            out.append((f"Port{sfx}", port_int, None))
+        else:
+            host_low = (conn.get("server") or "").strip().lower()
+            is_galaxy = host_low.endswith(".galaxy.starburst.io") or ".galaxy.starburst.io/" in host_low
+            todo = None if is_galaxy else (
+                f'TODO: port was absent in the .tds; defaulted #"Port{sfx}" to 443 '
+                "(Starburst TLS default -- confirm 443 vs 8443/8080 before refresh)")
+            out.append((f"Port{sfx}", 443, todo))
+        role = (conn.get("role") or "").strip()
+        if role:
+            out.append((f"Role{sfx}", role, None))
     return out
 
 
 def emit_connection_parameters(descriptor):
-    """Emit ``expression Server``/``Database``/``Warehouse``/``HttpPath`` parameter TMDL for a
-    relational descriptor.
+    """Emit ``expression Server``/``Database``/``Warehouse``/``HttpPath``/``Port``/``Role``
+    parameter TMDL for a relational descriptor.
 
     Returns an empty string when there is no server/database (e.g. flat files), so callers can
     concatenate unconditionally. ``Database`` is emitted only when it is an actual connect
     argument (the ``(server, database)`` family); a server-only connector (Oracle) reaches its
-    database through the server string, while Snowflake and Databricks reach it by navigation, so
-    no unused ``#"Database"`` parameter is carried for them. ``Warehouse`` is emitted for
-    Snowflake; ``HttpPath`` for Databricks (read from whichever driver/connector attribute carries
-    it -- see ``_HTTP_PATH_ATTRS``; a real ``.tds`` typically does carry the SQL-warehouse HTTP
-    path, but it may be absent on some exports, in which case the parameter is emitted empty and
-    requires manual completion).
+    database through the server string, while Snowflake, Databricks, and Starburst reach it by
+    navigation, so no unused ``#"Database"`` parameter is carried for them. ``Warehouse`` is
+    emitted for Snowflake; ``HttpPath`` for Databricks; numeric ``Port`` (and optional ``Role``)
+    for StarburstPresto.Contents.
 
     A FEDERATED datasource emits one such set PER upstream connection (suffixed by connector
     class), because each of its tables binds to its own connection -- see
@@ -3182,7 +3289,10 @@ def emit_connection_parameters(descriptor):
     """
     lines = []
     for name, value, todo in connection_parameter_specs(descriptor):
-        line = f'expression {name} = "{escape_m_string(value or "")}" {_PARAM_META}\n'
+        if isinstance(value, int) and not isinstance(value, bool):
+            line = f"expression {name} = {value} {_PARAM_META_NUMBER}\n"
+        else:
+            line = f'expression {name} = "{escape_m_string(value or "")}" {_PARAM_META}\n'
         if todo:
             # A TMDL description (///, documented + deploy-safe) sits immediately above the
             # expression it annotates, so an unusable default is flagged where it is read.
@@ -3997,7 +4107,7 @@ def emit_flatfile_source(relation, conn, cls):
     return f"let\n\t\t\t\t{body}\n\t\t\tin\n\t\t\t\t{prev}"
 
 
-def _connect_expr(connector, connect_style, suffix=""):
+def _connect_expr(connector, connect_style, suffix="", *, catalog=None, role_param=False):
     """Build the right-hand side of ``Source = ...`` for a fully-supported connector.
 
     Exhaustive on ``connect_style`` -- an unrecognized style raises rather than silently falling
@@ -4019,6 +4129,15 @@ def _connect_expr(connector, connect_style, suffix=""):
         return f'{connector}(#"Server{sfx}", #"Warehouse{sfx}")'
     if connect_style == "server_httppath":  # Databricks SQL warehouse (host, httpPath)
         return f'{connector}(#"Server{sfx}", #"HttpPath{sfx}")'
+    if connect_style == "server_port":      # StarburstPresto.Contents(Host, Port, [options])
+        opts = []
+        if role_param:
+            opts.append(f'Role=#"Role{sfx}"')
+        if catalog:
+            opts.append(f'Catalog="{escape_m_string(catalog)}"')
+        if opts:
+            return f'{connector}(#"Server{sfx}", #"Port{sfx}", [{", ".join(opts)}])'
+        return f'{connector}(#"Server{sfx}", #"Port{sfx}")'
     raise ValueError(f"unhandled connect_style {connect_style!r} for connector {connector!r}")
 
 
@@ -4160,6 +4279,7 @@ def _emit_m_partition_review(relation, descriptor, mode):
         return _scaffold_review(cls, intended, detail)
 
     connector, connect_style, nav_style = spec
+    role_param = bool((conn.get("role") or "").strip()) and connect_style == "server_port"
 
     if relation["kind"] == "custom_sql":
         sql, param_reason, _surfaced = _custom_sql_emit_facts(relation)
@@ -4168,20 +4288,25 @@ def _emit_m_partition_review(relation, descriptor, mode):
             steps = [f'Source = {_connect_expr(connector, connect_style, _param_suffix_for(conn, descriptor))}']
             nq_target = "Source"
         elif nav_style == "database_schema_table" and cls in NATIVE_QUERY_CATALOG_DRILL:
-            # Databricks (live-verified): the connector's ROOT collection rejects native queries
-            # ("Native queries aren't supported by this value"), so we MUST drill to a
-            # Kind="Database" handle first and fold the native query against THAT handle -- never
-            # against the Catalogs() root. The catalog comes from the relation's three-part name
-            # when present, else the connection's database; without it we can't drill, so scaffold.
+            # Databricks / Snowflake / Starburst: the connector's ROOT collection rejects native
+            # queries ("Native queries aren't supported by this value"), so we MUST drill to a
+            # Kind="Database" handle first and fold the native query against THAT handle.
+            # Starburst exposes the native-query target on [NativeData] (ToCatalogNavigation wraps
+            # [Data] in a synthetic schema navigation table); Databricks/Snowflake expose it on [Data].
             database = relation.get("catalog") or conn.get("database")
             if not database:
                 return _scaffold_review(
                     cls, connector,
                     "custom SQL needs the catalog/database for the native-query drill; "
                     "not resolvable from this .tds")
+            catalog_field = NATIVE_QUERY_CATALOG_FIELD.get(cls, "Data")
+            src_expr = _connect_expr(
+                connector, connect_style, _param_suffix_for(conn, descriptor),
+                catalog=(database if connect_style == "server_port" else None),
+                role_param=role_param)
             steps = [
-                f'Source = {_connect_expr(connector, connect_style, _param_suffix_for(conn, descriptor))}',
-                f'Catalog = Source{{[Name="{escape_m_string(database)}", Kind="Database"]}}[Data]',
+                f"Source = {src_expr}",
+                f'Catalog = Source{{[Name="{escape_m_string(database)}", Kind="Database"]}}[{catalog_field}]',
             ]
             nq_target = "Catalog"
         else:
@@ -4205,14 +4330,12 @@ def _emit_m_partition_review(relation, descriptor, mode):
         # is stripped and a slicer takes over; otherwise the token survives and param_reason says so.
         return f"let\n\t\t\t\t{body}\n\t\t\tin\n\t\t\t\t{prev}", param_reason
 
-    source = _connect_expr(connector, connect_style, _param_suffix_for(conn, descriptor))
-
     if nav_style == "database_schema_table":
-        # Snowflake / Databricks: database(or catalog) -> schema -> table, each hop keyed by
-        # [Name, Kind] (the catalog level is keyed Kind="Database"). The catalog comes from the
-        # relation's three-part [catalog].[schema].[item] name when present, else the connection's
-        # database; without the catalog + schema the navigation can't be resolved, so we scaffold
-        # rather than guess.
+        # Snowflake / Databricks / Starburst: database(or catalog) -> schema -> table, each hop
+        # keyed by [Name, Kind] (the catalog level is keyed Kind="Database"). The catalog comes
+        # from the relation's three-part [catalog].[schema].[item] name when present, else the
+        # connection's database; without the catalog + schema the navigation can't be resolved, so
+        # we scaffold rather than guess.
         database = relation.get("catalog") or conn.get("database")
         schema = relation.get("schema")
         item = relation["item"]
@@ -4221,6 +4344,10 @@ def _emit_m_partition_review(relation, descriptor, mode):
                 cls, connector,
                 f"{connector} navigation needs the database/catalog + schema names; "
                 "not resolvable from this .tds")
+        source = _connect_expr(
+            connector, connect_style, _param_suffix_for(conn, descriptor),
+            catalog=(database if connect_style == "server_port" else None),
+            role_param=role_param)
         db, sch, it = escape_m_string(database), escape_m_string(schema), escape_m_string(item)
         return (
             "let\n"
@@ -4231,6 +4358,8 @@ def _emit_m_partition_review(relation, descriptor, mode):
             "\t\t\tin\n"
             "\t\t\t\tData"
         ), None
+
+    source = _connect_expr(connector, connect_style, _param_suffix_for(conn, descriptor))
 
     if nav_style != "schema_item":
         raise ValueError(f"unhandled nav_style {nav_style!r} for connector {connector!r}")
@@ -4476,6 +4605,7 @@ _BIND_TYPE = {
     "snowflake": "Snowflake",
     "databricks": "Databricks",
     "bigquery": "GoogleBigQuery",
+    **{cls: "StarburstPresto" for cls in STARBURST_FAMILY},
 }
 
 
@@ -4484,7 +4614,15 @@ _BIND_TYPE = {
 # otherwise rather than guessing. NO secret is ever read -- only the method label.
 _AUTH_TO_CREDENTIAL = {
     "username password": "Basic",
+    "ldap": "Basic",
+    "password": "Basic",
     "oauth": "OAuth2",
+    "oauth 2.0": "OAuth2",
+    "kerberos": "Windows",
+    "jwt": "Key",
+    "personal access token": "Key",
+    "personal access token (jwt)": "Key",
+    "access token": "Key",
 }
 
 
@@ -4506,9 +4644,14 @@ def connection_details_for_bind(descriptor):
     cls = (descriptor.get("connection_class") or "").lower()
     server = descriptor.get("server")
     database = descriptor.get("database")
-    path = ";".join(p for p in (server, database) if p) or None
+    port_int = _starburst_port_int(descriptor.get("port")) if cls in STARBURST_FAMILY else None
+    if cls in STARBURST_FAMILY:
+        effective_port = port_int if port_int is not None else 443
+        path = f"{server}:{effective_port}" if server else None
+    else:
+        path = ";".join(p for p in (server, database) if p) or None
     auth_method = descriptor.get("auth_method")
-    return {
+    out = {
         "connector": cls or None,
         "bind_type": _BIND_TYPE.get(cls),
         "server": server,
@@ -4517,3 +4660,11 @@ def connection_details_for_bind(descriptor):
         "auth_method": auth_method,
         "credential_kind": _fabric_credential_kind(auth_method),
     }
+    if cls in STARBURST_FAMILY:
+        effective_port = port_int if port_int is not None else 443
+        out["port"] = effective_port
+        if server:
+            # Matches StarburstPresto.pqx TestConnection JSON DataSourcePath verbatim.
+            out["data_source_path"] = json.dumps(
+                {"Host": server, "Port": effective_port}, separators=(",", ":"))
+    return out

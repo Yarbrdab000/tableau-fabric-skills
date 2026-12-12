@@ -1584,13 +1584,15 @@ def _native_engine_tds(cls, custom_sql=True):
 
 _NATIVE_ENGINE_DRIVER = {
     "spark": "Simba Spark ODBC Driver",
-    "presto": "Simba Presto ODBC Driver",
-    "trino": "Starburst ODBC Driver for Trino",
-    "starburst": "Starburst ODBC Driver for Trino",
 }
 
+_STARBURST_CLASSES = (
+    "starburst", "starburst_enterprise", "starburst_galaxy",
+    "starburst_jdbc", "starburst_odbc", "trino_jdbc", "trino", "presto",
+)
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+
+@pytest.mark.parametrize("cls", ["spark"])
 def test_parse_native_engine_descriptor_has_facts_but_no_odbc_driver(cls):
     d = parse_tds(_native_engine_tds(cls))
     assert d["connection_class"] == cls
@@ -1603,7 +1605,7 @@ def test_parse_native_engine_descriptor_has_facts_but_no_odbc_driver(cls):
     assert d["relations"][0]["kind"] == "custom_sql"
 
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+@pytest.mark.parametrize("cls", ["spark"])
 def test_emit_native_engine_custom_sql_uses_odbc_query_with_synth_driver(cls):
     d = parse_tds(_native_engine_tds(cls))
     body = emit_m_partition_source(d["relations"][0], d, "Import")
@@ -1616,7 +1618,7 @@ def test_emit_native_engine_custom_sql_uses_odbc_query_with_synth_driver(cls):
     assert m_partition_review_reason(d["relations"][0], d, "Import") is None
 
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+@pytest.mark.parametrize("cls", ["spark"])
 def test_emit_native_engine_never_emits_inline_secret(cls):
     # the inner <connection> carries username/password; NEITHER may reach the M body.
     d = parse_tds(_native_engine_tds(cls))
@@ -1626,14 +1628,14 @@ def test_emit_native_engine_never_emits_inline_secret(cls):
     assert "password" not in body.lower()
 
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+@pytest.mark.parametrize("cls", ["spark"])
 def test_native_engine_emits_no_connection_parameters(cls):
     # Odbc.Query inlines the whole connection string -> no #"Server"/#"Database" params.
     d = parse_tds(_native_engine_tds(cls))
     assert emit_connection_parameters(d) == ""
 
 
-@pytest.mark.parametrize("cls", ["spark", "presto", "trino", "starburst"])
+@pytest.mark.parametrize("cls", ["spark"])
 def test_emit_native_engine_table_relation_scaffolds_odbc_datasource(cls):
     d = parse_tds(_native_engine_tds(cls, custom_sql=False))
     rel = d["relations"][0]
@@ -1644,6 +1646,154 @@ def test_emit_native_engine_table_relation_scaffolds_odbc_datasource(cls):
     assert "TODO" in body
     assert "Odbc.DataSource" in body
     assert m_partition_review_reason(rel, d, "Import") is not None
+
+
+# -- first-class Starburst / Trino / Presto (StarburstPresto.Contents) ----------------------------
+def _starburst_tds(cls="trino_jdbc", *, server="sep.example.com", port="8443", dbname="hive",
+                   role="", custom_sql=False, auth="Username Password"):
+    port_attr = f" port='{port}'" if port else ""
+    role_attr = f" role='{role}'" if role else ""
+    auth_attr = f" authentication='{auth}'" if auth else ""
+    rel = (
+        "<relation connection='sb.1' name='OrdersSQL' type='text'>SELECT region, amt FROM sales.orders</relation>"
+        if custom_sql else
+        "<relation connection='sb.1' name='orders' table='[hive].[sales].[orders]' type='table' />"
+    )
+    parent = "[OrdersSQL]" if custom_sql else "[orders]"
+    return f"""<?xml version='1.0' encoding='utf-8'?>
+<datasource formatted-name='starburst_ds'>
+  <connection class='federated'>
+    <named-connections>
+      <named-connection name='sb.1'>
+        <connection class='{cls}' server='{server}'{port_attr} dbname='{dbname}'{role_attr}{auth_attr} username='analyst' password='hunter2' />
+      </named-connection>
+    </named-connections>
+    {rel}
+    <metadata-records>
+      <metadata-record class='column'>
+        <remote-name>region</remote-name>
+        <local-name>[Region]</local-name>
+        <parent-name>{parent}</parent-name>
+        <local-type>string</local-type>
+      </metadata-record>
+      <metadata-record class='column'>
+        <remote-name>amt</remote-name>
+        <local-name>[Amount]</local-name>
+        <parent-name>{parent}</parent-name>
+        <local-type>real</local-type>
+      </metadata-record>
+    </metadata-records>
+  </connection>
+</datasource>"""
+
+
+@pytest.mark.parametrize("cls", _STARBURST_CLASSES)
+def test_starburst_table_emits_three_hop_navigation_and_numeric_port_param(cls):
+    d = parse_tds(_starburst_tds(cls, custom_sql=False))
+    params_tmdl = emit_connection_parameters(d)
+    assert 'expression Server = "sep.example.com" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]' in params_tmdl
+    assert 'expression Port = 8443 meta [IsParameterQuery=true, Type="Number", IsParameterQueryRequired=true]' in params_tmdl
+    assert "expression Database" not in params_tmdl
+    assert "hunter2" not in params_tmdl and "analyst" not in params_tmdl
+
+    body = emit_m_partition_source(d["relations"][0], d, "DirectQuery")
+    assert 'Source = StarburstPresto.Contents(#"Server", #"Port", [Catalog="hive"])' in body
+    assert 'Db = Source{[Name="hive", Kind="Database"]}[Data]' in body
+    assert 'Schema = Db{[Name="sales", Kind="Schema"]}[Data]' in body
+    assert 'Data = Schema{[Name="orders", Kind="Table"]}[Data]' in body
+    assert "Simba Presto" not in body
+    assert m_partition_review_reason(d["relations"][0], d, "DirectQuery") is None
+
+
+@pytest.mark.parametrize("cls", _STARBURST_CLASSES)
+def test_starburst_custom_sql_uses_native_data_catalog_drill_and_folding(cls):
+    d = parse_tds(_starburst_tds(cls, custom_sql=True, role="analytics"))
+    params_tmdl = emit_connection_parameters(d)
+    assert 'expression Role = "analytics" meta [IsParameterQuery=true, Type="Text", IsParameterQueryRequired=true]' in params_tmdl
+    body = emit_m_partition_source(d["relations"][0], d, "DirectQuery")
+    assert 'Source = StarburstPresto.Contents(#"Server", #"Port", [Role=#"Role", Catalog="hive"])' in body
+    # Starburst's ToCatalogNavigation wraps [Data] as a schema navigator; Value.NativeQuery MUST target [NativeData].
+    assert 'Catalog = Source{[Name="hive", Kind="Database"]}[NativeData]' in body
+    assert 'Result = Value.NativeQuery(Catalog, "SELECT region, amt FROM sales.orders", null, [EnableFolding=true])' in body
+    assert "hunter2" not in body and "analyst" not in body
+    assert m_partition_review_reason(d["relations"][0], d, "DirectQuery") is None
+
+
+def test_starburst_galaxy_omitted_port_defaults_443_without_todo_and_sep_flags_todo():
+    galaxy = parse_tds(_starburst_tds("trino_jdbc", server="acct-cluster.trino.galaxy.starburst.io", port=""))
+    gp = emit_connection_parameters(galaxy)
+    assert 'expression Port = 443 meta [IsParameterQuery=true, Type="Number", IsParameterQueryRequired=true]' in gp
+    assert "/// TODO" not in gp
+
+    sep = parse_tds(_starburst_tds("trino_jdbc", server="sep.internal.corp", port=""))
+    sp = emit_connection_parameters(sep)
+    assert 'expression Port = 443 meta [IsParameterQuery=true, Type="Number", IsParameterQueryRequired=true]' in sp
+    assert "/// TODO" in sp
+
+
+def test_starburst_genericjdbc_trino_url_promotes_and_strips_inline_secrets():
+    tds = """<?xml version='1.0' encoding='utf-8'?>
+<datasource formatted-name='trino_jdbc_url_ds'>
+  <connection class='federated'>
+    <named-connections>
+      <named-connection name='gj.1'>
+        <connection class='genericjdbc' server='jdbc:trino://sep.example.com:8443/iceberg/sales?user=secretuser&amp;password=hunter2&amp;SSL=true' authentication='jwt' />
+      </named-connection>
+    </named-connections>
+    <relation connection='gj.1' name='OrdersSQL' type='text'>SELECT region FROM sales.orders</relation>
+    <metadata-records>
+      <metadata-record class='column'>
+        <remote-name>region</remote-name>
+        <local-name>[Region]</local-name>
+        <parent-name>[OrdersSQL]</parent-name>
+        <local-type>string</local-type>
+      </metadata-record>
+    </metadata-records>
+  </connection>
+</datasource>"""
+    d = parse_tds(tds)
+    assert d["connection_class"] == "trino_jdbc"
+    assert d["server"] == "sep.example.com"
+    assert d["port"] == "8443"
+    assert d["database"] == "iceberg"
+    body = emit_m_partition_source(d["relations"][0], d, "DirectQuery")
+    assert 'StarburstPresto.Contents(#"Server", #"Port", [Catalog="iceberg"])' in body
+    assert 'Source{[Name="iceberg", Kind="Database"]}[NativeData]' in body
+    assert "hunter2" not in body and "secretuser" not in body
+    assert "hunter2" not in emit_connection_parameters(d)
+    bind = connection_details_for_bind(d)
+    assert bind["bind_type"] == "StarburstPresto"
+    assert bind["port"] == 8443
+    assert bind["path"] == "sep.example.com:8443"
+    assert bind["credential_kind"] == "Key"
+
+
+def test_starburst_server_with_scheme_and_inline_port_splits_cleanly():
+    d = parse_tds(_starburst_tds("presto", server="https://sep.example.com:8443", port=""))
+    assert d["server"] == "sep.example.com"
+    assert d["port"] == "8443"
+    params = emit_connection_parameters(d)
+    assert 'expression Server = "sep.example.com"' in params
+    assert "expression Port = 8443" in params
+    assert "/// TODO" not in params
+
+
+def test_starburst_bind_details_and_openability_end_to_end():
+    from assemble_model import migrate_datasource
+    from openability_gate import check_model_openability
+
+    tds = _starburst_tds("trino_jdbc", auth="Kerberos", custom_sql=True)
+    out = migrate_datasource(tds, model_name="StarburstOrders")
+    assert out["bind"]["bind_type"] == "StarburstPresto"
+    assert out["bind"]["port"] == 8443
+    assert out["bind"]["data_source_path"] == '{"Host":"sep.example.com","Port":8443}'
+    assert out["bind"]["credential_kind"] == "Windows"
+    assert out["report"]["storage_decision"]["mode"] == "DirectQuery"
+    assert out["report"]["storage_decision"]["connector"] == "StarburstPresto.Contents"
+    chk = check_model_openability(out["parts"])
+    assert chk["ok"] is True, chk["issues"]
+    assert chk["checks"]["m_parameters_defined"] is True
+    assert chk["checks"]["tmdl_wellformed"] is True
 
 
 def test_unmapped_connector_scaffold_reason_points_at_needs_decision_not_land_to_delta():

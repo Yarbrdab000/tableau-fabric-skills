@@ -14,6 +14,24 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.438.0` -> `2.439.0`): first-class Starburst / Trino / Presto connector support via Power BI's built-in `StarburstPresto.Contents`.**
+  Promoted `STARBURST_FAMILY` (`trino_jdbc` — the official "Starburst by Starburst" Tableau Exchange
+  `.taco` `<dbclass>`, plus `starburst`, `starburst_enterprise`, `starburst_galaxy`,
+  `starburst_jdbc`, `starburst_odbc`, `trino`, and legacy `presto`) and `genericjdbc` connections
+  with `jdbc:trino://` / `jdbc:presto://` URLs (stripping query params to preserve the strict
+  secret boundary) to `DIRECT_CONNECTORS` in `storage_mode.py` and `connection_to_m.py` targeting
+  Power BI's certified `StarburstPresto.Contents(#"Server", #"Port", [Role=..., Catalog=...])`.
+  Emits numeric `Type="Number"` `Port` parameters (splitting scheme/inline `:port` from `server`,
+  defaulting to `443` for Starburst Galaxy, TODO-annotated when absent on SEP), optional `Role`
+  parameters, DirectQuery (live) / Import (extract) storage modes, full 3-hop `[Name, Kind]`
+  `[Data]` table navigation, folded Custom SQL via the verified `[NativeData]` catalog drill
+  (`StarburstPresto.pqx` / `StarburstEnterprise.pq` v5.4.4, live-verified in Power BI Desktop
+  `2.161.602.0` resolving `{"Host":"…","Port":…}` and opening the StarburstPresto auth dialog),
+  `StarburstPresto` Fabric bind details (incl. exact `data_source_path`), and updated
+  `openability_gate.py` `_ENDPOINT_DECL_RE` + `resources/connection-binding.md`. Eliminates the
+  legacy `Simba Presto ODBC Driver` / `Starburst ODBC Driver for Trino` errors and empty table
+  scaffolds.
+
 - **`tableau-migration` (skill `2.437.0` -> `2.438.0`): rebuild Tableau hero-plus-submetric BAN KPI cards as single-hero Power BI `cardVisual` visuals with stacked native `referenceLabel` rows.**
   Extended `_parse_customized_label_meta` and `_apply_hero_kpi_reference_labels` in `twb_to_pbir.py`
   to detect Tableau `<customized-label>` KPI templates with a larger headline metric above smaller

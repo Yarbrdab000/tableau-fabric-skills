@@ -82,12 +82,12 @@ _EXPRESSION_DECL_RE = re.compile(
 _M_PARAM_REF_RE = re.compile(r'#"([^"\n]+)"')
 
 # One connection-parameter declaration: its KIND (which routing fact), its per-upstream SUFFIX
-# (empty for a single-upstream model, which keeps the bare names) and its literal VALUE. Used by the
-# ``endpoints_distinct`` check to reassemble how many DISTINCT upstreams the emitted model actually
-# resolves. Value is read non-greedily to the closing quote so the trailing ``meta [...]`` is ignored.
+# (empty for a single-upstream model, which keeps the bare names) and its literal VALUE (quoted
+# text or unquoted number for Port). Used by the ``endpoints_distinct`` check to reassemble how
+# many DISTINCT upstreams the emitted model actually resolves.
 _ENDPOINT_DECL_RE = re.compile(
-    r"^expression\s+'?(?P<kind>Server|Database|Warehouse|HttpPath)(?:_(?P<suffix>[^'\s=]+))?'?\s*="
-    r'\s*"(?P<value>[^"]*)"',
+    r"^expression\s+'?(?P<kind>Server|Database|Warehouse|HttpPath|Port|Role)(?:_(?P<suffix>[^'\s=]+))?'?\s*="
+    r'\s*(?:"(?P<value>[^"]*)"|(?P<num>\d+))',
     re.MULTILINE)
 
 # DAX IDENTIFIER REFERENCES inside a measure or calculated-column expression.
@@ -788,7 +788,8 @@ def check_model_openability(parts, flatfile_headers=None, expected_endpoints=Non
     if expected_endpoints is not None and int(expected_endpoints) > 1:
         groups = {}
         for m in _ENDPOINT_DECL_RE.finditer(parts.get("definition/expressions.tmdl") or ""):
-            groups.setdefault(m.group("suffix") or "", {})[m.group("kind")] = m.group("value")
+            val = m.group("value") if m.group("value") is not None else m.group("num")
+            groups.setdefault(m.group("suffix") or "", {})[m.group("kind")] = val
         resolved = {tuple(sorted(g.items())) for g in groups.values() if g}
         # A model that emits NO endpoint parameters at all cannot be judged this way: a FLAT-FILE
         # island reaches its upstream through a literal ``File.Contents("...")`` path inside the

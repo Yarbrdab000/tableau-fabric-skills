@@ -119,6 +119,7 @@ relation kind:
 | `oracle` | `Oracle.Database` | Fully supported (server-only) |
 | `snowflake` | `Snowflake.Databases` | Fully supported (server + warehouse) |
 | `databricks` | `Databricks.Catalogs` | Fully supported (host + HTTP path) |
+| `starburst` / `trino_jdbc` / `trino` / `presto` *(incl. `starburst_enterprise`, `starburst_galaxy`, `starburst_jdbc`, `starburst_odbc`, and `genericjdbc` with `jdbc:trino://` / `jdbc:presto://`)* | `StarburstPresto.Contents` | Fully supported (host + numeric port + optional role/catalog; DirectQuery & Import; `[NativeData]` custom SQL; requires Starburst ODBC Driver V3 & on-premises gateway) |
 | `microsoft_fabric_sql_endpoint` | `Sql.Database` | Fully supported (TDS protocol) |
 | `teradata` | `Teradata.Database` | Scaffold (documented signature, but no live navigator to confirm — held) |
 | `bigquery` | `GoogleBigQuery.Database` | Scaffold (no M function reference page; identifiers unverified) |
@@ -148,6 +149,21 @@ the `DIRECT_CONNECTORS` registry as `(function, connect_style, nav_style)`:
 | `server_only` | `Fn(#"Server", [HierarchicalNavigation=false])` | `Source{[Schema=…, Item=…]}[Data]` | Oracle |
 | `server_warehouse` | `Snowflake.Databases(#"Server", #"Warehouse")` | `[Name=…, Kind="Database"]` → `[Name=…, Kind="Schema"]` → `[Name=…, Kind="Table"]` | Snowflake |
 | `server_httppath` | `Databricks.Catalogs(#"Server", #"HttpPath")` | `[Name=…, Kind="Database"]` (catalog) → `[Name=…, Kind="Schema"]` → `[Name=…, Kind="Table"]` | Databricks |
+| `server_port` | `StarburstPresto.Contents(#"Server", #"Port", [Catalog="…"])` *(plus optional `Role=#"Role"`)* | Tables: `[Name=…, Kind="Database"][Data]` → `[Name=…, Kind="Schema"][Data]` → `[Name=…, Kind="Table"][Data]`; Custom SQL: `[Name=…, Kind="Database"][NativeData]` → `Value.NativeQuery` | Starburst / Trino / Presto (`trino_jdbc`, `starburst*`, `trino`, `presto`) |
+
+> **Starburst details (`StarburstPresto.Contents` vs `StarburstAad.Contents`).** Tableau's
+> official **"Starburst by Starburst"** Exchange `.taco` connector serializes `<connection
+> class='trino_jdbc'>` (and legacy Enterprise workbooks frequently use `<connection class='presto'>`
+> or `genericjdbc` with `jdbc:trino://...`). All route to Power BI's built-in
+> `StarburstPresto.Contents(Host, Port, [options])` (`DataSourceKind: StarburstPresto`), with a
+> numeric `#"Port"` parameter (`Type="Number"`, defaulting to `443` for Starburst Galaxy).
+> Regular tables navigate via `[Data]`; Custom SQL drills through `[NativeData]` (verified against
+> Power BI's shipped `StarburstEnterprise.pq` v5.4.4 `NativeQueryProperties.FieldAccess`) because
+> `[Data]` on a catalog row is a synthetic schema navigation table. **Prerequisites:** install
+> **Starburst ODBC Driver V3** (`Starburst ODBC Driver`, or V2 ≥ 2.0.15.1021) on Power BI Desktop
+> and on an **on-premises data gateway** (required for Power BI Service / Fabric refresh even for
+> Starburst Galaxy). For **Microsoft Entra ID DirectQuery SSO**, swap `StarburstPresto.Contents` →
+> `StarburstAad.Contents` (identical parameters) and enable tenant Starburst SSO.
 
 Oracle is server-only because the database/service is carried in the server string (so
 no unused `#"Database"` parameter is emitted), and `HierarchicalNavigation=false` is set explicitly so
