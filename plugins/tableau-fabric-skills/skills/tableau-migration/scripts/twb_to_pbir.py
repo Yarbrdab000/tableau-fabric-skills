@@ -7235,6 +7235,8 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
         if ztype == "text" and None not in (x, y, w, h) and w > 0 and h > 0:
             fill = _zone_background_fill(zone)
             text = _zone_formatted_text(zone)
+            if text and name and ("<Sheet Name>" in text or "<Dashboard Name>" in text):
+                text = text.replace("<Sheet Name>", name).replace("<Dashboard Name>", name)
             if fill and text:
                 banner_candidates.append({
                     "text": text, "fill": fill,
@@ -9112,7 +9114,14 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
         cat = drop_calc_axis(_dedupe(categories(rows) + categories(cols)))
         val = _dedupe(values(rows) + values(cols))
         series = [color] if (_model_bound_category(color, field_map)) else []
-        cat = [f for f in cat if f not in series]
+        if series and any(f not in series for f in cat):
+            cat = [f for f in cat if f not in series]
+        elif series and cat:
+            # Color encodes the SOLE category dimension (e.g. horizontal bars of Stage colored by
+            # Stage). Moving it into Series empties Category, which fails _query_state_complete and
+            # silently drops the entire visual. Keep it on Category and clear Series; per-member
+            # palette fills still apply directly to Category via _data_point_colors.
+            series = []
         # Several date PARTS of one date on the bar/column axis fold onto the calendar's scalar
         # grain column; a Power BI Category role holding both renders them as a COLLAPSED drill
         # hierarchy that sums across the lower level (#191). Declines on every other shape.

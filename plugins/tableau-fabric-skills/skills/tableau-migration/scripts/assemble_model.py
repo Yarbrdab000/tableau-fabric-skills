@@ -1747,6 +1747,37 @@ def _guard_star_schema_zero_coalesce(dax, related_tables):
     return dax
 
 
+def _is_bare_dimensioned_fixed_lod(formula):
+    """True when ``formula`` (ignoring ``//`` comments) is a bare dimensioned
+    ``{FIXED [d1], ... : <inner>}`` LOD with no enclosing aggregation.
+
+    In Tableau a bare ``{FIXED [Id]: MAX([Amount])}`` is a row-level expression at ``[Id]`` grain
+    whose shelf rollup (e.g. ``SUM`` or ``AVG``) is applied by the pill. Translating it as bare
+    ``CALCULATE(MAX(...), ALLEXCEPT('T', 'T'[Id]))`` evaluates ``MAX`` across ALL rows whenever
+    ``[Id]`` is not on the visual axis (e.g. returning the single largest deal $270,000 instead of
+    the $12,907,000 sum on a KPI card). When ``calc_outer_aggs`` records an unambiguous shelf
+    aggregation (SUM/AVG/MIN/MAX), re-translating ``AGG(formula)`` emits the faithful
+    ``AGGX(SUMMARIZE(...), CALCULATE(...))`` iterator.
+    """
+    if not formula:
+        return False
+    lines = [re.sub(r"//[^\r\n]*", "", ln) for ln in str(formula).splitlines()]
+    body = " ".join(lines).strip()
+    if not (body.startswith("{") and body.endswith("}")):
+        return False
+    depth = 0
+    for idx, ch in enumerate(body):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and idx != len(body) - 1:
+                return False
+    if depth != 0:
+        return False
+    return bool(re.match(r"^\{\s*FIXED\b[^:]*\[[^\]]+\][^:]*:", body, re.IGNORECASE))
+
+
 def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                    calc_lookup=None, approved_calc_dax=None, synth_measures=None,
                    known_tables=None, table_calc_usages=None, order_resolver=None,
@@ -2346,13 +2377,32 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         if _superseded_by_table_calc(calc, superseded):
             continue  # the addressed table-calc form (emitted below) is the faithful one.
         (dax, reason, _, _), _ = translate(calc)
+        # Bare dimensioned ``{FIXED [Id]: AGG(...)}`` consumed under ONE unambiguous outer shelf
+        # aggregation (e.g. ``sum:Calculation_...:qk`` or ``avg:Calculation_...:qk``): bare
+        # ``CALCULATE(AGG(...), ALLEXCEPT(...))`` returns the inner AGG across ALL rows when the
+        # grain dimension is absent from the visual (e.g. a KPI card showing the max deal instead
+        # of the sum, or max age instead of average age). Wrap with the captured shelf aggregation
+        # so ``SUMX/AVERAGEX(SUMMARIZE(...), CALCULATE(...))`` matches Tableau at every grain.
+        agg_provenance = None
+        if dax and calc_outer_aggs and _is_bare_dimensioned_fixed_lod(formula):
+            _fagg = calc_outer_aggs.get((name or "").strip().lower()) \
+                or calc_outer_aggs.get(_calc_id_key(calc))
+            if _fagg in ("SUM", "AVG", "MIN", "MAX"):
+                _fdax, _freason, _, _ = translate_tableau_calc_to_dax_typed(
+                    f"{_fagg}(\n{formula}\n)", _arc(calc),
+                    param_resolver=param_resolver, measure_refs=measure_refs,
+                    scalar_measure_refs=scalar_measure_refs,
+                    known_tables=known_tables, related_tables=related_tables,
+                    conformed_hubs=conformed_hubs,
+                    inline_calcs=inline_calcs, nullable_columns=nullable_columns)
+                if _fdax:
+                    dax, reason, agg_provenance = _fdax, "ok", _fagg
         # Parameter-driven ROW-LEVEL calc consumed under one outer aggregation (e.g.
         # MAX(DATEDIFF([Date Parameter], [Order Date]))). Measure mode (above) correctly stubs its
         # bare row-level column, and the row-level pre-router refused it (a parameter has no static
         # calc-column form), so rescue it here as an AGGX measure with the pill's aggregation --
         # slicer-reactive by construction. Fail-closed: only when the pill aggregation was captured
         # AND the body translates column-mode-with-param to one fact table (else byte-identical stub).
-        agg_provenance = None
         if not dax and calc_outer_aggs:
             _agg = calc_outer_aggs.get((name or "").strip().lower()) \
                 or calc_outer_aggs.get(_calc_id_key(calc))

@@ -140,7 +140,7 @@ def _infer_kind(child_rects):
 
 
 def _container_kind(zone, child_rects):
-    tv = zone.get("type-v2")
+    tv = zone.get("type-v2") or zone.get("type")
     param = zone.get("param")
     if tv == "layout-flow":
         if param == "vert":
@@ -322,6 +322,17 @@ def _build(zone, depth, device_zones, floats, diagnostics, state):
             floats.append(cnode)          # hoist floats out of the flow entirely
         else:
             node["children"].append(cnode)
+
+    if kind in (K_VSTACK, K_HSTACK) and len(node["children"]) >= 2:
+        # Order tiled flow children by their visual main-axis coordinate rather than XML document
+        # order (older Tableau workbooks routinely serialize top/bottom or left/right zones out of
+        # coordinate order, which otherwise inverts stacked visuals). Only reorder when every child
+        # has a valid rect and no fixed-size nominal overlap makes coordinates ambiguous.
+        if all(_rect_ok(c["src"]) for c in node["children"]):
+            main_k, cross_k = (("y", "x") if kind == K_VSTACK else ("x", "y"))
+            if _axis_disjoint([c["src"] for c in node["children"]], main_k,
+                              "h" if kind == K_VSTACK else "w"):
+                node["children"].sort(key=lambda c: (c["src"][main_k], c["src"][cross_k]))
 
     if not _compute_fracs(kind, node):
         diagnostics.append("flow container id=%s has a zero-sized main axis" % zone.get("id"))

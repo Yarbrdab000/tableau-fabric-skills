@@ -14,6 +14,20 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Fixed
 
+- **`tableau-migration` (skill `2.440.0` -> `2.441.0`): bare `{FIXED}` outer shelf aggregation, bar/column sole-category color recovery, legacy `zone_tree` ordering, and dashboard `<Sheet Name>` resolution.**
+  In `assemble_model._measures_part`, re-translate bare dimensioned `{FIXED [d1], ... : AGG(...)}`
+  calculations with their unambiguous workbook shelf aggregation from `calc_outer_aggs` (`SUM`/`AVG`/
+  `MIN`/`MAX` → `SUMX`/`AVERAGEX(SUMMARIZE(...), CALCULATE(...))`) so KPI cards and coarser-grain
+  visuals no longer return the inner `MAX`/`MIN` across all rows (fixing Salesforce Open Pipeline
+  `Total Expected Amount` `$270,000 → $12,907,000` and `Age of Opportunity` `3,323 → 3,272 days`).
+  In `twb_to_pbir._build_query_state`, keep a bar/column chart's sole category dimension on
+  `Category` when `Color` encodes the same field (applying per-member palette fills via `dataPoint`
+  instead of emptying `Category` into `Series` and dropping the visual — restoring the missing
+  `Open Opportunities by Stage` bar chart), and resolve `<Sheet Name>` / `<Dashboard Name>` tokens
+  inside dashboard text/banner zones. In `zone_tree.py`, recognize legacy `type='layout-flow'` /
+  `type='layout-basic'` container attributes and sort disjoint flow children by visual coordinate
+  rather than XML order (restoring `Overall Opportunities Closing` above `Breakdown by Stage`).
+
 - **`tableau-migration` (skill `2.439.0` -> `2.440.0`): hidden midnight-truncated date join keys for Import `datetime` columns + proactive Physical Join Fanout UAT disclosure.**
   Preserved Tableau's `<local-type>datetime</local-type>` vs `date` distinction (`has_time`) in
   `connection_to_m._columns_by_parent` and added `assemble_model.date_key_columns` so **Import**
