@@ -3170,6 +3170,60 @@ def test_2409_min_max_text_and_two_table_connected_generate_with_fail_closed_gua
     assert r_pub == "ok" and t_pub == {"ProgramA", "ProgramB"} and "GENERATE(" in d_pub
 
 
+def test_v2443_column_4arg_iif_pipe_split_int_cast_inline_ident_and_prefer_related():
+    fields = {
+        "Closed": ("Opp", "IsClosed", "boolean"),
+        "Won": ("Opp", "IsWon", "boolean"),
+        "Key": ("Opp", "ReviewKey", "string"),
+        "Region": ("Opp", "Region", "string"),
+        "CloseDate": ("Opp", "CloseDate", "dateTime"),
+        "FirstWon": ("Account", "FirstWon", "dateTime"),
+    }
+    # 1. Column-mode 4-arg IIF over nullable booleans (atomic + AND-chain) emits exact 3-valued logic.
+    d1, r1, _ = translate_tableau_calc_to_column_dax('IIF([Closed], "N", "Y", "Unknown")', fields.get)
+    assert r1 == "ok" and "ISBLANK('Opp'[IsClosed])" in d1 and '"Unknown"' in d1
+    d2, r2, _ = translate_tableau_calc_to_column_dax('IIF([Closed] AND [Won], "Y", "N", "Unknown")', fields.get)
+    assert r2 == "ok" and "NOT ISBLANK('Opp'[IsClosed]) && NOT 'Opp'[IsClosed]" in d2
+    assert "NOT ISBLANK('Opp'[IsWon]) && NOT 'Opp'[IsWon]" in d2
+
+    # 2. Pipe-delimited SPLIT (positive & negative k); non-pipe delimiter still fails closed.
+    sp1, sr1, _ = translate_tableau_calc_to_column_dax('SPLIT([Key], "|", 2)', fields.get)
+    assert sr1 == "ok" and 'SUBSTITUTE(__s, "|"' in sp1 and "1 * __n + 1" in sp1
+    sp_neg, sr_neg, _ = translate_tableau_calc_to_column_dax('SPLIT([Key], "|", -1)', fields.get)
+    assert sr_neg == "ok" and "__cnt + (-1) + 1" in sp_neg
+    sp_bad, sr_bad, _ = translate_tableau_calc_to_column_dax('SPLIT([Key], ",", 1)', fields.get)
+    assert sp_bad is None and "unsupported function SPLIT" in sr_bad
+
+    # 3. INT/FLOAT over computed text / calculated columns succeeds; raw physical text still stubs.
+    ic1, ir1, _ = translate_tableau_calc_to_column_dax('INT(SPLIT([Key], "|", 1))', fields.get)
+    assert ir1 == "ok" and "IFERROR(TRUNC(VALUE(__t)), BLANK())" in ic1
+    ic_cc, ir_cc, _ = translate_tableau_calc_to_column_dax(
+        'INT([Rating])', fields.get, column_refs={"rating": ("Opp", "Rating", "string")})
+    assert ir_cc == "ok" and "IFERROR(TRUNC(VALUE(__t)), BLANK())" in ic_cc
+    ic_phys, ir_phys, _ = translate_tableau_calc_to_column_dax('INT([Region])', fields.get)
+    assert ic_phys is None and "expected a numeric expression" in ir_phys
+
+    # 4. Unbracketed inline_calcs identifier in column mode (e.g. `__MyToday`).
+    td, tr, _ = translate_tableau_calc_to_column_dax(
+        "DATEDIFF('day', [CloseDate], __MyToday)", fields.get,
+        inline_calcs={"__mytoday": "MAKEDATE(2022, 4, 18)"})
+    assert tr == "ok" and "DATE(2022, 4, 18)" in td
+
+    # 5. prefer_related=True emits RELATED() on active M:1 edges and keeps LOOKUPVALUE() on M:M.
+    m2o = {"from_table": "Opp", "from_col": "AccountId", "to_table": "Account", "to_col": "Id",
+           "cardinality": "many_to_one"}
+    m2m = {**m2o, "cardinality": "many_to_many"}
+    dr, rr, _ = translate_tableau_calc_to_column_dax(
+        "IF [CloseDate] > [FirstWon] THEN 1 ELSE 0 END", fields.get,
+        known_tables={"Opp", "Account"}, relationships=[m2o], prefer_related=True)
+    assert rr == "ok" and "RELATED('Account'[FirstWon])" in dr and "LOOKUPVALUE" not in dr
+    dm, rm, _ = translate_tableau_calc_to_column_dax(
+        "IF [CloseDate] > [FirstWon] THEN 1 ELSE 0 END", fields.get,
+        known_tables={"Opp", "Account"}, relationships=[m2m], prefer_related=True)
+    assert rm == "ok" and "LOOKUPVALUE('Account'[FirstWon]" in dm
+
+
+
 
 
 

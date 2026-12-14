@@ -14,6 +14,32 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.442.0` -> `2.443.0`): Global calc, VertiPaq, and multi-dashboard layout hardening — scoped M-parameter gate, `RELATED()` on active M:1 calc columns, 3-valued column 4-arg `IIF`, pipe `SPLIT`, computed-text `INT`/`FLOAT`, shelf-referenced parameters, backdrop/card z-order demotion, scatter Label disaggregation, and scaled-format axis units.**
+  Scoped `openability_gate._M_PARAM_REF_RE` strictly to `partition ... = m` blocks via
+  `_m_partition_sources` so DAX `formatString` hashes (e.g. `"#"#,##0;-"#"#,##0`) never trigger false
+  `m_parameters_defined` failures. In `calc_to_dax.py` + `assemble_model.py`, added `prefer_related=True`
+  (emitting `RELATED()` over `LOOKUPVALUE()` on verified active `many_to_one` edges to eliminate
+  VertiPaq context-transition circular dependencies across multi-lookup tables), exact 3-valued
+  column-mode 4-arg `IIF` over nullable boolean columns (atomic/`NOT`/`AND`/`OR`), pipe-delimited
+  `SPLIT(s, "|", k)` (positive and negative constant token index), `INT()`/`FLOAT()` over computed
+  text expressions and sibling calculated columns (keeping bare physical text fail-closed),
+  unbracketed `inline_calcs` lookup in column mode (e.g. `__MyToday`), and single-table
+  parameter-aware text calc inlining. In `parameters.py` + `twb_to_pbir.py`, detected shelf-referenced
+  parameters on `<rows>`/`<cols>` (`pPlaceholder`/`pPlaceholder_1`) and bound them via
+  `parameter_values_by_id` (eliminating emptied placeholder visuals), guarded `_select_title_banner`
+  against full-page backdrops (`h <= 0.25 * ext_h`) while resolving parameter tokens on banners,
+  extended `_demote_occluding_overlays` to demote occluding backdrop and section-card textboxes below
+  `_Z_CONTENT` ordered by descending area, skipped transparent/low-contrast constant mark colors and
+  deduplicated `Category`/`Series` in `_emit_measure_trellis`, added `VT_SCATTER` fallback to `Label`
+  category dimensions when `Detail` is absent, pinned `labelDisplayUnits=1D` on axes/labels carrying
+  trailing-comma scaled formats (preventing `0MK` double-scaling), and capped default `cardVisual`
+  callout font size on narrow (`<175px`) single-value tiles. Verified live in Power BI Desktop
+  `2.161.602.0` on `Salesforce Sales Cloud - Sales Pipeline.twbx` (`DoD: FAILED -> warn`,
+  `openability ok=True`, `lint 5 -> 0`, `pbip_ref_drops 9 -> 0`, emptied visuals `6 -> 0`, calc
+  coverage `17.0% -> 57.8%`, `REFRESH: DATA_OK + PERSISTED` across all 14 tables) and across the full
+  34-workbook deterministic corpus (`34/34 viz built`, `298/306 = 97.4%` calcs, `0` report diffs,
+  `807/809` files byte-identical, with only the 2 intentional `LOOKUPVALUE -> RELATED` upgrades).
+
 - **`tableau-migration` (skill `2.441.0` -> `2.442.0`): Open Pipeline visual & query parity — PBIR `TopN` visual filter, hidden table headers & highlight-table cell colors, `treemap` categorical palettes, `clusteredColumnChart` Small Multiples, custom quick-filter titles, non-overlapping date slicers, and KPI/banner card polish.**
   Added `_parse_filter_top_n` and visual-level PBIR `TopN` subquery filter emission in
   `twb_to_pbir.py`, `_parse_hidden_display_fields` to omit Tableau `attr="display" value="false"`

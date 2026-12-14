@@ -1819,15 +1819,19 @@ def _use_raw_value(field):
 def _resolve_shelf(text, ds_default, base_cols, instances, index, ds_caption,
                    worksheet, warnings, warn_special=True, internal_fields=None,
                    date_binding=None, row_count_binding=None, measure_binding=None,
-                   column_binding=None):
+                   column_binding=None, parameter_values_by_id=None):
     fields = []
     for tok in _TOKEN_RE.findall(text or ""):
         ds, fid = _split_token(tok)
-        f = _resolve_field(ds or ds_default, fid, base_cols, instances, index,
-                           ds_caption, worksheet, warnings, warn_special=warn_special,
-                           internal_fields=internal_fields, date_binding=date_binding,
-                           row_count_binding=row_count_binding, measure_binding=measure_binding,
-                           column_binding=column_binding)
+        if ds == "Parameters" and parameter_values_by_id:
+            f = _resolve_parameter_label(fid, base_cols, parameter_values_by_id,
+                                         worksheet, warnings)
+        else:
+            f = _resolve_field(ds or ds_default, fid, base_cols, instances, index,
+                               ds_caption, worksheet, warnings, warn_special=warn_special,
+                               internal_fields=internal_fields, date_binding=date_binding,
+                               row_count_binding=row_count_binding, measure_binding=measure_binding,
+                               column_binding=column_binding)
         if f:
             fields.append(f)
     return fields
@@ -2562,7 +2566,20 @@ def _all_pane_marks(table):
     return marks
 
 
-def _constant_mark_color(table):
+def _hex_contrast_ratio(hex_a, hex_b):
+    """WCAG 2.x contrast ratio between two ``#rrggbb`` hex strings (1.0..21.0)."""
+    def _lum(h):
+        chans = (int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
+        lin = [(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4) for c in chans]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+    la, lb = _lum(hex_a), _lum(hex_b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+_MIN_VISIBLE_MARK_CONTRAST = 1.25
+
+
+def _constant_mark_color(table, canvas_fill=None):
     """A worksheet's single constant mark colour -- the ``<format attr='mark-color' value='#hex'/>``
     on a ``mark`` style-rule -- lower-cased, or ``None``.
 
@@ -2575,21 +2592,43 @@ def _constant_mark_color(table):
     it can hold a STALE colour from before the second axis was added. Taking the first hex in
     document order therefore painted a lollipop in the cyan its pane 0 still remembered while both
     drawing panes said green. Any colour declared on a pane that owns an axis wins.
+
+    INVISIBLE / TRANSPARENT PANES ARE SKIPPED. Multi-pane Tableau idioms (dual-axis label anchors
+    with ``mark-transparency='0'`` and ``#ffffff`` fill, or light-grey ``#f5f5f5`` progress tracks)
+    carry colours indistinguishable from the canvas background. Skip completely transparent panes
+    and any colour whose contrast ratio against ``canvas_fill`` (default ``#ffffff``) falls below
+    ``_MIN_VISIBLE_MARK_CONTRAST`` so foreground mark colour wins rather than painting invisible ink.
     """
     if table is None:
         return None
+    bg = (canvas_fill if isinstance(canvas_fill, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", canvas_fill)
+          else "#ffffff").lower()
+
+    def _visible(hex6):
+        return _hex_contrast_ratio(hex6, bg) >= _MIN_VISIBLE_MARK_CONTRAST
+
+    def _pane_is_transparent(pane):
+        for el in pane.iter():
+            if _local(el.tag) == "format" and (el.get("attr") or "") == "mark-transparency":
+                try:
+                    if float((el.get("value") or "").strip()) <= 0.0:
+                        return True
+                except ValueError:
+                    pass
+        return False
+
     axis_color = None
     panes_el = _first(table, "panes")
     for pane in (_children_local(panes_el, "pane") if panes_el is not None else []):
         owns_axis = any(_attr_local(pane, a) not in (None, "")
                         for a in ("x-axis-name", "y-axis-name", "x-index", "y-index"))
-        if not owns_axis:
+        if not owns_axis or _pane_is_transparent(pane):
             continue
         for el in pane.iter():
             if _local(el.tag) != "format" or (el.get("attr") or "") != "mark-color":
                 continue
             v = (el.get("value") or "").strip()
-            if re.fullmatch(r"#[0-9A-Fa-f]{6}", v):
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", v) and _visible(v.lower()):
                 axis_color = axis_color or v.lower()
     if axis_color:
         return axis_color
@@ -2599,7 +2638,7 @@ def _constant_mark_color(table):
         if (el.get("attr") or "") != "mark-color":
             continue
         v = (el.get("value") or "").strip()
-        if re.fullmatch(r"#[0-9A-Fa-f]{6}", v):
+        if re.fullmatch(r"#[0-9A-Fa-f]{6}", v) and _visible(v.lower()):
             return v.lower()
     return None
 
@@ -6094,12 +6133,14 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                           ds_caption, name, warnings, warn_special=warn_special,
                           internal_fields=internal_fields, date_binding=date_binding,
                           row_count_binding=row_count_binding, measure_binding=measure_binding,
-                          column_binding=column_binding)
+                          column_binding=column_binding,
+                          parameter_values_by_id=parameter_values_by_id)
     cols = _resolve_shelf(cols_text, ds_default, base_cols, instances, index,
                           ds_caption, name, warnings, warn_special=warn_special,
                           internal_fields=internal_fields, date_binding=date_binding,
                           row_count_binding=row_count_binding, measure_binding=measure_binding,
-                          column_binding=column_binding)
+                          column_binding=column_binding,
+                          parameter_values_by_id=parameter_values_by_id)
     shelf_warning_end = len(warnings)
     encodings = _parse_encodings(pane, ds_default, base_cols, instances, index,
                                  ds_caption, name, warnings, warn_special=warn_special,
@@ -7018,7 +7059,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         # for it -- see _pane_mark_colors. Left in place for every other shape, which is where the
         # flat read is correct.
         "mark_color": (None if (lipstick_overlap and lipstick_series_colors)
-                       else _constant_mark_color(table)),
+                       else _constant_mark_color(table, canvas_fill=canvas_fill)),
         "lipstick_series_colors": lipstick_series_colors,
         "lipstick_series_transparency": lipstick_series_transparency,
         # RECTANGLE grouping of the measure shelf (index lists) plus the per-position pane
@@ -7232,7 +7273,7 @@ def _select_title_banner(candidates, ext_w, ext_h):
     topmost, then widest, then leftmost candidate, so the pick is fully deterministic."""
     picks = [c for c in candidates
              if ext_w and c["w"] >= 0.5 * ext_w
-             and ((not ext_h) or c["y"] <= 0.2 * ext_h)]
+             and ((not ext_h) or (c["y"] <= 0.2 * ext_h and c["h"] <= 0.25 * ext_h))]
     if not picks:
         return None
     picks.sort(key=lambda c: (round(c["y"], 3), -round(c["w"], 3), round(c["x"], 3)))
@@ -8360,6 +8401,11 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     # was ONLY a dynamic token collapses to empty and is dropped, so no raw ``<[Parameters]...>``
     # markup ever reaches the page. Byte-identical for text objects that carry no dynamic token.
     for db in dashboards:
+        tb = db.get("title_banner")
+        if tb and tb.get("text"):
+            new_tb_text = _resolve_dynamic_text_tokens(tb.get("text", ""), params)
+            if new_tb_text and new_tb_text != tb.get("text"):
+                db["title_banner"] = dict(tb, text=new_tb_text)
         resolved_tobs = []
         for tob in db.get("text_objects") or []:
             new_text = _resolve_dynamic_text_tokens(tob.get("text", ""), params)
@@ -9401,14 +9447,21 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
         if ws.get("strip_dot_plot") and not y and color and color.get("kind") == "value":
             y = [color]
         # Every category Detail pill is a disaggregating dimension (Tableau allows many); bind them
-        # all to Category/Details so the scatter plots one mark per granularity combination, not
-        # just the first Detail pill enc["detail"] happened to capture.
+        # all to Category/Details so the scatter plots one mark per granularity combination. When
+        # rows/cols/Detail supply NO category dimension at all, fall back to Label (Text) category
+        # pills (Tableau also disaggregates marks on Text category pills when Detail is absent).
         detail_dims = [f for f in ws["encodings"].get("detail_dims", [])
                        if f and f["kind"] == "category"]
         cat = drop_calc_axis(_dedupe(
             categories(rows) + categories(cols)
             + ([detail] if detail and detail["kind"] == "category" else [])
             + detail_dims))
+        if not cat:
+            label_dims = [f for f in ws["encodings"].get("label_fields", [])
+                          if f and f["kind"] == "category"]
+            cat = drop_calc_axis(_dedupe(
+                ([label] if label and label["kind"] == "category" else [])
+                + label_dims))
         series = [color] if (_model_bound_category(color, field_map)) else []
         cat = [f for f in cat if f not in series]
         # only bind Size if that measure is not already an axis (avoid double-binding)
@@ -9914,8 +9967,15 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             if len({p.get("queryRef") for p in band_projs}) == 1:
                 band_projs = [band_projs[0]]
             se, sq, sn = _field_expression(band_series_field, model_table, field_map)
-            sub_state["Series"] = {"projections": [{"field": se, "queryRef": sq, "nativeQueryRef": sn}]}
-            band_has_series = True
+            cat_projs = list((sub_state.get("Category") or {}).get("projections") or [])
+            remaining_cats = [p for p in cat_projs if p.get("field") != se]
+            if remaining_cats or not cat_projs:
+                if remaining_cats and len(remaining_cats) != len(cat_projs):
+                    sub_state["Category"] = dict(sub_state["Category"], projections=remaining_cats)
+                sub_state["Series"] = {"projections": [{"field": se, "queryRef": sq, "nativeQueryRef": sn}]}
+                band_has_series = True
+            # When Series matches the SOLE Category projection, keep it on Category and omit Series
+            # so Category is never emptied and nativeQueryRef never collides.
         sub_state["Y"] = {"projections": band_projs + hidden}
         # Horizontal trellis row-set synchronization: include sibling bands' primary measures in
         # Tooltips (skipping any field/queryRef/nativeQueryRef already projected) so every side-by-
@@ -9955,6 +10015,8 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
             _e, _q, _n = _field_expression(ws["sort"]["field"], model_table, field_map)
             if not _bind_sort_field(sub_state, _e, _q, _n, ws["visual_type"]):
                 sub_sort = None
+        # Ensure every trellis band satisfies PBIR R6 (distinct nativeQueryRef across all wells).
+        sub_state = _dedupe_native_query_refs(sub_state)
         vtype = ("columnChart" if stacked else "barChart") if band_has_series else _pbir_vtype(ws["visual_type"], sub_state)
         vname_k = _sanitize(f"{vname_base}-mt{k}")
         pos = _position(xk, yk, wk, hk, tab=tab)
@@ -11953,6 +12015,11 @@ def _constant_mark_color_objects(ws, pbir_vtype=None):
     color = ws.get("mark_color")
     if not color:
         return None
+    if re.fullmatch(r"#[0-9A-Fa-f]{6}", str(color)):
+        _bg = ws.get("canvas_fill")
+        _bg = _bg.lower() if isinstance(_bg, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", _bg) else "#ffffff"
+        if _hex_contrast_ratio(str(color).lower(), _bg) < _MIN_VISIBLE_MARK_CONTRAST:
+            return None
     lit = {"solid": {"color": {"expr": {"Literal": {"Value": f"'{color}'"}}}}}
     if pbir_vtype == "azureMap":
         # An azureMap has NO ``dataPoint`` object at all -- its marks are drawn by layers, so the
@@ -12524,6 +12591,10 @@ def _scatter_category_dims(ws):
     rows, cols = ws.get("rows") or [], ws.get("cols") or []
     cats = [f for f in (list(rows) + list(cols)) if f and f.get("kind") == "category"]
     cats += ([detail] if detail and detail.get("kind") == "category" else []) + detail_dims
+    if not cats:
+        label = enc.get("label")
+        label_dims = [f for f in (enc.get("label_fields") or []) if f and f.get("kind") == "category"]
+        cats += ([label] if label and label.get("kind") == "category" else []) + label_dims
     out, seen = [], set()
     for f in cats:
         k = (f.get("entity"), f.get("property"))
@@ -13457,10 +13528,50 @@ def _card_label_objects(ws, vtype, *, hide_category=False, multi_kpi_count=1):
     return out or None
 
 
-def _apply_card_display_units(visual, vtype):
+_SCALED_NUM_FMT_RE = re.compile(r"[#0],+[A-Za-z\"']")
+
+
+def _apply_scaled_format_display_units(visual, vtype, query_state):
+    """Prevent Power BI axis/label Auto display units from double-scaling format strings that
+    already carry explicit trailing scaling commas (e.g. ``#,##0,K`` -> ``0MK`` on an Auto axis)."""
+    if not query_state or vtype not in _ZOOM_SLIDER_VTYPES:
+        return
+
+    def _has_scaled_fmt(roles):
+        for r in roles:
+            for p in ((query_state.get(r) or {}).get("projections") or []):
+                fmt = p.get("format") or ""
+                if fmt and _SCALED_NUM_FMT_RE.search(fmt):
+                    return True
+        return False
+
+    unit_none = {"expr": {"Literal": {"Value": "1D"}}}
+    x_scaled = vtype == "scatterChart" and _has_scaled_fmt(("X",))
+    y_scaled = _has_scaled_fmt(("Y", "Y2"))
+    if not (x_scaled or y_scaled):
+        return
+    objs = visual.setdefault("objects", {})
+    if x_scaled:
+        ca = objs.setdefault("categoryAxis", [{"properties": {}}])
+        if ca and isinstance(ca[0], dict):
+            ca[0].setdefault("properties", {}).setdefault("labelDisplayUnits", unit_none)
+    if y_scaled:
+        va = objs.setdefault("valueAxis", [{"properties": {}}])
+        if va and isinstance(va[0], dict):
+            va[0].setdefault("properties", {}).setdefault("labelDisplayUnits", unit_none)
+    if (x_scaled or y_scaled) and "labels" in objs and objs["labels"]:
+        if isinstance(objs["labels"][0], dict):
+            objs["labels"][0].setdefault("properties", {}).setdefault(
+                "labelDisplayUnits", unit_none)
+
+
+def _apply_card_display_units(visual, vtype, position=None):
     """Pin None (1), not Auto (0), so a callout reads 2,747 rather than 3K.
 
     Legacy ``multiRowCard.dataLabels`` has no display-units channel.
+    On narrow single-value ``cardVisual`` tiles (< 175px wide) with no authored fontSize, cap the
+    callout font size so multi-digit currency values (e.g. ``$ 9,884,865``) do not truncate to
+    ``$ 9,8...`` under Power BI's 45pt default.
     """
     if vtype not in ("card", _SINGLE_VALUE_CARD):
         return
@@ -13470,6 +13581,13 @@ def _apply_card_display_units(visual, vtype):
         entries.extend(_card_instance({}) if vtype == _SINGLE_VALUE_CARD else [{"properties": {}}])
     props = entries[0].setdefault("properties", {})
     props.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
+    if (vtype == _SINGLE_VALUE_CARD and isinstance(position, dict)
+            and "fontSize" not in props):
+        w = position.get("width")
+        data_projs = ((((visual.get("query") or {}).get("queryState") or {}).get("Data") or {}).get("projections") or [])
+        if len(data_projs) == 1 and isinstance(w, (int, float)) and 0 < w < 175:
+            cap_pt = 16 if w < 150 else 18
+            props["fontSize"] = {"expr": {"Literal": {"Value": f"{cap_pt}D"}}}
 
 
 def _compact_card_chrome(visual, *, header_card=False, vertical_kpi=False):
@@ -14541,7 +14659,8 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
     if card_label_objects:
         for _ck, _cv in card_label_objects.items():
             visual.setdefault("objects", {})[_ck] = _cv
-    _apply_card_display_units(visual, vtype)
+    _apply_card_display_units(visual, vtype, position=position)
+    _apply_scaled_format_display_units(visual, vtype, query_state)
     # Analytics overlays (Tier-2, lifted for value-axis charts): the data-plane
     # ``visual.objects.y1AxisReferenceLine`` list -- one ``{properties, selector:{id}}`` element per
     # faithfully-rebuilt CONSTANT reference line. Object name, ``selectors:{id}`` envelope, and the
@@ -18990,35 +19109,62 @@ def _demote_occluding_overlays(visuals, warnings=None, dashboard=None):
     ordered backdrop would already occupy, so this only ever converts a blank page into the page
     the author designed, never rearranges a page that was already right.
     """
-    imgs = [v for v in visuals
-            if (v.get("position") or {}).get("z", 0) > _Z_CONTENT
-            and ((v.get("visual") or {}).get("visualType") == "image")]
+    overlays = [v for v in visuals
+                if (v.get("position") or {}).get("z", 0) > _Z_CONTENT
+                and ((v.get("visual") or {}).get("visualType") in ("image", "textbox"))]
     content = [v for v in visuals
                if (v.get("position") or {}).get("z") in (_Z_CONTENT, _Z_SLICER)]
-    if not imgs or not content:
+    if not overlays or not content:
         return []
 
     def _rect(v):
         p = v["position"]
         return (p["x"], p["y"], p["x"] + p["width"], p["y"] + p["height"])
 
+    def _area(r):
+        return max(0.0, r[2] - r[0]) * max(0.0, r[3] - r[1])
+
     def _contains(outer, inner, tol=1.0):
         return (outer[0] <= inner[0] + tol and outer[1] <= inner[1] + tol
                 and outer[2] >= inner[2] - tol and outer[3] >= inner[3] - tol)
 
+    def _covers_card(outer, inner):
+        if _contains(outer, inner, tol=4.0):
+            return True
+        ix = max(0.0, min(outer[2], inner[2]) - max(outer[0], inner[0]))
+        iy = max(0.0, min(outer[3], inner[3]) - max(outer[1], inner[1]))
+        ia = _area(inner)
+        oa = _area(outer)
+        return ia > 0 and oa > 1.5 * ia and (ix * iy) >= 0.85 * ia
+
     demoted = []
-    for img in imgs:
-        r = _rect(img)
-        hidden = [c for c in content if _contains(r, _rect(c))]
-        if not hidden:
-            continue
-        img["position"]["z"] = _Z_BACKDROP
-        demoted.append({"visual": img.get("name"), "hidden": len(hidden)})
-        if warnings is not None:
-            warnings.append(_warn(
-                "dashboard", dashboard,
-                "background image re-layered beneath %d visual(s) it would have hidden "
-                "(Tableau paint order implied an overlay)" % len(hidden)))
+    demoted_textboxes = []
+    for ov in overlays:
+        vtype = (ov.get("visual") or {}).get("visualType")
+        r = _rect(ov)
+        if vtype == "image":
+            hidden = [c for c in content if _contains(r, _rect(c))]
+            if not hidden:
+                continue
+            ov["position"]["z"] = _Z_BACKDROP
+            demoted.append({"visual": ov.get("name"), "hidden": len(hidden)})
+            if warnings is not None:
+                warnings.append(_warn(
+                    "dashboard", dashboard,
+                    "background image re-layered beneath %d visual(s) it would have hidden "
+                    "(Tableau paint order implied an overlay)" % len(hidden)))
+        else:
+            hidden = [c for c in content if _covers_card(r, _rect(c))]
+            if not hidden:
+                continue
+            demoted_textboxes.append((_area(r), ov, len(hidden)))
+    # Order demoted backdrop/section-card textboxes by DESCENDING area so a full-page canvas
+    # backdrop (largest, z=1) sits beneath nested section cards (z=2, 3, ...), and every
+    # data visual/slicer (z>=100) paints cleanly on top of all of them.
+    demoted_textboxes.sort(key=lambda item: -item[0])
+    for idx, (_a, tb, hcnt) in enumerate(demoted_textboxes, start=1):
+        tb["position"]["z"] = min(_Z_BACKDROP + idx, _Z_CONTENT - 1)
+        demoted.append({"visual": tb.get("name"), "hidden": hcnt})
     return demoted
 
 
@@ -19049,7 +19195,8 @@ def _deoverlap_captions(visuals, page_w, page_h, *, gap=8.0, tol=1.0, min_frac=0
     designed dashboards that need it most. A caption is MEANT to sit on the plate."""
     caps = [v for v in visuals if (v.get("position") or {}).get("z") == _Z_CAPTION]
     anchors = [v for v in visuals
-               if (v.get("position") or {}).get("z") not in (_Z_CAPTION, _Z_BACKDROP)]
+               if (v.get("position") or {}).get("z", 0) >= _Z_CONTENT
+               and (v.get("position") or {}).get("z") != _Z_CAPTION]
     if not caps or not anchors:
         return page_h
 
@@ -19187,7 +19334,7 @@ def _deoverlap_captions(visuals, page_w, page_h, *, gap=8.0, tol=1.0, min_frac=0
     # makes a plate that scaled a few pixels proud of the authored canvas silently inflate the
     # page, which pushes the real content off-screen -- the opposite of what growing is for.
     content_bottom = max((v["position"]["y"] + v["position"]["height"] for v in visuals
-                          if (v.get("position") or {}).get("z") != _Z_BACKDROP),
+                          if (v.get("position") or {}).get("z", 0) >= _Z_CONTENT),
                          default=page_h)
     return round(max(page_h, content_bottom + gap), 2)
 

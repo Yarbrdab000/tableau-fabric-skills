@@ -1163,3 +1163,26 @@ def test_reference_line_only_parameter_and_unrestricted_whole_goals_stay_native(
     assert "GENERATESERIES(-30.0, 120.0, 1.0)" in tmdls["Touchpoint Goal.tmdl"]
 
 
+def test_parse_parameters_detects_shelf_referenced_placeholder_parameter():
+    # Numeric parameters placed directly on worksheet <rows>/<cols> (e.g. `pPlaceholder = 0`) without
+    # appearing inside any calc formula must still be marked referenced so PBIR shelves bind cleanly.
+    xml = """<workbook>
+      <datasources><datasource name='Parameters'>
+        <column caption='pPlaceholder' name='[Parameter 1]' datatype='integer'
+                param-domain-type='list' value='0'>
+          <members><member value='0' /></members>
+        </column>
+      </datasource></datasources>
+      <worksheets><worksheet name='Banner'><table>
+        <rows>[Parameters].[Parameter 1]</rows>
+        <cols></cols>
+      </table></worksheet></worksheets>
+    </workbook>"""
+    params = P.parse_parameters(xml)
+    assert len(params) == 1 and params[0].get("referenced_in_annotations") is True
+    assert len(P.referenced_parameters(params, calcs=[])) == 1
+    res = P.emit_value_parameters(params, calcs=[], reserved_names=set())
+    assert {c["caption"] for c in res["consumed_params"]} == {"pPlaceholder"}
+
+
+

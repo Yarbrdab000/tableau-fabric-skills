@@ -184,6 +184,34 @@ def _typed_columns(text):
     return names
 
 
+def _m_partition_sources(text):
+    """Yield the ``source =`` bodies of ``partition <name> = m`` blocks ONLY.
+
+    ``#"..."`` M parameter references exist exclusively inside M partitions. Scanning an entire
+    ``.tmdl`` file raw matches currency format strings like ``formatString: "#"#,##0;-"#"#,##0``
+    (where ``#"#,##0;-"`` looks like an M parameter) inside ``_Measures.tmdl`` or column metadata
+    and causes false-positive ``m_parameters_defined`` DoD failures.
+    """
+    lines = text.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n:
+        ln = lines[i]
+        if re.match(r"^\tpartition\s+.+=\s*m\s*$", ln):
+            i += 1
+            block = []
+            while i < n:
+                cur = lines[i]
+                # A sibling table member starts at exactly 1 tab (or 0 tabs) with non-whitespace.
+                if cur and not cur.startswith("\t\t") and cur.strip():
+                    break
+                block.append(cur)
+                i += 1
+            yield "\n".join(block)
+            continue
+        i += 1
+
+
 def _duplicates(seq):
     """Names that collide CASE-INSENSITIVELY within ``seq`` (each colliding occurrence past the
     first). Power BI's engine treats a table's column names as case-insensitive, so ``director`` and
@@ -732,8 +760,9 @@ def check_model_openability(parts, flatfile_headers=None, expected_endpoints=Non
             continue
         if path.endswith("expressions.tmdl"):
             continue
-        for m in _M_PARAM_REF_RE.finditer(text):
-            referenced_params.setdefault(m.group(1), set()).add(path)
+        for m_body in _m_partition_sources(text):
+            for m in _M_PARAM_REF_RE.finditer(m_body):
+                referenced_params.setdefault(m.group(1), set()).add(path)
     for name in sorted(referenced_params):
         if name in defined_params:
             continue

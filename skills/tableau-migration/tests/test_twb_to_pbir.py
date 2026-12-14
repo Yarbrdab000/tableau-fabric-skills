@@ -12118,6 +12118,51 @@ def test_2426_hidden_title_still_preserves_dynamic_kpi_mark_label_header():
     assert any("dynamic KPI mark-label header deferred" in (w.get("reason") or "") for w in res_dyn["warnings"])
 
 
+def test_v2443_backdrop_demote_title_banner_guard_scatter_label_and_scaled_axis_units():
+    from twb_to_pbir import (
+        _select_title_banner,
+        _apply_scaled_format_display_units,
+        _apply_card_display_units,
+    )
+    # 1. _select_title_banner rejects a full-page backdrop (h > 25% of canvas).
+    backdrop = {"text": "Brand | Title", "fill": "#f5f5f5", "x": 0, "y": 14401, "w": 100000, "h": 85599}
+    strip = {"text": "Header", "fill": "#2b5c8a", "x": 0, "y": 0, "w": 100000, "h": 10000}
+    assert _select_title_banner([backdrop], 100000, 100000) is None
+    assert _select_title_banner([backdrop, strip], 100000, 100000)["text"] == "Header"
+
+    # 2. _demote_occluding_overlays demotes full-page backdrop & nested white section-card textboxes
+    #    below _Z_CONTENT ordered by descending area, keeping data visuals on top at z=100.
+    vis = [
+        {"name": "page-bg", "position": {"x": 0, "y": 100, "z": 1000, "width": 1600, "height": 900},
+         "visual": {"visualType": "textbox"}},
+        {"name": "card-bg", "position": {"x": 20, "y": 200, "z": 900, "width": 400, "height": 400},
+         "visual": {"visualType": "textbox"}},
+        {"name": "chart", "position": {"x": 30, "y": 250, "z": 100, "width": 350, "height": 300},
+         "visual": {"visualType": "clusteredBarChart"}},
+    ]
+    demoted = _demote_occluding_overlays(vis)
+    assert len(demoted) == 2
+    assert vis[0]["position"]["z"] == 1     # largest backdrop behind section card
+    assert vis[1]["position"]["z"] == 2     # section card above backdrop, below chart
+    assert vis[2]["position"]["z"] == 100   # data chart stays on top
+
+    # 3. _apply_scaled_format_display_units pins labelDisplayUnits=1D on scaled `,K` axes so
+    #    Power BI does not double-scale to `0MK`, and is a no-op when no projection is scaled.
+    sc_vis = {"visualType": "scatterChart", "objects": {}}
+    sc_qs = {"X": {"projections": [{"format": "#,##0,K;-#,##0,K"}]}}
+    _apply_scaled_format_display_units(sc_vis, "scatterChart", sc_qs)
+    assert sc_vis["objects"]["categoryAxis"][0]["properties"]["labelDisplayUnits"]["expr"]["Literal"]["Value"] == "1D"
+    plain_vis = {"visualType": "clusteredBarChart"}
+    _apply_scaled_format_display_units(plain_vis, "clusteredBarChart", {"Y": {"projections": [{"format": "#,##0"}]}})
+    assert "objects" not in plain_vis
+
+    # 4. Narrow single-value cardVisual caps default callout fontSize to avoid `$ 9,8...` truncation.
+    card_vis = {"query": {"queryState": {"Data": {"projections": [{"queryRef": "_Measures.Pipeline"}]}}}}
+    _apply_card_display_units(card_vis, "cardVisual", position={"width": 137.0, "height": 74.0})
+    assert card_vis["objects"]["value"][0]["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "16D"
+
+
+
 
 
 

@@ -97,15 +97,20 @@ def parse_parameters(xml):
     """
     root = ET.fromstring((xml or "").lstrip("\ufeff"))
     # Collect parameter references from visual annotations (<reference-line>, <reference-distribution>,
-    # <reference-band>) so a parameter driving ONLY a chart target line (never a calc formula) is
-    # still modeled as a disconnected value parameter and surfaced on its dashboard.
+    # <reference-band>) and worksheet shelves (<rows>, <cols>) so a parameter driving a chart target
+    # line or shelf baseline (e.g. a numeric placeholder parameter on Rows/Cols, never inside a calc
+    # formula) is still modeled as a disconnected value parameter and resolves cleanly in PBIR.
     ann_refs = set()
     for el in root.iter():
-        if _localname(el.tag) not in ("reference-line", "reference-distribution", "reference-band"):
-            continue
-        vc = el.get("value-column") or ""
-        for m in re.findall(r"\[Parameters?\]\.\[([^\]]+)\]", vc, re.IGNORECASE):
-            ann_refs.add(m.strip().lower())
+        tag = _localname(el.tag)
+        if tag in ("reference-line", "reference-distribution", "reference-band"):
+            vc = el.get("value-column") or ""
+            for m in re.findall(r"\[Parameters?\]\.\[([^\]]+)\]", vc, re.IGNORECASE):
+                ann_refs.add(m.strip().lower())
+        elif tag in ("rows", "cols"):
+            st = el.text or ""
+            for m in re.findall(r"\[Parameters?\]\.\[([^\]]+)\]", st, re.IGNORECASE):
+                ann_refs.add(m.strip().lower())
     out, seen = [], set()
     for col in root.iter():
         if _localname(col.tag) != "column" or col.get("param-domain-type") is None:

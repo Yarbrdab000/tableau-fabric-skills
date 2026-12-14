@@ -385,3 +385,33 @@ def test_relationship_check_absent_without_relationships_part():
     # gated key: a model with no relationships part does not carry the check at all (additive).
     verdict = check_model_openability(_clean_parts())
     assert "relationship_columns_exist" not in verdict["checks"]
+
+
+def test_m_parameters_defined_ignores_format_string_hashes():
+    # `#` inside a DAX `formatString` (`"#"#,##0;-"#"#,##0`) must NOT trigger `m_parameters_defined`,
+    # whereas an undefined `#"MissingParam"` inside a real `partition ... = m` source MUST still fail.
+    parts = _clean_parts()
+    parts["definition/tables/_Measures.tmdl"] = (
+        "table _Measures\n"
+        "\tmeasure 'Deal Count' = COUNTROWS('Orders')\n"
+        '\t\tformatString: "#"#,##0;-"#"#,##0\n'
+        "\tpartition _Measures = calculated\n"
+        "\t\tmode: import\n"
+        '\t\tsource = ROW("x", 1)\n'
+    )
+    ok_verdict = check_model_openability(parts)
+    assert ok_verdict["checks"]["m_parameters_defined"] is True
+    assert ok_verdict["ok"] is True
+
+    bad_parts = dict(parts)
+    bad_parts["definition/tables/Orders.tmdl"] = (
+        bad_parts["definition/tables/Orders.tmdl"]
+        + '\tpartition Orders = m\n'
+        + '\t\tmode: import\n'
+        + '\t\tsource =\n'
+        + '\t\t\tlet Source = Sql.Database(#"MissingServer", "db") in Source\n'
+    )
+    bad_verdict = check_model_openability(bad_parts)
+    assert bad_verdict["checks"]["m_parameters_defined"] is False
+    assert bad_verdict["ok"] is False
+

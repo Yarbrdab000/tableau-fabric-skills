@@ -5127,7 +5127,7 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
             cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
                 calc.get("formula", ""), rc(calc), known_tables=known_tables,
                 column_refs=eff_refs, relationships=relationships,
-                param_resolver=param_resolver)
+                param_resolver=param_resolver, prefer_related=True)
             if cdax and len(ctabs) == 1 and cdt:
                 entry = (next(iter(ctabs)), cname, _DTYPE_TO_TMDL.get(cdt, "string"))
                 column_refs[cname.strip().lower()] = entry
@@ -5238,7 +5238,8 @@ def _dim_referenced_fixed_columns(measure_calcs, dim_calcs, resolve, *, known_ta
             mc.get("datasource"), base_refs, base_scoped, fixed_shared, fixed_multi)
         cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
             formula, _arc(mc), known_tables=known_tables, column_refs=mc_refs,
-            relationships=relationships, param_resolver=param_resolver)
+            relationships=relationships, param_resolver=param_resolver,
+            prefer_related=True)
         if not (cdax and len(ctabs) == 1 and cdt):
             continue
         target = next(iter(ctabs))
@@ -5562,7 +5563,7 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
         dax, reason, tables_used, _cdt = translate_tableau_calc_to_column_dax_typed(
             formula, _arc(calc), known_tables=known_tables, column_refs=eff_col_refs,
             relationships=relationships, param_resolver=param_resolver,
-            null_safe_comparisons=use_null_safe)
+            null_safe_comparisons=use_null_safe, prefer_related=True)
         if dax and len(tables_used) == 1:
             target = next(iter(tables_used))
         elif len(tables_used) == 1:          # untranslatable but single known home

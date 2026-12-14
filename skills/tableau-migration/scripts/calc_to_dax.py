@@ -239,7 +239,7 @@ _INLINE_REF_SENTINEL = "\x00__inline_row_invariant__"
 _STRING_FNS = {
     "LEN", "UPPER", "LOWER", "LEFT", "RIGHT", "MID",
     "REPLACE", "CONTAINS", "STARTSWITH", "ENDSWITH", "FIND",
-    "SPACE", "PROPER", "ASCII", "CHAR",
+    "SPACE", "PROPER", "ASCII", "CHAR", "SPLIT",
 }
 _DATE_FNS = {
     "YEAR", "MONTH", "DAY", "TODAY", "NOW", "QUARTER", "WEEK",
@@ -545,12 +545,14 @@ def _tokenize(formula):
 class _Parser:
     def __init__(self, toks, resolver, tables_used, mode="measure", param_resolver=None,
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
-                 conformed_hubs=None, related_wrap=None, tablecalc=None, nullable_measures=(),
-                 scalar_measure_refs=None, null_safe_comparisons=False, nullable_columns=(),
-                 filter_graph=None, measure_tables=None):
+                 conformed_hubs=None, related_wrap=None, related_m2o=None, tablecalc=None,
+                 nullable_measures=(), scalar_measure_refs=None, null_safe_comparisons=False,
+                 nullable_columns=(), filter_graph=None, measure_tables=None, column_ref_keys=None):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
+        self.column_ref_keys = set(column_ref_keys) if column_ref_keys else set()
+        self.related_m2o = set(related_m2o) if related_m2o else set()
         self.tables_used = tables_used
         self.cols_used = set()
         self.measure_ref_tables = set()
@@ -1057,7 +1059,8 @@ class _Parser:
             # matched by the field resolver (column mode) or measure_refs (measure mode).
             if self._peek_at(1) != ("op", "("):
                 if self.mode == "column":
-                    if self.resolver(v) is not None:
+                    if (self.resolver(v) is not None
+                            or (v or "").strip().lower() in self.inline_calcs):
                         return self._row_field()
                 else:
                     ref = self.measure_refs.get((v or "").strip().lower())
@@ -1092,16 +1095,98 @@ class _Parser:
             return self._qualified_ref(v, allow_param=True)
         raise _CalcError("expected a value")
 
+    def _resolve_bool_column_atom(self, tok):
+        """Resolve a single boolean column token for 3-valued 4-arg ``IIF`` in column mode."""
+        k, v = tok
+        if k not in ("field", "id"):
+            return None
+        resolved = self.resolver(v)
+        if resolved is None or (isinstance(resolved, tuple) and resolved[0] == _INLINE_REF_SENTINEL):
+            return None
+        table, col, tmdl_type = resolved
+        if _DTYPE_BY_TMDL.get(tmdl_type) != "bool":
+            return None
+        wrap = self.related_wrap.get(table)
+        if wrap is not None:
+            f_pk, home, h_fk = wrap
+            if table in self.related_m2o:
+                return f"RELATED({_dax_table(table)}{_dax_col(col)})"
+            return (
+                f"LOOKUPVALUE({_dax_table(table)}{_dax_col(col)}, "
+                f"{_dax_table(table)}{_dax_col(f_pk)}, {_dax_table(home)}{_dax_col(h_fk)})"
+            )
+        return f"{_dax_table(table)}{_dax_col(col)}"
+
+    def _iif_4arg_column(self, cond_toks, cond_dax, a, b, u):
+        """Exact SQL/Tableau 3-valued logic for column-mode 4-arg ``IIF(cond, t, f, unknown)``
+        over nullable boolean column(s) (atomic, ``NOT``, ``AND``-chain, or ``OR``-chain)."""
+        # Strip outer redundant parentheses around cond_toks.
+        while (len(cond_toks) >= 2 and cond_toks[0] == ("op", "(")
+               and cond_toks[-1] == ("op", ")")):
+            depth = 0
+            wraps = True
+            for idx, tk in enumerate(cond_toks[:-1]):
+                if tk == ("op", "("):
+                    depth += 1
+                elif tk == ("op", ")"):
+                    depth -= 1
+                    if depth == 0:
+                        wraps = False
+                        break
+            if not wraps:
+                break
+            cond_toks = cond_toks[1:-1]
+        if len(cond_toks) == 1:
+            col = self._resolve_bool_column_atom(cond_toks[0])
+            if col:
+                return f"IF(ISBLANK({col}), {u[0]}, IF({col}, {a[0]}, {b[0]}))"
+        if (len(cond_toks) == 2 and cond_toks[0][0] == "id"
+                and cond_toks[0][1].upper() == "NOT"):
+            col = self._resolve_bool_column_atom(cond_toks[1])
+            if col:
+                return f"IF(ISBLANK({col}), {u[0]}, IF(NOT ({col}), {a[0]}, {b[0]}))"
+        # Pure AND-chain or OR-chain of boolean column atoms (e.g. `[Closed] AND [Won]`):
+        # DAX `&&` / `||` coerce BLANK() -> FALSE(), so known-TRUE is exact, while known-FALSE
+        # must guard each operand with `NOT ISBLANK(x) && NOT x`.
+        if len(cond_toks) >= 3 and len(cond_toks) % 2 == 1:
+            ops = {
+                cond_toks[i][1].upper()
+                for i in range(1, len(cond_toks), 2)
+                if cond_toks[i][0] == "id"
+            }
+            if len(ops) == 1 and ops <= {"AND", "OR"}:
+                op = next(iter(ops))
+                cols = [self._resolve_bool_column_atom(cond_toks[i])
+                        for i in range(0, len(cond_toks), 2)]
+                if all(cols):
+                    kf_terms = [f"(NOT ISBLANK({c}) && NOT {c})" for c in cols]
+                    kf_join = " || " if op == "AND" else " && "
+                    known_false = kf_join.join(kf_terms)
+                    return f"IF({cond_dax}, {a[0]}, IF({known_false}, {b[0]}, {u[0]}))"
+        return None
+
     def _iif(self):
         self._next()  # IIF
         self._expect_op("(")
+        cond_start = self.pos
         cond = self._expect_bool(self._expr())
+        cond_end = self.pos
         self._expect_op(",")
         a = self._expr()
         self._expect_op(",")
         b = self._expr()
         if self._peek() == ("op", ","):
-            raise _CalcError("4-arg IIF (unknown branch) not supported")
+            if self.mode != "column":
+                raise _CalcError("4-arg IIF (unknown branch) not supported")
+            self._next()
+            u = self._expr()
+            self._expect_op(")")
+            if a[1] != b[1] or a[1] != u[1]:
+                raise _CalcError("IIF branches return inconsistent types")
+            dax4 = self._iif_4arg_column(self.toks[cond_start:cond_end], cond[0], a, b, u)
+            if dax4 is None:
+                raise _CalcError("4-arg IIF (unknown branch) not supported")
+            return (dax4, a[1])
         self._expect_op(")")
         if a[1] != b[1]:
             raise _CalcError("IIF branches return inconsistent types")
@@ -1923,10 +2008,14 @@ class _Parser:
         wrap = self.related_wrap.get(table)
         if wrap is not None:
             # This field lives on a FOREIGN table related to the calc's home table by a direct
-            # FK->PK edge. Rewrite it as a single-valued lookup into the current (home) row and
-            # record the HOME table, so the whole row-level calc collapses onto one home table.
+            # FK->PK edge. When the relationship is an active M:1 (`related_m2o`), emit RELATED()
+            # which never triggers implicit context transition on the home table (preventing
+            # VertiPaq circular dependency errors when >=2 calculated columns on the same table
+            # look up related columns). Otherwise fall back to LOOKUPVALUE().
             f_pk, home, h_fk = wrap
             self.tables_used.add(home)
+            if table in self.related_m2o:
+                return (f"RELATED({_dax_table(table)}{_dax_col(col)})", dtype)
             return (
                 f"LOOKUPVALUE({_dax_table(table)}{_dax_col(col)}, "
                 f"{_dax_table(table)}{_dax_col(f_pk)}, {_dax_table(home)}{_dax_col(h_fk)})",
@@ -1962,7 +2051,8 @@ class _Parser:
         sub_tables = set()
         sub = _Parser(toks, self.resolver, sub_tables, mode="column",
                       param_resolver=self.param_resolver, measure_refs=self.measure_refs,
-                      known_tables=self.known_tables, inline_calcs=self.inline_calcs)
+                      known_tables=self.known_tables, inline_calcs=self.inline_calcs,
+                      column_ref_keys=self.column_ref_keys)
         sub._inline_stack = self._inline_stack | {key}
         try:
             try:
@@ -1973,18 +2063,12 @@ class _Parser:
                 return None  # trailing tokens -> not a single clean expression
             if node[1] == "bool":
                 return (f"({node[0]})", "bool")
-            # Non-boolean body: safe to inline iff it is ROW-INVARIANT -- it referenced no physical
-            # table, so the value is constant across every row and splicing it in is exactly
-            # equivalent to referencing a column that holds that constant (the same reasoning the
-            # _INLINE_REF_SENTINEL path in _row_field already applies to row-invariant foundation
-            # calcs). This is what lets a parameter-only dimension calc -- e.g. MAKEDATE over two
-            # [Parameters], which the calculated-COLUMN path CORRECTLY refuses to emit because
-            # SELECTEDVALUE would freeze at its default in refresh-time row context -- reach the
-            # consuming MEASURE, where SELECTEDVALUE reads live slicer context and tracks the
-            # parameter just as Tableau does. A row-VARIANT non-boolean body still fails closed:
-            # inlining it would duplicate row-level work under an aggregate whose semantics we
-            # have not proven.
-            if not sub_tables:
+            # Non-boolean body: safe to inline when (a) ROW-INVARIANT (zero physical tables, e.g.
+            # MAKEDATE constants or parameter-only anchors) OR (b) we are already inside a live
+            # parameter-aware query-time context (e.g. a MEASURE's FILTER/SUMX iterator where
+            # `self.param_resolver` is active) and the referenced dim calc stays on <=1 table
+            # (e.g. `Pipeline Review - DONE - Cat 1` splitting a parameter-driven key column).
+            if not sub_tables or (self.param_resolver is not None and len(sub_tables) <= 1 and node[1] == "text"):
                 return (f"({node[0]})", node[1])
             return None
         finally:
@@ -2034,6 +2118,26 @@ class _Parser:
     def _string_fn(self, name):
         self._next()  # function name
         self._expect_op("(")
+        if name == "SPLIT":
+            # Fast-path delimiter check BEFORE parsing arg 1 so non-pipe SPLIT (e.g.
+            # `SPLIT([City], '-', 1)` in measure or column mode) fails closed with the
+            # canonical `unsupported function SPLIT` reason rather than a mode error on arg 1.
+            depth = 0
+            comma_idx = None
+            for i in range(self.pos, len(self.toks)):
+                tk = self.toks[i]
+                if tk == ("op", "("):
+                    depth += 1
+                elif tk == ("op", ")"):
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif tk == ("op", ",") and depth == 0:
+                    comma_idx = i
+                    break
+            if (comma_idx is None or comma_idx + 1 >= len(self.toks)
+                    or self.toks[comma_idx + 1] != ("str", "|")):
+                raise _CalcError("unsupported function SPLIT")
         if name == "SPACE":
             # Tableau SPACE(n) = n spaces -> DAX REPT(" ", n) (its operand is numeric, not text).
             n = self._expect_number(self._expr())
@@ -2109,6 +2213,47 @@ class _Parser:
             # DAX FIND(find, within, start, NotFound) is case-sensitive and returns 0 when the
             # substring is absent -- matching Tableau FIND's case-sensitivity and 0 sentinel.
             return (f"FIND({sub[0]}, {s[0]}, {start[0]}, 0)", "number")
+        if name == "SPLIT":
+            # Pipe-delimited SPLIT(s, "|", k) with constant non-zero integer token number k.
+            # Non-pipe delimiters (e.g. ",", "-") fail closed with `unsupported function SPLIT`
+            # because arbitrary strings may contain unescaped delimiters or pipes; pipe ("|") is
+            # Tableau's canonical "key|label" delimiter (and DAX's native path delimiter), and
+            # padding each "|" to MAX(LEN(s), 1) spaces guarantees every token k lies strictly
+            # inside [(k-1)*n + 1, k*n] without failing on empty tokens ("a||b") or out-of-range k.
+            self._expect_op(",")
+            dk, dv = self._peek()
+            if dk != "str" or dv != "|":
+                raise _CalcError("unsupported function SPLIT")
+            self._next()
+            self._expect_op(",")
+            neg = False
+            if self._peek() == ("op", "-"):
+                neg = True
+                self._next()
+            tk, tv = self._peek()
+            if tk != "num" or "." in str(tv):
+                raise _CalcError("unsupported function SPLIT")
+            self._next()
+            self._expect_op(")")
+            k_val = -int(tv) if neg else int(tv)
+            if k_val == 0:
+                raise _CalcError("unsupported function SPLIT")
+            if k_val > 0:
+                start_expr = "1" if k_val == 1 else f"{k_val - 1} * __n + 1"
+                return (
+                    f'(VAR __s = {s[0]} VAR __n = MAX(LEN(__s), 1) '
+                    f'RETURN IF(ISBLANK(__s), BLANK(), '
+                    f'TRIM(MID(SUBSTITUTE(__s, "|", REPT(" ", __n)), {start_expr}, __n))))',
+                    "text",
+                )
+            return (
+                f'(VAR __s = {s[0]} VAR __n = MAX(LEN(__s), 1) '
+                f'VAR __cnt = LEN(__s) - LEN(SUBSTITUTE(__s, "|", "")) + 1 '
+                f'VAR __pos = __cnt + ({k_val}) + 1 '
+                f'RETURN IF(ISBLANK(__s), BLANK(), IF(__pos < 1, "", '
+                f'TRIM(MID(SUBSTITUTE(__s, "|", REPT(" ", __n)), (__pos - 1) * __n + 1, __n)))))',
+                "text",
+            )
         raise _CalcError(f"unsupported string function {name}")
 
     def _cast_fn(self, name):
@@ -2122,8 +2267,28 @@ class _Parser:
             # CONVERT(x, STRING) preserves BLANK() (verified on Analysis Services) and converts
             # numbers, dates, and booleans to text without coercing BLANK() to "0" or "".
             return (f"CONVERT({x[0]}, STRING)", "text")
-        x = self._expect_number(self._expr())
+        arg_start = self.pos
+        raw_x = self._expr()
+        arg_end = self.pos
         self._expect_op(")")
+        if raw_x[1] == "text":
+            # Allow INT/FLOAT over computed numeric-text expressions (SPLIT, parameter readers,
+            # string literals, or calculated columns like `"1".."5"`), while keeping bare raw
+            # physical text columns (e.g. `INT([Region])`) fail-closed.
+            is_raw_physical = (
+                arg_end == arg_start + 1
+                and self.toks[arg_start][0] in ("field", "id")
+                and (self.toks[arg_start][1] or "").strip().lower() not in self.column_ref_keys
+                and (self.toks[arg_start][1] or "").strip().lower() not in self.inline_calcs
+            )
+            if not is_raw_physical:
+                inner = "TRUNC(VALUE(__t))" if name == "INT" else "VALUE(__t)"
+                return (
+                    f'(VAR __t = {raw_x[0]} RETURN IF(ISBLANK(__t) || __t = "", BLANK(), '
+                    f'IFERROR({inner}, BLANK())))',
+                    "number",
+                )
+        x = self._expect_number(raw_x)
         if name == "INT":
             # Tableau INT truncates toward zero; DAX INT() floors toward -inf, so TRUNC is the
             # faithful mapping (they differ for negative values).
@@ -3000,7 +3165,8 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
 
 
 def translate_tableau_calc_to_column_dax(formula, resolver, known_tables=None, column_refs=None,
-                                         relationships=None, param_resolver=None, inline_calcs=None):
+                                         relationships=None, param_resolver=None, inline_calcs=None,
+                                         prefer_related=False):
     """Translate a ROW-LEVEL Tableau calc to a DAX *calculated-column* expression.
 
     Companion to translate_tableau_calc_to_dax with the SAME public shape --
@@ -3042,7 +3208,8 @@ def translate_tableau_calc_to_column_dax(formula, resolver, known_tables=None, c
     """
     dax, reason, tables_used, _dtype = translate_tableau_calc_to_column_dax_typed(
         formula, resolver, known_tables=known_tables, column_refs=column_refs,
-        relationships=relationships, param_resolver=param_resolver, inline_calcs=inline_calcs)
+        relationships=relationships, param_resolver=param_resolver, inline_calcs=inline_calcs,
+        prefer_related=prefer_related)
     return dax, reason, tables_used
 
 
@@ -3227,7 +3394,8 @@ def extract_literal_string_buckets(formula):
 def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=None,
                                                column_refs=None, relationships=None,
                                                param_resolver=None, inline_calcs=None,
-                                               null_safe_comparisons=False):
+                                               null_safe_comparisons=False,
+                                               prefer_related=False):
     """Like ``translate_tableau_calc_to_column_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -3247,9 +3415,11 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
     f = (formula or "").strip()
     if not f:
         return None, "empty formula", tables_used, None
+    _col_ref_keys = set()
     if column_refs:
         _base_resolver = resolver
         _cr = {(k or "").strip().lower(): v for k, v in column_refs.items()}
+        _col_ref_keys = set(_cr)
 
         def _augmented(cap, _b=_base_resolver, _c=_cr):
             hit = _b(cap)
@@ -3274,7 +3444,8 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
         dax, dtype = _Parser(toks, resolver, tables_used, mode="column",
                              known_tables=known_tables, related_tables=adj,
                              param_resolver=param_resolver, inline_calcs=inline_calcs,
-                             null_safe_comparisons=null_safe_comparisons).parse()
+                             null_safe_comparisons=null_safe_comparisons,
+                             column_ref_keys=_col_ref_keys).parse()
         if len(tables_used) > 1:
             # Cross-table row-level calc. Try to materialize it as ONE calculated column on a single
             # home table by rewriting each foreign field as a LOOKUPVALUE (a faithful single-valued
@@ -3284,15 +3455,31 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
             if hw is not None:
                 home, wrap = hw
                 related_wrap = {ft: (f_pk, home, h_fk) for ft, (f_pk, h_fk) in wrap.items()}
+                # When prefer_related=True (model-assembly path), prefer RELATED() over LOOKUPVALUE()
+                # for verified active M:1 edges so >=2 cross-table calculated columns on `home`
+                # never trigger a VertiPaq context-transition circular dependency.
+                related_m2o = set()
+                if prefer_related:
+                    for ft, (f_pk, h_fk) in wrap.items():
+                        if any(
+                            r.get("from_table") == home and r.get("to_table") == ft
+                            and r.get("from_col") == h_fk and r.get("to_col") == f_pk
+                            and r.get("cardinality") == "many_to_one"
+                            and r.get("is_active", True) is not False
+                            for r in (relationships or ())
+                        ):
+                            related_m2o.add(ft)
                 tables2 = set()
                 try:
                     dax2, dtype2 = _Parser(_tokenize(f), resolver, tables2, mode="column",
                                            known_tables=known_tables,
                                            related_tables=adj,
                                            related_wrap=related_wrap,
+                                           related_m2o=related_m2o,
                                            param_resolver=param_resolver,
                                            inline_calcs=inline_calcs,
-                                           null_safe_comparisons=null_safe_comparisons).parse()
+                                           null_safe_comparisons=null_safe_comparisons,
+                                           column_ref_keys=_col_ref_keys).parse()
                 except _CalcError:
                     dax2 = None
                 if dax2 is not None and tables2 == {home} and not validate_dax(dax2):
