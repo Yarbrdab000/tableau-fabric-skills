@@ -547,12 +547,17 @@ class _Parser:
                  measure_refs=None, known_tables=None, inline_calcs=None, related_tables=None,
                  conformed_hubs=None, related_wrap=None, related_m2o=None, tablecalc=None,
                  nullable_measures=(), scalar_measure_refs=None, null_safe_comparisons=False,
-                 nullable_columns=(), filter_graph=None, measure_tables=None, column_ref_keys=None):
+                 nullable_columns=(), filter_graph=None, measure_tables=None, column_ref_keys=None,
+                 inline_measure_calcs=None):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
         self.column_ref_keys = set(column_ref_keys) if column_ref_keys else set()
         self.related_m2o = set(related_m2o) if related_m2o else set()
+        self.inline_measure_calcs = (
+            {(k or "").strip().lower(): v for k, v in inline_measure_calcs.items()}
+            if inline_measure_calcs else {}
+        )
         self.tables_used = tables_used
         self.cols_used = set()
         self.measure_ref_tables = set()
@@ -1089,6 +1094,39 @@ class _Parser:
                 if mt:
                     self.measure_ref_tables.update(mt)
                 return (f"[{ref_name.replace(']', ']]')}]", ref_dtype)
+            # Inside a column-mode FIXED LOD (e.g. ``{FIXED [Account]: [Nb of Won Opportunities]}``),
+            # expand a referenced non-parameter measure's raw Tableau formula in measure mode so
+            # row-level calculated columns can depend on pure aggregate calcs without freezing any
+            # parameter selection (`param_resolver=None`).
+            if self._lod_column_context and self.inline_measure_calcs:
+                mkey = (v or "").strip().lower()
+                mformula = self.inline_measure_calcs.get(mkey)
+                if mformula and mkey not in self._inline_stack:
+                    try:
+                        mtoks = _tokenize(mformula)
+                    except _CalcError:
+                        mtoks = None
+                    if mtoks:
+                        sub_tables = set()
+                        sub = _Parser(
+                            mtoks, self.resolver, sub_tables, mode="measure",
+                            param_resolver=None, measure_refs=self.measure_refs,
+                            known_tables=self.known_tables, inline_calcs=self.inline_calcs,
+                            related_tables=self.related_tables, conformed_hubs=self.conformed_hubs,
+                            column_ref_keys=self.column_ref_keys,
+                            inline_measure_calcs=self.inline_measure_calcs,
+                        )
+                        sub._inline_stack = self._inline_stack | {mkey}
+                        sub._lod_column_context = True
+                        try:
+                            mnode = sub._expr()
+                            if sub.pos == len(sub.toks):
+                                self._next()
+                                self.non_idempotent_agg = True
+                                self.tables_used.update(sub_tables)
+                                return (f"({mnode[0]})", mnode[1])
+                        except _CalcError:
+                            pass
             raise _CalcError("bare row-level field [..] not valid in a measure")
         if k == "qfield":
             self._next()
@@ -3395,7 +3433,8 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
                                                column_refs=None, relationships=None,
                                                param_resolver=None, inline_calcs=None,
                                                null_safe_comparisons=False,
-                                               prefer_related=False):
+                                               prefer_related=False,
+                                               inline_measure_calcs=None):
     """Like ``translate_tableau_calc_to_column_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -3445,7 +3484,8 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
                              known_tables=known_tables, related_tables=adj,
                              param_resolver=param_resolver, inline_calcs=inline_calcs,
                              null_safe_comparisons=null_safe_comparisons,
-                             column_ref_keys=_col_ref_keys).parse()
+                             column_ref_keys=_col_ref_keys,
+                             inline_measure_calcs=inline_measure_calcs).parse()
         if len(tables_used) > 1:
             # Cross-table row-level calc. Try to materialize it as ONE calculated column on a single
             # home table by rewriting each foreign field as a LOOKUPVALUE (a faithful single-valued
@@ -3479,7 +3519,8 @@ def translate_tableau_calc_to_column_dax_typed(formula, resolver, known_tables=N
                                            param_resolver=param_resolver,
                                            inline_calcs=inline_calcs,
                                            null_safe_comparisons=null_safe_comparisons,
-                                           column_ref_keys=_col_ref_keys).parse()
+                                           column_ref_keys=_col_ref_keys,
+                                           inline_measure_calcs=inline_measure_calcs).parse()
                 except _CalcError:
                     dax2 = None
                 if dax2 is not None and tables2 == {home} and not validate_dax(dax2):

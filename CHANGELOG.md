@@ -14,6 +14,30 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.443.0` -> `2.444.0`): Multi-dashboard visual & model fidelity — dashboard `<title>` zones, `shape` backdrops/dividers, clickable `actionButton` `PageNavigation`, Field Parameter `internal_name` resolution, multi-pane color/GanttBar/trellis/KPI strips, `%null%` palette mapping, white-on-white card contrast guard, and column `{FIXED}` measure expansion.**
+  Added `<dashboard><layout-options><title>` + `type-v2='title'` multi-run header rendering at
+  `z=50` (behind top-right slicers), filled empty `type-v2='text'` backdrop/sidebar/1px-divider
+  emission as PBIR `shape` rectangles (`"shape"` added to `pbir_lint._CURATED_VISUAL_TYPES`), and
+  clickable PBIR `actionButton` (`visualLink` `PageNavigation` mapped via `<window>`/`<dashboard>`
+  `<simple-id>` UUIDs) for `tabdoc:goto-sheet` text buttons. In `assemble_model.py` +
+  `parameters.py`, indexed calculated columns by both caption and `internal_name` via fix-point in
+  `calc_column_homes` (and threaded into `_swap_locator_for`), promoting internal-ID dimension swaps
+  to native `NAMEOF` Field Parameters (`Dimension.tmdl`), and enabled pure non-parameter measure
+  formula expansion inside column-mode `{FIXED}` LODs (`inline_measure_calcs`), translating
+  `Account[Client/Prospect by Account]`. In `twb_to_pbir.py`, harvested multi-pane placeholder KPI
+  strips (`pPlaceholder` -> `multi_pane_kpi_strip`) while dropping constant placeholder pills from
+  real-metric cards/charts, routed multi-pane `GanttBar`+`Bar` worksheets to `VT_BAR`, harvested
+  categorical `color` encodings from non-primary panes on single-rectangle dual-axis bars/columns,
+  capped `_folded_measure_groups` dual-axis pairs at 2 pills and enabled multi-pane dual-axis
+  measure trellises (`len(fold_groups) >= 2`), mapped Tableau `%null%` palette buckets to PBIR
+  `null` / `''` literals (eliminating black Null bars), stripped invisible low-contrast card
+  `fontColor` on light backgrounds, and widened narrow `cardVisual` font capping to `<195px`.
+  Verified live in Power BI Desktop `2.161.602.0` across all 8 pages of
+  `Salesforce Sales Cloud - Sales Pipeline.twbx` (`REFRESH: DATA_OK + PERSISTED`, 0 openability/lint/
+  ref-drop issues, 4 Field Parameter rebinds, 90/153 calcs translated) and against the full
+  34-workbook deterministic corpus (`34/34 viz built`, `298/306 = 97.4%` calcs, `92 rebuilt / 81 warned`,
+  `0` ref drops).
+
 - **`tableau-migration` (skill `2.442.0` -> `2.443.0`): Global calc, VertiPaq, and multi-dashboard layout hardening — scoped M-parameter gate, `RELATED()` on active M:1 calc columns, 3-valued column 4-arg `IIF`, pipe `SPLIT`, computed-text `INT`/`FLOAT`, shelf-referenced parameters, backdrop/card z-order demotion, scatter Label disaggregation, and scaled-format axis units.**
   Scoped `openability_gate._M_PARAM_REF_RE` strictly to `partition ... = m` blocks via
   `_m_partition_sources` so DAX `formatString` hashes (e.g. `"#"#,##0;-"#"#,##0`) never trigger false

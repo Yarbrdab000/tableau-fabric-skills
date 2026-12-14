@@ -1611,8 +1611,14 @@ def field_locator_from_resolver(resolve, *, measure_names=None, calc_column_home
     A field that does not resolve returns ``None`` (the branch is dropped fail-closed).
     """
     by_name = {(m or "").strip().lower(): m for m in (measure_names or [])}
-    by_col = {(c or "").strip().lower(): (t, c)
-              for c, t in (calc_column_homes or {}).items() if c}
+    by_col = {}
+    for c, v in (calc_column_homes or {}).items():
+        if not c:
+            continue
+        if isinstance(v, tuple) and len(v) == 2:
+            by_col[c.strip().lower()] = (v[0], v[1])
+        elif v:
+            by_col[c.strip().lower()] = (v, c)
 
     def locate(field):
         key = (field or "").strip().lower()

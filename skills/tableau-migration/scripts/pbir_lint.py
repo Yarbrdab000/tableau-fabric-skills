@@ -71,7 +71,7 @@ _CURATED_VISUAL_TYPES = frozenset({
     # slicers
     "slicer", "listSlicer", "textSlicer", "advancedSlicerVisual",
     # text / shapes / buttons / images
-    "textbox", "image", "actionButton", "basicShape",
+    "textbox", "image", "actionButton", "basicShape", "shape",
     # analytics / AI
     "decompositionTreeVisual", "keyDriversVisual", "qnaVisual", "aiNarratives",
 })

@@ -12162,6 +12162,59 @@ def test_v2443_backdrop_demote_title_banner_guard_scatter_label_and_scaled_axis_
     assert card_vis["objects"]["value"][0]["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "16D"
 
 
+def test_v2444_title_zone_shape_backdrop_action_button_fold_cap_null_palette_and_card_contrast():
+    from twb_to_pbir import (
+        _folded_measure_groups,
+        _title_zone_textbox_visual,
+        _shape_zone_visual,
+        _nav_button_visual,
+        _apply_card_display_units,
+    )
+    import pbir_lint as PL
+    # 1. _folded_measure_groups caps each dual-axis pair at 2 pills (4 Trend pairs stay 4 bands).
+    pills = [{"instance": f"m{k}"} for k in (1, 1, 2, 2, 3, 4, 5, 5)]
+    assert _folded_measure_groups(pills, {"m1", "m2", "m4", "m5"}) == [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+    # 2. Title zone textbox, shape rectangle backdrop, and PageNavigation actionButton emit valid PBIR.
+    tz = _title_zone_textbox_visual(
+        "v-title", {"x": 0, "y": 0, "z": 50, "width": 1000, "height": 100, "tabOrder": 0},
+        {"paragraphs": [[{"text": "Sales Pipeline", "color": "#2b5c8a", "font_size": 10.0, "bold": False}],
+                        [{"text": "Executive Summary", "color": "#555555", "font_size": 24.0, "bold": True}]],
+         "fill": "#ffffff", "transparency": 0},
+    )
+    assert len(tz["visual"]["objects"]["general"][0]["properties"]["paragraphs"]) == 2
+    sh = _shape_zone_visual(
+        "v-shape", {"x": 0, "y": 0, "z": 0, "width": 200, "height": 800, "tabOrder": 1},
+        {"fill": "#2b5c8a", "transparency": 0},
+    )
+    assert sh["visual"]["visualType"] == "shape"
+    assert not PL._lint_visual_types(sh)
+    btn = _nav_button_visual(
+        "v-nav", {"x": 10, "y": 10, "z": 105, "width": 160, "height": 30, "tabOrder": 2},
+        {"caption": "Start >>", "text_color": "#ffffff", "fill": "#2b5c8a", "transparency": 0},
+        target_page="page-ExecutiveSu57faafc2",
+    )
+    assert btn["visual"]["visualType"] == "actionButton"
+    vl = btn["visual"]["visualContainerObjects"]["visualLink"][0]["properties"]
+    assert vl["type"]["expr"]["Literal"]["Value"] == "'PageNavigation'"
+    assert vl["navigationSection"]["expr"]["Literal"]["Value"] == "'page-ExecutiveSu57faafc2'"
+    assert not PL._lint_visual_types(btn)
+
+    # 3. White-on-white cardVisual fontColor is stripped so KPI value stays visible on light canvas.
+    white_card = {
+        "query": {"queryState": {"Data": {"projections": [{"queryRef": "_Measures.WonRate"}]}}},
+        "objects": {
+            "value": [{"properties": {
+                "fontColor": {"solid": {"color": {"expr": {"Literal": {"Value": "'#ffffff'"}}}}},
+            }, "selector": {"id": "default"}}],
+        },
+    }
+    _apply_card_display_units(white_card, "cardVisual", position={"width": 178.0, "height": 108.0})
+    assert "fontColor" not in white_card["objects"]["value"][0]["properties"]
+    assert white_card["objects"]["value"][0]["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "18D"
+
+
+
 
 
 

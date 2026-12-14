@@ -3223,6 +3223,35 @@ def test_v2443_column_4arg_iif_pipe_split_int_cast_inline_ident_and_prefer_relat
     assert rm == "ok" and "LOOKUPVALUE('Account'[FirstWon]" in dm
 
 
+def test_v2444_column_fixed_lod_expands_pure_measure_formula():
+    fields = {
+        "Account": ("Account", "Name", "string"),
+        "OppId": ("Opportunities", "Id", "string"),
+        "IsWon": ("Opportunities", "IsWon", "boolean"),
+    }
+    rels = [{"from_table": "Opportunities", "from_col": "AccountId",
+             "to_table": "Account", "to_col": "Id", "cardinality": "many_to_one"}]
+    inline_measures = {
+        "nb of won opportunities": "COUNTD(IF [IsWon] THEN [OppId] END)",
+        "param measure": "SUM(IF [IsWon] THEN [Parameters].[Cutoff] END)",
+    }
+    dax, reason, tables, dtype = translate_tableau_calc_to_column_dax_typed(
+        'IF {FIXED [Account]: [Nb of Won Opportunities]} >= 1 THEN "Existing Clients" ELSE "Prospects" END',
+        fields.get, known_tables={"Account", "Opportunities"},
+        relationships=rels, inline_measure_calcs=inline_measures)
+    assert reason == "ok"
+    assert tables == {"Account"}
+    assert dtype == "text"
+    assert "CALCULATE((COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK('Opportunities'[Id])" in dax
+    # Parameter-referencing measure stays fail-closed inside a static calculated column.
+    d_bad, _, _, _ = translate_tableau_calc_to_column_dax_typed(
+        'IF {FIXED [Account]: [Param Measure]} >= 1 THEN "A" ELSE "B" END',
+        fields.get, known_tables={"Account", "Opportunities"},
+        relationships=rels, inline_measure_calcs=inline_measures)
+    assert d_bad is None
+
+
+
 
 
 

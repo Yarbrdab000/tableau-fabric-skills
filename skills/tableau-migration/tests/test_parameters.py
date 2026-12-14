@@ -1185,4 +1185,22 @@ def test_parse_parameters_detects_shelf_referenced_placeholder_parameter():
     assert {c["caption"] for c in res["consumed_params"]} == {"pPlaceholder"}
 
 
+def test_field_locator_resolves_internal_name_tuple_calc_column_homes():
+    # A swap calc referencing a calculated column by its Tableau internal id
+    # (`[Calculation_123]`) resolves via `(table, display_col)` tuple entries in `calc_column_homes`.
+    loc = P.field_locator_from_resolver(
+        lambda _c: None,
+        calc_column_homes={
+            "Account": ("Account", "Account"),
+            "Calculation_123": ("Account", "Account"),
+            "LegacyCol": "Orders",
+        },
+    )
+    assert loc("Calculation_123") == ("Account", "Account", False)
+    assert loc("Account") == ("Account", "Account", False)
+    assert loc("LegacyCol") == ("Orders", "LegacyCol", False)
+    assert loc("Missing") is None
+
+
+
 

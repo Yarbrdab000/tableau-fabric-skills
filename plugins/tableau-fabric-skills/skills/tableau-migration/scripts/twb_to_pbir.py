@@ -2452,7 +2452,7 @@ def _folded_measure_groups(measures, folded):
     """
     groups = []
     for i, f in enumerate(measures or ()):
-        if groups and f.get("instance") in folded:
+        if groups and len(groups[-1]) < 2 and f.get("instance") in folded:
             groups[-1].append(i)
         else:
             groups.append([i])
@@ -6079,7 +6079,8 @@ def _pane_has_ring_encodings(pane):
 def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date_binding=None,
                      row_count_binding=None, measure_binding=None, column_binding=None,
                      measure_palette=None, ds_color_palettes=None, workbook_root=None,
-                     shared_filters=None, set_defs=None, parameter_values_by_id=None):
+                     shared_filters=None, set_defs=None, parameter_values_by_id=None,
+                     const_placeholder_params=None):
     name = ws.get("name")
     table = _first(ws, "table")
     if table is None:
@@ -6148,6 +6149,64 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                  row_count_binding=row_count_binding, measure_binding=measure_binding,
                                  column_binding=column_binding,
                                  parameter_values_by_id=parameter_values_by_id)
+    # Constant single-member numeric placeholder parameters (e.g. ``pPlaceholder = 0`` or
+    # ``pPlaceholder_1 = 1`` used as Tableau dummy layout axes on KPI strips & progress bars):
+    # 1. If EVERY shelf measure is a constant placeholder on a multi-pane Text/Automatic sheet
+    #    (Tableau's multi-column KPI banner idiom, e.g. ``Conversion KPIs``), harvest the real
+    #    non-placeholder `<text>` measures across all panes in order and strip the dummy axes.
+    # 2. If real non-placeholder measure(s) coexist with constant placeholder pill(s) on a shelf
+    #    (e.g. ``pPlaceholder_1 + Won/Lost Rate`` progress bar, or ``Pipeline Funnel``), drop the
+    #    dummy placeholder pills so cards/charts show only real metrics instead of printing `0`/`1`.
+    _cp_keys = const_placeholder_params or set()
+    _multi_pane_kpi_strip = False
+    if _cp_keys:
+        def _is_const_ph(f):
+            if not isinstance(f, dict) or not f.get("measure_rebound"):
+                return False
+            for _k in (f.get("field_id"), f.get("caption"), f.get("property")):
+                if _k and _norm_param_key(_k) in _cp_keys:
+                    return True
+            return False
+
+        _shelf_vals = [f for f in (rows + cols) if f.get("kind") == "value"]
+        _ph_vals = [f for f in _shelf_vals if _is_const_ph(f)]
+        _real_vals = [f for f in _shelf_vals if not _is_const_ph(f)]
+        if _ph_vals and not _real_vals and len(all_panes) > 1 and (mark or "").strip().lower() in ("text", "automatic", ""):
+            _harvested = []
+            _hseen = set()
+            for _p in all_panes:
+                _penc = _parse_encodings(
+                    _p, ds_default, base_cols, instances, index,
+                    ds_caption, name, [], warn_special=False,
+                    internal_fields=internal_fields, date_binding=date_binding,
+                    row_count_binding=row_count_binding, measure_binding=measure_binding,
+                    column_binding=column_binding,
+                    parameter_values_by_id=parameter_values_by_id)
+                for _lf in (_penc.get("label_fields") or []):
+                    if _lf and _lf.get("kind") == "value" and not _is_const_ph(_lf):
+                        _hk = (_lf.get("entity"), _lf.get("property"), _lf.get("aggregation"))
+                        if _hk not in _hseen:
+                            _hseen.add(_hk)
+                            _harvested.append(_lf)
+            if _harvested:
+                encodings["label_fields"] = _harvested
+                encodings["label"] = _harvested[0]
+                rows = [f for f in rows if not _is_const_ph(f)]
+                cols = [f for f in cols if not _is_const_ph(f)]
+                _multi_pane_kpi_strip = True
+        elif _ph_vals and _real_vals:
+            rows = [f for f in rows if not _is_const_ph(f)]
+            cols = [f for f in cols if not _is_const_ph(f)]
+    # Multi-pane GanttBar + Bar bullet/table-bar idiom (e.g. Performance Review & Conversion
+    # Breakdown): Tableau defaults pane[0] to GanttBar (end-cap tick) while sibling panes draw Bar
+    # marks over row dimensions + column measures. Route as Bar instead of dropping the whole view.
+    if (mark or "").strip().lower() == "ganttbar" and len(all_panes) > 1:
+        _has_bar_pane = any(
+            (_first(_p, "mark").get("class") or "").strip().lower() == "bar"
+            for _p in all_panes if _first(_p, "mark") is not None
+        )
+        if _has_bar_pane:
+            mark = "Bar"
     _tc_filters = []
     _nn_measure_filters = []
     filters, swap_controls = _parse_filters(view, ds_default, base_cols, instances, index,
@@ -6418,6 +6477,19 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                     for _pk in (_sf.get("instance"), _sf.get("property"), _sf.get("caption")):
                         if _pk:
                             pane_color_by_key[str(_pk).strip().lower()] = _pc
+                # On a single-rectangle dual-axis bar/column/area chart (e.g. total-label bar
+                # overlaid on a dimension-stacked bar like ``Pipeline by Bucket``), pane[0] ("All")
+                # carries no Color encoding while the foreground pane carries the stacked dimension.
+                # Harvest that categorical Color onto ``encodings["color"]`` so the bar stacks with
+                # its authored palette instead of flattening to monochrome.
+                if encodings.get("color") is None and len(fold_groups) <= 1:
+                    _cat_pane_color = next(
+                        (_c for _c in _pane_enc_colors.values()
+                         if _c and _c.get("kind") == "category" and not _is_dummy_constant_field(_c)),
+                        None,
+                    )
+                    if _cat_pane_color is not None:
+                        encodings["color"] = _cat_pane_color
             if fold_groups:
                 # Per-shelf-position style, so a trellis band can colour its own overlaid pair
                 # without re-deriving the pane reads. Aligned to the shelf, and the emitter
@@ -6432,10 +6504,16 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             # _is_scale_pair. Deliberately NOT ``synchronized='true'``, which holds on 33 of the
             # corpus's 37 folded axes and so separates nothing.
             _overlay = not _is_scale_pair(list(meas_rows) + list(meas_cols))
-            column_meas, line_meas = _detect_combo(
-                meas_rows, meas_cols, bool(dims_rows or dims_cols),
-                mark_by_instance, primary_mark, dual_axis=dual_axis,
-                overlay=_overlay)
+            if len(fold_groups) >= 2:
+                # Multi-pane trellis whose individual panes are dual-axis pairs (e.g. 4 stacked
+                # rows in Trend or 2 side-by-side bars in Pipeline Funnel): keep as VT_COLUMN/VT_BAR
+                # so _emit_measure_trellis fans each rectangle into its own cleanly scaled band.
+                column_meas, line_meas = None, None
+            else:
+                column_meas, line_meas = _detect_combo(
+                    meas_rows, meas_cols, bool(dims_rows or dims_cols),
+                    mark_by_instance, primary_mark, dual_axis=dual_axis,
+                    overlay=_overlay)
             if column_meas and line_meas:
                 visual_type = VT_COMBO
                 combo_split = {"Y": column_meas, "Y2": line_meas}
@@ -7023,6 +7101,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "card_label_colors": card_label_colors,
         "custom_label_meta": custom_label_meta,
         "header_label_card": header_label_card,
+        "multi_pane_kpi_strip": _multi_pane_kpi_strip,
         "card_label_title": card_label_title,
         "label_slots": label_slots,
         "data_labels": data_labels,
@@ -7262,6 +7341,111 @@ def _zone_run_font(zone):
     return None, False, None
 
 
+def _parse_dashboard_title_runs(db, dash_name):
+    """Parse ``<dashboard><layout-options><title><formatted-text>`` into structured paragraphs.
+
+    Each paragraph is a list of ``{"text", "color", "bold", "font_size"}`` runs. Tableau encodes
+    line breaks inside ``<formatted-text>`` via ``\u00c6`` or ``\n``; splitting into separate
+    paragraphs preserves multi-line title hierarchy (e.g. small slate-blue kicker above a 24pt
+    dashboard heading). Returns ``[]`` when no explicit formatted title exists.
+    """
+    lo = _first(db, "layout-options")
+    title_el = _first(lo, "title") if lo is not None else None
+    ft = _first(title_el, "formatted-text") if title_el is not None else None
+    if ft is None:
+        return []
+    paragraphs = [[]]
+    for r in _findall_local(ft, "run"):
+        raw = r.text or ""
+        if not raw:
+            continue
+        if dash_name and ("<Sheet Name>" in raw or "<Dashboard Name>" in raw):
+            raw = raw.replace("<Sheet Name>", dash_name).replace("<Dashboard Name>", dash_name)
+        c = (r.get("fontcolor") or "").strip()
+        color = c.lower() if _HEX6_RE.match(c) else "#333333"
+        fn = (r.get("fontname") or "").lower()
+        bold = r.get("bold") == "true" or "bold" in fn or "semibold" in fn
+        try:
+            size = float(r.get("fontsize")) if r.get("fontsize") else None
+        except (TypeError, ValueError):
+            size = None
+        # Split on Tableau's Æ (\u00c6) paragraph sentinel and literal newlines.
+        chunks = re.split(r"\u00c6\r?\n|\u00c6|\r?\n", raw)
+        for ci, chunk in enumerate(chunks):
+            if ci > 0:
+                paragraphs.append([])
+            if chunk.strip():
+                paragraphs[-1].append({
+                    "text": chunk.strip() if not paragraphs[-1] else chunk,
+                    "color": color,
+                    "bold": bold,
+                    "font_size": size,
+                })
+    return [p for p in paragraphs if p]
+
+
+_GOTO_SHEET_UUID_RE = re.compile(r'window-id\s*=\s*["\']?(\{[0-9A-Fa-f-]+\})["\']?')
+
+
+def _parse_nav_button(zone, x, y, w, h):
+    """Parse a text-type ``tabdoc:goto-sheet`` navigation button zone, or return ``None``."""
+    btn = _first(zone, "button")
+    if btn is None:
+        return None
+    action = (btn.get("action") or "").strip()
+    if "goto-sheet" not in action.lower():
+        return None
+    if (btn.get("button-type") or "").strip().lower() != "text":
+        return None
+    m = _GOTO_SHEET_UUID_RE.search(action)
+    target_uuid = m.group(1).upper() if m else None
+    vs = _first(btn, "button-visual-state")
+    if vs is None:
+        return None
+    cap_el = _first(vs, "caption")
+    caption = (cap_el.text or "").strip() if cap_el is not None else ""
+    if not caption:
+        return None
+    font_el = _first(vs, "button-caption-font-style")
+    text_color = "#333333"
+    bold = False
+    font_size = None
+    if font_el is not None:
+        fc = (font_el.get("fontcolor") or "").strip()
+        if _HEX6_RE.match(fc):
+            text_color = fc.lower()
+        fn = (font_el.get("fontname") or "").lower()
+        bold = font_el.get("bold") == "true" or "bold" in fn
+        try:
+            font_size = float(font_el.get("fontsize")) if font_el.get("fontsize") else None
+        except (TypeError, ValueError):
+            font_size = None
+    fill, tpct = None, 0
+    for fmt in _children_local(vs, "format"):
+        if fmt.get("attr") == "background-color":
+            val = (fmt.get("value") or "").strip()
+            if _HEX6_RE.match(val):
+                fill, tpct = val.lower(), 0
+            elif _HEX8_RE.match(val):
+                aa = int(val[7:9], 16)
+                fill, tpct = val[:7].lower(), round((255 - aa) / 255 * 100)
+    if fill is None:
+        f2, t2 = _zone_background_fill2(zone)
+        if f2:
+            fill, tpct = f2, (t2 or 0)
+    return {
+        "caption": caption,
+        "target_uuid": target_uuid,
+        "text_color": text_color,
+        "bold": bold,
+        "font_size": font_size,
+        "fill": fill,
+        "transparency": tpct,
+        "zone_id": zone.get("id"),
+        "x": x, "y": y, "w": w, "h": h,
+    }
+
+
 def _select_title_banner(candidates, ext_w, ext_h):
     """Choose the dashboard's title banner from its filled top text-zone candidates.
 
@@ -7319,6 +7503,9 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
     seen_params = set()
     banner_candidates = []
     text_objects = []
+    shape_zones = []
+    nav_buttons = []
+    title_zone = None
     image_zones = []
     seen_images = set()
     # Tableau paints dashboard zones in DOCUMENT ORDER: a zone written earlier is drawn first and so
@@ -7395,6 +7582,19 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
                 "ref": zone.get("name") or zone.get("param") or "",
             })
             continue
+        if ztype == "title" and None not in (x, y, w, h) and w > 0 and h > 0 and title_zone is None:
+            t_paras = _parse_dashboard_title_runs(db, name)
+            if t_paras:
+                t_fill, t_tpct = _zone_background_fill2(zone)
+                title_zone = {
+                    "paragraphs": t_paras,
+                    "fill": t_fill or "#ffffff",
+                    "transparency": t_tpct or 0,
+                    "zone_id": zone.get("id"),
+                    "pad": _parse_zone_padding(_first(zone, "zone-style")),
+                    "x": x, "y": y, "w": w, "h": h,
+                }
+            continue
         # A title/header zone is a decoration ``type='text'`` zone the author filled and titled
         # (e.g. the full-width crimson band at the very top). It is NOT a worksheet, so it must not
         # enter ``zones`` (existing behaviour below still skips it on the name check); we only
@@ -7430,6 +7630,16 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
                     "zone_id": zone.get("id"),
                     "pad": _parse_zone_padding(_first(zone, "zone-style")),
                     "x": x, "y": y, "w": w, "h": h})
+            else:
+                # Filled empty text zone: Tableau's standard way to draw colored sidebars, divider
+                # lines, and tinted backdrop panels (e.g. Home's blue sidebar & horizontal rule).
+                fill2, tpct = _zone_background_fill2(zone)
+                if fill2 and (tpct is None or tpct < 100):
+                    shape_zones.append({
+                        "fill": fill2, "transparency": tpct or 0,
+                        "zone_id": zone.get("id"),
+                        "x": x, "y": y, "w": w, "h": h,
+                    })
         # A dashboard FILTER card -- the filter the author actually exposed on the dashboard surface
         # (possibly nested inside a collapsible layout container; the zone walk recurses) -- is what
         # faithfully becomes a page slicer. Capture its field token so slicer emit only surfaces a
@@ -7509,6 +7719,10 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
                                 "url": zone.get("url"),
                                 "paint_ord": zone_ord,
                             })
+                    elif ztype == "dashboard-object":
+                        nb = _parse_nav_button(zone, x, y, w, h)
+                        if nb is not None:
+                            nav_buttons.append(nb)
                     continue
         zname = zone.get("name")
         if not zname or zname not in worksheet_names:
@@ -7569,7 +7783,10 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
             "param_controls": param_controls, "legend_zones": legend_zones,
             "filter_field_tokens": sorted(filter_field_tokens),
             "filter_zones": filter_zones,
+            "title_zone": title_zone,
             "text_objects": text_objects,
+            "shape_zones": shape_zones,
+            "nav_buttons": nav_buttons,
             "image_zones": image_zones,
             # Paint ordinal of the first worksheet zone, or None when the dashboard has no worksheet
             # at all. Every image whose ``paint_ord`` is below this was written BENEATH the sheets.
@@ -8360,6 +8577,16 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     parameter_values_by_id = {
         _norm_param_key(pid): value for pid, value in _parameter_value_records(param_binding)
     }
+    params = _parse_parameters(root)
+    const_placeholder_params = set()
+    for _pid, _pinfo in params.items():
+        if (_pinfo.get("datatype") in ("integer", "real")
+                and len(_pinfo.get("members") or []) == 1):
+            const_placeholder_params.add(_norm_param_key(_pid))
+            if _pinfo.get("caption"):
+                const_placeholder_params.add(_norm_param_key(_pinfo["caption"]))
+                const_placeholder_params.add(_norm_param_key(f"{_pinfo['caption']} Value"))
+
     worksheets = []
     for ws in ws_elems:
         parsed = _parse_worksheet(ws, index, ds_caption, warnings,
@@ -8368,14 +8595,23 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                                   measure_binding=measure_binding,
                                   column_binding=column_binding,
                                   measure_palette=measure_palette,
-                                 ds_color_palettes=ds_color_palettes,
-                                 workbook_root=root,
-                                 shared_filters=shared_filters, set_defs=set_defs,
-                                 parameter_values_by_id=parameter_values_by_id)
+                                  ds_color_palettes=ds_color_palettes,
+                                  workbook_root=root,
+                                  shared_filters=shared_filters, set_defs=set_defs,
+                                  parameter_values_by_id=parameter_values_by_id,
+                                  const_placeholder_params=const_placeholder_params)
         if parsed:
             worksheets.append(parsed)
     worksheet_names = {w["name"] for w in worksheets}
     ws_by_name = {w["name"]: w for w in worksheets}
+
+    window_uuid_to_dashboard = {}
+    for _win in root.iter():
+        if _local(_win.tag) in ("window", "dashboard"):
+            _wname = _win.get("name")
+            _sid = _first(_win, "simple-id")
+            if _wname and _sid is not None and _sid.get("uuid"):
+                window_uuid_to_dashboard[_sid.get("uuid").upper()] = _wname
 
     db_holder = _children_local(root, "dashboards")
     db_elems = []
@@ -8393,7 +8629,6 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                     f"worksheet '{z['worksheet']}' is unsupported -> zone left empty"))
         dashboards.append(parsed)
 
-    params = _parse_parameters(root)
     update_time = _extract_update_time(root)
     # Resolve any live ``<[Parameters].[<id>]>`` / field-ref markup woven into a dashboard text zone
     # to the parameter's current display value (Tableau renders these as literal text -- e.g. the
@@ -8401,6 +8636,18 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     # was ONLY a dynamic token collapses to empty and is dropped, so no raw ``<[Parameters]...>``
     # markup ever reaches the page. Byte-identical for text objects that carry no dynamic token.
     for db in dashboards:
+        tz = db.get("title_zone")
+        if tz and tz.get("paragraphs"):
+            res_paras = []
+            for para in tz["paragraphs"]:
+                res_runs = []
+                for run in para:
+                    nt = _resolve_dynamic_text_tokens(run.get("text", ""), params)
+                    if nt:
+                        res_runs.append(dict(run, text=nt))
+                if res_runs:
+                    res_paras.append(res_runs)
+            db["title_zone"] = dict(tz, paragraphs=res_paras) if res_paras else None
         tb = db.get("title_banner")
         if tb and tb.get("text"):
             new_tb_text = _resolve_dynamic_text_tokens(tb.get("text", ""), params)
@@ -8576,6 +8823,7 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                 model_live_columns.append([str(pair[0]), str(pair[1])])
 
     return {"worksheets": worksheets, "dashboards": dashboards,
+            "window_uuid_to_dashboard": window_uuid_to_dashboard,
             "sheet_swaps": sheet_swaps, "parameter_controls": parameter_controls,
             "worksheet_parameter_controls": worksheet_parameter_controls,
             "visual_flags": visual_flags, "parameter_values": parameter_values,
@@ -9844,7 +10092,7 @@ def _detect_measure_trellis(ws, state):
         return None
     if ws.get("uses_measure_values"):
         return None
-    if ws.get("dual_axis"):
+    if ws.get("dual_axis") and len(ws.get("fold_groups") or []) < 2:
         return None
     if state.get("Series", {}).get("projections"):
         return None
@@ -9901,7 +10149,34 @@ def _emit_measure_trellis(ws, state, measures, x, y, w, h, tab,
     # exactly the measures being fanned; a mismatch falls back to one band per measure, which is the
     # behaviour every non-folded sheet already had.
     groups = [list(g) for g in (ws.get("fold_groups") or [])]
-    if sum(len(g) for g in groups) != len(measures) or not groups:
+    if groups and sum(len(g) for g in groups) != len(measures):
+        # Repeated self-dual-axis shelf pills (e.g. ``M1 + M1 + M2 + M2 + M3 + M4 + M5 + M5`` on
+        # Trend) deduplicate in ``_build_query_state`` from 8 shelf positions down to 5 projections.
+        # Project ``fold_groups`` through ``shelf_measure_instances`` onto deduplicated ``measures``
+        # indices so 4 Tableau rectangles still fan into 4 bands (preserving dual pairs like M3+M4).
+        _sinsts = list(ws.get("shelf_measure_instances") or ())
+        if _sinsts and len(_sinsts) == sum(len(g) for g in groups):
+            _uniq_idx = {}
+            _next_u = 0
+            for _si in _sinsts:
+                if _si not in _uniq_idx:
+                    _uniq_idx[_si] = _next_u
+                    _next_u += 1
+            if _next_u == len(measures):
+                _proj_groups = []
+                for g in groups:
+                    _pg = []
+                    for _idx in g:
+                        _mi = _uniq_idx[_sinsts[_idx]]
+                        if _mi not in _pg:
+                            _pg.append(_mi)
+                    if _pg:
+                        _proj_groups.append(_pg)
+                if _proj_groups and all(0 <= _mi < len(measures) for _pg in _proj_groups for _mi in _pg):
+                    groups = _proj_groups
+    if not groups or any(not (0 <= _mi < len(measures)) for g in groups for _mi in g) or (
+            sum(len(g) for g in groups) != len(measures)
+            and len({i for g in groups for i in g}) != len(measures)):
         groups = [[i] for i in range(len(measures))]
     styles = list(ws.get("pane_style_by_index") or ())
     if len(styles) != len(measures):
@@ -12241,6 +12516,20 @@ def _data_point_colors(ws, state, vtype, model_table, field_map, warnings):
 
     data_point_objects = []
     for m in mc["members"]:
+        if m["value"] == "%null%":
+            # Tableau's XML sentinel for NULL members (`<bucket>%null%</bucket>`): match both
+            # VertiPaq BLANK() (`null`) and CSV empty string (`''`) so null bars get the author's
+            # neutral grey instead of falling back to black.
+            for _null_lit in ("null", "''"):
+                data_point_objects.append({
+                    "properties": {"fill": {"solid": {"color": {"expr": {
+                        "Literal": {"Value": _semantic_string_literal(m["color"])}}}}}},
+                    "selector": {"data": [{"scopeId": {"Comparison": {
+                        "ComparisonKind": 0,
+                        "Left": left,
+                        "Right": {"Literal": {"Value": _null_lit}}}}}]},
+                })
+            continue
         data_point_objects.append({
             "properties": {"fill": {"solid": {"color": {"expr": {
                 "Literal": {"Value": _semantic_string_literal(m["color"])}}}}}},
@@ -13193,6 +13482,15 @@ def _card_ordered_value_fields(ws, warnings=None):
         non_glyph = [f for f in vals if not _is_glyph_indicator_field(f)]
         if non_glyph:
             vals = non_glyph
+    if ws.get("multi_pane_kpi_strip"):
+        if len(vals) > 6:
+            if warnings is not None:
+                warnings.append(_warn(
+                    "worksheet", ws["name"],
+                    f"KPI strip displays {len(vals)} measures across placeholder panes; "
+                    f"truncated to the first 6 for Power BI cardVisual readability"))
+            vals = vals[:6]
+        return vals
     if len(vals) > 1 and clm.get("tokens_in_order"):
         order_map = {tok: idx for idx, tok in enumerate(clm["tokens_in_order"])}
         headline_tok = clm.get("headline_token")
@@ -13565,13 +13863,15 @@ def _apply_scaled_format_display_units(visual, vtype, query_state):
                 "labelDisplayUnits", unit_none)
 
 
-def _apply_card_display_units(visual, vtype, position=None):
+def _apply_card_display_units(visual, vtype, position=None, container_fill=None):
     """Pin None (1), not Auto (0), so a callout reads 2,747 rather than 3K.
 
     Legacy ``multiRowCard.dataLabels`` has no display-units channel.
-    On narrow single-value ``cardVisual`` tiles (< 175px wide) with no authored fontSize, cap the
+    On narrow single-value ``cardVisual`` tiles (< 195px wide) with no authored fontSize, cap the
     callout font size so multi-digit currency values (e.g. ``$ 9,884,865``) do not truncate to
-    ``$ 9,8...`` under Power BI's 45pt default.
+    ``$ 9,8...`` under Power BI's 45pt default. Also strips invisible white-on-white ``fontColor``
+    inherited from Tableau bar-overlay marks (e.g. white text inside a blue progress bar) when the
+    rebuilt card renders on a light canvas.
     """
     if vtype not in ("card", _SINGLE_VALUE_CARD):
         return
@@ -13581,11 +13881,25 @@ def _apply_card_display_units(visual, vtype, position=None):
         entries.extend(_card_instance({}) if vtype == _SINGLE_VALUE_CARD else [{"properties": {}}])
     props = entries[0].setdefault("properties", {})
     props.setdefault("labelDisplayUnits", {"expr": {"Literal": {"Value": "1D"}}})
+    bg_hex = (container_fill or "#ffffff").strip()
+    if not _HEX6_RE.match(bg_hex):
+        bg_hex = "#ffffff"
+    for _obj_k in (_CARD_VALUE_OBJECT[vtype], "label", "categoryLabels"):
+        for _ent in (objs.get(_obj_k) or []):
+            _ep = (_ent or {}).get("properties") if isinstance(_ent, dict) else None
+            if not isinstance(_ep, dict) or "fontColor" not in _ep:
+                continue
+            _fc = (((_ep["fontColor"].get("solid") or {}).get("color") or {}).get("expr") or {}).get("Literal", {}).get("Value", "")
+            _fc_hex = _fc.strip("'\"")
+            if _HEX6_RE.match(_fc_hex):
+                _cr = _hex_contrast_ratio(_fc_hex, bg_hex)
+                if _cr is not None and _cr < 2.5:
+                    del _ep["fontColor"]
     if (vtype == _SINGLE_VALUE_CARD and isinstance(position, dict)
             and "fontSize" not in props):
         w = position.get("width")
         data_projs = ((((visual.get("query") or {}).get("queryState") or {}).get("Data") or {}).get("projections") or [])
-        if len(data_projs) == 1 and isinstance(w, (int, float)) and 0 < w < 175:
+        if len(data_projs) == 1 and isinstance(w, (int, float)) and 0 < w < 195:
             cap_pt = 16 if w < 150 else 18
             props["fontSize"] = {"expr": {"Literal": {"Value": f"{cap_pt}D"}}}
 
@@ -14659,7 +14973,7 @@ def _visual_json(name, vtype, position, query_state, sort_definition=None,
     if card_label_objects:
         for _ck, _cv in card_label_objects.items():
             visual.setdefault("objects", {})[_ck] = _cv
-    _apply_card_display_units(visual, vtype, position=position)
+    _apply_card_display_units(visual, vtype, position=position, container_fill=container_fill)
     _apply_scaled_format_display_units(visual, vtype, query_state)
     # Analytics overlays (Tier-2, lifted for value-axis charts): the data-plane
     # ``visual.objects.y1AxisReferenceLine`` list -- one ``{properties, selector:{id}}`` element per
@@ -16290,6 +16604,151 @@ def _refit_bold_header_textbox(visual, position):
             _fit_textbox_padding(visual, position, new_pt)
 
 
+def _title_zone_textbox_visual(name, position, tz):
+    """A Tableau ``<zone type-v2='title'>`` + ``<dashboard><layout-options><title>`` -> a multi-run
+    PBIR ``textbox`` visual preserving per-run colour, size, and bold hierarchy."""
+    paragraphs = []
+    max_pt = 12.0
+    for para in (tz.get("paragraphs") or []):
+        runs = []
+        for r in para:
+            txt = _scrub_sentinels(r.get("text") or "")
+            if not txt:
+                continue
+            pt = float(r.get("font_size") or 12.0)
+            if pt > max_pt:
+                max_pt = pt
+            style = {"fontSize": f"{pt:g}pt", "color": r.get("color") or "#333333"}
+            if r.get("bold"):
+                style["fontWeight"] = "bold"
+            runs.append({"value": txt, "textStyle": style})
+        if runs:
+            paragraphs.append({"textRuns": runs, "horizontalTextAlignment": "left"})
+    fill = tz.get("fill")
+    if fill:
+        background = {"properties": {
+            "show": _bool_literal(True),
+            "color": {"solid": {"color": {"expr": {"Literal": {
+                "Value": _semantic_string_literal(fill)}}}}},
+            "transparency": {"expr": {"Literal": {
+                "Value": "%dD" % round(tz.get("transparency") or 0)}}},
+        }}
+    else:
+        background = {"properties": {"show": _bool_literal(False)}}
+    visual = {
+        "visualType": "textbox",
+        "objects": {"general": [{"properties": {"paragraphs": paragraphs}}]},
+        "visualContainerObjects": {
+            "background": [background],
+            "title": [{"properties": {"show": _bool_literal(False)}}],
+        },
+        "drillFilterOtherVisuals": True,
+    }
+    _fit_textbox_padding(visual, position, max_pt)
+    return {"$schema": SCHEMA_VISUAL, "name": name, "position": position, "visual": visual}
+
+
+def _shape_zone_visual(name, position, sz):
+    """A filled empty Tableau text zone (colored sidebar, panel tint, or 1px divider line) -> a
+    schema-valid PBIR ``shape`` (rectangle) visual respecting exact thin dimensions."""
+    fill = sz.get("fill") or "#f5f5f5"
+    tpct = round(sz.get("transparency") or 0)
+    zero = {"expr": {"Literal": {"Value": "0D"}}}
+    visual = {
+        "visualType": "shape",
+        "objects": {
+            "shape": [{"properties": {
+                "tileShape": {"expr": {"Literal": {"Value": "'rectangle'"}}},
+            }}],
+            "fill": [{"properties": {
+                "fillColor": {"solid": {"color": {"expr": {"Literal": {
+                    "Value": _semantic_string_literal(fill)}}}}},
+                "transparency": {"expr": {"Literal": {"Value": f"{tpct}D"}}},
+            }, "selector": {"id": "default"}}],
+            "outline": [{"properties": {"show": _bool_literal(False)},
+                         "selector": {"id": "default"}}],
+        },
+        "visualContainerObjects": {
+            "background": [{"properties": {"show": _bool_literal(False)}}],
+            "border": [{"properties": {"show": _bool_literal(False)}}],
+            "padding": [{"properties": {"top": zero, "bottom": zero, "left": zero, "right": zero}}],
+        },
+        "drillFilterOtherVisuals": True,
+    }
+    return {"$schema": SCHEMA_VISUAL, "name": name, "position": position, "visual": visual}
+
+
+def _nav_button_visual(name, position, btn, target_page=None):
+    """A Tableau ``tabdoc:goto-sheet`` text button -> an interactive PBIR ``actionButton`` with
+    native ``PageNavigation`` when ``target_page`` resolves to a rebuilt report page."""
+    cap = _scrub_sentinels(btn.get("caption") or "")
+    color = btn.get("text_color") or "#333333"
+    pt = float(btn.get("font_size") or 10.0)
+    fill = btn.get("fill")
+    tpct = round(btn.get("transparency") or 0)
+    txt_props = {
+        "show": _bool_literal(True),
+        "text": {"expr": {"Literal": {"Value": _semantic_string_literal(cap)}}},
+        "fontColor": {"solid": {"color": {"expr": {"Literal": {
+            "Value": _semantic_string_literal(color)}}}}},
+        "fontSize": {"expr": {"Literal": {"Value": f"{pt:g}D"}}},
+        "horizontalAlignment": {"expr": {"Literal": {"Value": "'center'"}}},
+        "verticalAlignment": {"expr": {"Literal": {"Value": "'middle'"}}},
+    }
+    if btn.get("bold"):
+        txt_props["bold"] = _bool_literal(True)
+    objs = {
+        "icon": [
+            {"properties": {"show": _bool_literal(False)}},
+            {"properties": {"show": _bool_literal(False),
+                            "shapeType": {"expr": {"Literal": {"Value": "'blank'"}}}},
+             "selector": {"id": "default"}},
+        ],
+        "text": [
+            {"properties": dict(txt_props)},
+            {"properties": dict(txt_props), "selector": {"id": "default"}},
+        ],
+        "outline": [
+            {"properties": {"show": _bool_literal(False)}},
+            {"properties": {"show": _bool_literal(False)}, "selector": {"id": "default"}},
+        ],
+    }
+    if fill:
+        fill_props = {
+            "show": _bool_literal(True),
+            "fillColor": {"solid": {"color": {"expr": {"Literal": {
+                "Value": _semantic_string_literal(fill)}}}}},
+            "transparency": {"expr": {"Literal": {"Value": f"{tpct}D"}}},
+        }
+        objs["fill"] = [
+            {"properties": dict(fill_props)},
+            {"properties": dict(fill_props), "selector": {"id": "default"}},
+        ]
+    else:
+        objs["fill"] = [
+            {"properties": {"show": _bool_literal(False)}},
+            {"properties": {"show": _bool_literal(False)}, "selector": {"id": "default"}},
+        ]
+    vco = {
+        "background": [{"properties": {"show": _bool_literal(False)}}],
+        "border": [{"properties": {"show": _bool_literal(False)}}],
+    }
+    if target_page:
+        vco["visualLink"] = [{"properties": {
+            "show": _bool_literal(True),
+            "type": {"expr": {"Literal": {"Value": "'PageNavigation'"}}},
+            "navigationSection": {"expr": {"Literal": {
+                "Value": _semantic_string_literal(target_page)}}},
+        }}]
+    visual = {
+        "visualType": "actionButton",
+        "objects": objs,
+        "visualContainerObjects": vco,
+        "drillFilterOtherVisuals": True,
+    }
+    return {"$schema": SCHEMA_VISUAL, "name": name, "position": position, "visual": visual}
+
+
 def _text_object_textbox_visual(name, position, tob):
     """A general dashboard text object -> a schema-valid PBIR ``textbox`` ``visual.json`` dict.
 
@@ -17481,6 +17940,11 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
     # choropleths live on one dashboard page AND two standalone worksheet pages: only the dashboard
     # one rebound, and the two worksheet pages kept the raw code column and stayed blank.
     _REGION_BINDING = region_binding
+    _dash_page_by_name = {
+        db["name"]: _sanitize("page-" + (db["name"] or "dashboard"))
+        for db in ir["dashboards"] if db.get("name")
+    }
+    _win_uuid_map = ir.get("window_uuid_to_dashboard") or {}
     for db in ir["dashboards"]:
         page_name = _sanitize("page-" + (db["name"] or "dashboard"))
         # A worksheet whose ONLY appearance on this dashboard is an author-hidden zone is still
@@ -18038,6 +18502,43 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
             filter_ws=card_ws, slicer_scopes_out=slicer_scopes)
         visuals += _emit_param_control_slicers(
             ir.get("parameter_controls", []), db["name"], page_name, ref_w, ref_h, warnings)
+        # Dashboard Title zone (``type-v2='title'`` + ``<layout-options><title>``): sits at z=50
+        # (above page/shape backdrops, BELOW slicers z=101 and charts z=100) so top-right filter
+        # slicers render cleanly on top of a full-width header strip.
+        tz = db.get("title_zone")
+        if tz and tz.get("paragraphs"):
+            tx, ty, tw, th = _scale_zone(tz, ref_w, ref_h, min_w=_TEXTBOX_MIN_W, min_h=_TEXTBOX_MIN_H)
+            visuals.append(_title_zone_textbox_visual(
+                _sanitize(f"v-{page_name}-title"),
+                _position(tx, ty, tw, th, z=50, tab=0),
+                tz))
+        # Filled empty text zones (colored sidebars, 1px horizontal divider lines, tinted panels):
+        # emit as PBIR `shape` rectangles ordered by descending area at z=_Z_BACKDROP..40 so larger
+        # backdrops sit behind smaller accents/dividers and ALL charts/images/buttons paint on top.
+        _emitted_shapes = []
+        _sz_list = list(db.get("shape_zones") or [])
+        _sz_scaled = []
+        for sj, sz in enumerate(_sz_list):
+            sx, sy, sw, sh = _scale_zone(sz, ref_w, ref_h, min_w=1.0, min_h=1.0)
+            _sz_scaled.append((sw * sh, sj, sz, sx, sy, sw, sh))
+        _sz_scaled.sort(key=lambda item: -item[0])
+        for sidx, (_sa, sj, sz, sx, sy, sw, sh) in enumerate(_sz_scaled):
+            _sz_z = min(_Z_BACKDROP + sidx, 40)
+            sv = _shape_zone_visual(
+                _sanitize(f"v-{page_name}-shape-{sj}"),
+                _position(sx, sy, sw, sh, z=_sz_z, tab=len(visuals) + 1),
+                sz)
+            visuals.append(sv)
+            _emitted_shapes.append((sx, sy, sx + sw, sy + sh, _sz_z))
+        # Interactive navigation buttons (``tabdoc:goto-sheet`` text buttons -> PBIR actionButton).
+        for nj, nb in enumerate(db.get("nav_buttons") or []):
+            nx, ny, nw, nh = _scale_zone(nb, ref_w, ref_h, min_w=16.0, min_h=16.0)
+            _target_db = _win_uuid_map.get(nb.get("target_uuid") or "")
+            _target_pg = _dash_page_by_name.get(_target_db) if _target_db else None
+            visuals.append(_nav_button_visual(
+                _sanitize(f"v-{page_name}-nav-{nj}"),
+                _position(nx, ny, nw, nh, z=_Z_CONTENT + 5, tab=len(visuals) + 1),
+                nb, target_page=_target_pg))
         # Header band: rebuild the author's full-width title banner (crimson fill + white title) as a
         # textbox pinned to the top strip. High ``z`` keeps the header above any content it abuts;
         # ``tabOrder`` 0 makes it first in reading order. Emitted before the empty-page guard so a
@@ -18091,9 +18592,16 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         % _resource_basename(iz.get("image"))))
                 continue
             ix, iy, iw, ih = _scale_zone(iz, ref_w, ref_h)
+            _iz_z = _image_z(iz, db.get("first_ws_ord"))
+            # Ensure decorative icons/logos placed inside a filled shape sidebar (e.g. Home's
+            # blue sidebar) paint ABOVE the shape rather than hiding beneath it at z=0.
+            for _sx0, _sy0, _sx1, _sy1, _sz_z in _emitted_shapes:
+                if (_iz_z <= _sz_z and _sx0 <= ix + 2.0 and _sy0 <= iy + 2.0
+                        and _sx1 >= ix + iw - 2.0 and _sy1 >= iy + ih - 2.0):
+                    _iz_z = max(_iz_z, _sz_z + 10)
             visuals.append(_image_visual(
                 _sanitize("v-%s-img-%s" % (page_name, iz.get("id") or item)),
-                _position(ix, iy, iw, ih, z=_image_z(iz, db.get("first_ws_ord")),
+                _position(ix, iy, iw, ih, z=_iz_z,
                           tab=len(visuals) + 1),
                 item))
             if iz.get("url"):

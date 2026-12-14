@@ -5094,7 +5094,8 @@ def _effective_col_refs(ds, column_refs, scoped_refs, shared_seed, multi_island)
 
 
 def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relationships=None,
-                       param_resolver=None, seed=None, scoped_seed=None, return_scoped=False):
+                       param_resolver=None, seed=None, scoped_seed=None, return_scoped=False,
+                       inline_measure_calcs=None):
     """Fix-point map ``{ref_key: (home_table, caption, tmdl_type)}`` of the deterministically
     translatable, single-home, typed calc COLUMNS among ``calcs``.
 
@@ -5127,7 +5128,8 @@ def _build_column_refs(calcs, rc, known_tables, *, consumed_lower=None, relation
             cdax, _cr, ctabs, cdt = translate_tableau_calc_to_column_dax_typed(
                 calc.get("formula", ""), rc(calc), known_tables=known_tables,
                 column_refs=eff_refs, relationships=relationships,
-                param_resolver=param_resolver, prefer_related=True)
+                param_resolver=param_resolver, prefer_related=True,
+                inline_measure_calcs=inline_measure_calcs)
             if cdax and len(ctabs) == 1 and cdt:
                 entry = (next(iter(ctabs)), cname, _DTYPE_TO_TMDL.get(cdt, "string"))
                 column_refs[cname.strip().lower()] = entry
@@ -5411,7 +5413,7 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
                        date_table=None, active_date_cols=None, consumed=None,
                        approved_calc_dax=None, known_tables=None, resolve_for=None,
                        relationships=None, param_resolver=None, synthetic_refs=None,
-                       scoped_seed=None, nullable_seed_cols=()):
+                       scoped_seed=None, nullable_seed_cols=(), inline_measure_calcs=None):
     """Translate row-level (dimension) ``dim_calcs`` via column mode and group the rendered
     calculated-column TMDL by target table, plus a per-column report.
 
@@ -5509,7 +5511,8 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
     column_refs, scoped_col_refs = _build_column_refs(
         dim_calcs, _arc, known_tables, consumed_lower=consumed_lower,
         relationships=relationships, param_resolver=param_resolver,
-        seed=synthetic_refs, scoped_seed=scoped_seed, return_scoped=True)
+        seed=synthetic_refs, scoped_seed=scoped_seed, return_scoped=True,
+        inline_measure_calcs=inline_measure_calcs)
     cc_islands = {c.get("datasource") for c in (dim_calcs or []) if (c or {}).get("datasource")} | set(scoped_col_refs)
     cc_multi_island = len(cc_islands) > 1
     cc_shared_seed = _shared_inline_seed(dim_calcs, column_refs, synthetic_refs, scoped_col_refs)
@@ -5563,7 +5566,8 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
         dax, reason, tables_used, _cdt = translate_tableau_calc_to_column_dax_typed(
             formula, _arc(calc), known_tables=known_tables, column_refs=eff_col_refs,
             relationships=relationships, param_resolver=param_resolver,
-            null_safe_comparisons=use_null_safe, prefer_related=True)
+            null_safe_comparisons=use_null_safe, prefer_related=True,
+            inline_measure_calcs=inline_measure_calcs)
         if dax and len(tables_used) == 1:
             target = next(iter(tables_used))
         elif len(tables_used) == 1:          # untranslatable but single known home
@@ -6396,20 +6400,32 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     # than guessed: a NAMEOF pointing at the wrong table is worse than a dropped branch.
     calc_column_homes = {}
     _field_ref_re = re.compile(r"\[([^\[\]]+)\]")
-    for _dc in (dim_calcs or []):
-        _nm = (_dc.get("name") or "").strip()
-        if not _nm:
-            continue
-        _tables = set()
-        for _ref in _field_ref_re.findall(_dc.get("formula", "") or ""):
-            try:
-                _hit = resolve(_ref) if resolve else None
-            except Exception:
-                _hit = None
-            if _hit:
-                _tables.add(_hit[0])
-        if len(_tables) == 1:
-            calc_column_homes[_nm] = next(iter(_tables))
+    _cch_changed = True
+    while _cch_changed:
+        _cch_changed = False
+        for _dc in (dim_calcs or []):
+            _nm = (_dc.get("name") or "").strip()
+            if not _nm or _nm in calc_column_homes:
+                continue
+            _tables = set()
+            for _ref in _field_ref_re.findall(_dc.get("formula", "") or ""):
+                try:
+                    _hit = resolve(_ref) if resolve else None
+                except Exception:
+                    _hit = None
+                if _hit:
+                    _tables.add(_hit[0])
+                else:
+                    _prev = calc_column_homes.get(_ref) or calc_column_homes.get(_ref.strip().lower())
+                    if _prev is not None:
+                        _tables.add(_prev[0] if isinstance(_prev, tuple) else _prev)
+            if len(_tables) == 1:
+                _home_t = next(iter(_tables))
+                calc_column_homes[_nm] = (_home_t, _nm)
+                _tid = (_dc.get("internal_name") or "").strip().strip("[]").strip()
+                if _tid and _tid not in calc_column_homes:
+                    calc_column_homes[_tid] = (_home_t, _nm)
+                _cch_changed = True
     field_locator = field_locator_from_resolver(
         resolve, measure_names=measure_names, calc_column_homes=calc_column_homes)
     # Island-scoped locator for field swaps -- the field-parameter peer of the ``resolve_for`` the
@@ -6428,7 +6444,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         if ds not in _swap_locator_cache:
             r = _raw_scoped_resolver(ds)
             _swap_locator_cache[ds] = (
-                field_locator_from_resolver(r, measure_names=measure_names)
+                field_locator_from_resolver(r, measure_names=measure_names,
+                                            calc_column_homes=calc_column_homes)
                 if r is not None else None)
         return _swap_locator_cache[ds]
 
@@ -6617,6 +6634,18 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     if pbuckets["consumed"]:
         _dim_consumed = _dim_consumed | pbuckets["consumed"]
 
+    _inline_measure_calcs = {}
+    for _mc in (calcs or []):
+        _mf = (_mc.get("formula") or "").strip()
+        if not _mf:
+            continue
+        _mnm = (_mc.get("name") or "").strip().lower()
+        if _mnm:
+            _inline_measure_calcs[_mnm] = _mf
+        _mtid = (_mc.get("internal_name") or "").strip().strip("[]").strip().lower()
+        if _mtid and _mtid not in _inline_measure_calcs:
+            _inline_measure_calcs[_mtid] = _mf
+
     calc_columns_by_table, calc_column_report, calc_col_refs = _calc_columns_part(
         dim_calcs, resolve, anchor_table=table_names[0],
         date_table=date_name, active_date_cols=active_date_cols,
@@ -6626,7 +6655,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         synthetic_refs=_combined_seed,
         scoped_seed=_fixed_scoped_seed,
         nullable_seed_cols=_fixed_nullable,
-        consumed=_dim_consumed if _dim_consumed else consumed)
+        consumed=_dim_consumed if _dim_consumed else consumed,
+        inline_measure_calcs=_inline_measure_calcs)
     for _ftbl, _fblk in _fixed_ref_cols_by_table.items():
         calc_columns_by_table[_ftbl] = _fblk + calc_columns_by_table.get(_ftbl, "")
     if pbuckets["report_rows"]:
