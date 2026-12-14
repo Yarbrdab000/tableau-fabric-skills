@@ -1170,6 +1170,8 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
     )
     if parameter_warnings := (report.get("value_parameters") or {}).get("warnings"):
         detail["parameter_warnings"] = parameter_warnings
+    if fanout := report.get("physical_join_fanout"):
+        detail["physical_join_fanout"] = fanout
     if ds_catalog is not None:
         entry = {"name": name, "text": text, "safe_base": safe_base,
                  "flatfile_path": flatfile_path,
@@ -6918,6 +6920,8 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                   model_translation_handoff=res_report.get("translation_handoff"))
     if parameter_warnings := (res_report.get("value_parameters") or {}).get("warnings"):
         entry["parameter_warnings"] = parameter_warnings
+    if fanout := res_report.get("physical_join_fanout"):
+        entry["physical_join_fanout"] = fanout
     if path_notice:
         entry["pbip_desktop_path"] = path_notice
         warns.append(_PBIP_WARN + path_notice["message"])
@@ -9237,6 +9241,44 @@ def _render_summary_md(report):
     if parameter_warnings:
         lines += ["", "## Parameter limitations", ""]
         lines += [f"- **{name}**: {warning}" for name, warning in parameter_warnings]
+
+    fanout_assets = [
+        (asset["name"], asset["physical_join_fanout"])
+        for asset in report["datasources"] + report["workbooks"]
+        if isinstance(asset.get("physical_join_fanout"), dict)
+        and asset["physical_join_fanout"].get("detected")
+    ]
+    if fanout_assets:
+        lines += [
+            "",
+            "## Physical join fanout notice (UAT reconciliation)",
+            "",
+            "The Tableau source(s) below used physical SQL join trees rather than logical "
+            "Relationships. Power BI rebuilds each table at its true native grain in a star "
+            "schema, eliminating row-duplication (fanout) across 1:many sibling tables. Bare "
+            "`SUM`/`AVG` measures may therefore report lower, un-duplicated totals in Power BI "
+            "than in Tableau while `COUNTD` measures match identically — confirm expected totals "
+            "against the raw fact tables during UAT.",
+            "",
+        ]
+        for name, info in fanout_assets:
+            islands = info.get("by_datasource") or []
+            if len(islands) > 1:
+                parts_desc = "; ".join(
+                    f"`{isl.get('datasource') or 'default'}` ({isl.get('join_count', 0)} "
+                    f"{'/'.join(isl.get('join_types') or ['join'])} join(s) across "
+                    f"{len(isl.get('tables') or [])} tables)"
+                    for isl in islands
+                )
+                lines.append(f"- **{name}**: {info.get('join_count', 0)} physical joins — {parts_desc}")
+            else:
+                jtypes = "/".join((islands[0].get("join_types") if islands else None) or ["join"])
+                tables_list = ", ".join(f"`{t}`" for t in (info.get("tables") or [])[:8])
+                extra = f" (+{len(info.get('tables') or []) - 8} more)" if len(info.get("tables") or []) > 8 else ""
+                lines.append(
+                    f"- **{name}**: {info.get('join_count', 0)} physical {jtypes} join(s) across "
+                    f"{len(info.get('tables') or [])} tables ({tables_list}{extra})"
+                )
 
     lines += [
         "",

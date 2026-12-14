@@ -190,10 +190,15 @@ def test_migrate_excel_full_data_and_date_table():
     orders = parts["definition/tables/Orders.tmdl"]
     assert "Excel.Workbook(File.Contents(" in orders
     assert "let Source = null in Source" not in orders
-    # the date column drove an additive calendar with an active relationship
+    # the date column drove an additive calendar with an active relationship; because Order Date
+    # carries Tableau `<local-type>datetime</local-type>`, Import mode emits a hidden midnight-
+    # truncated date key column (`Order_Date (Date Key)`) so non-midnight timestamps match
+    # Date[Date] (00:00:00) while preserving HH:MM:SS on the visible `Order_Date` column.
     assert "definition/tables/Date.tmdl" in parts
+    assert "column 'Order_Date (Date Key)' = IF(ISBLANK('Orders'[Order_Date]), BLANK(), DATE(YEAR('Orders'[Order_Date]), MONTH('Orders'[Order_Date]), DAY('Orders'[Order_Date])))" in orders
+    assert "\tisHidden\n" in orders
     rels = parts["definition/relationships.tmdl"]
-    assert "fromColumn: Orders.Order_Date" in rels
+    assert "fromColumn: Orders.'Order_Date (Date Key)'" in rels
     assert "toColumn: Date.Date" in rels
     # Plain exact dateTime join -- no joinOnDateBehavior. The Date table is a calculated CALENDARAUTO
     # table and Power BI Desktop drops a datePartOnly relationship that involves a calculated table.

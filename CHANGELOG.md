@@ -12,6 +12,26 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.439.0` -> `2.440.0`): hidden midnight-truncated date join keys for Import `datetime` columns + proactive Physical Join Fanout UAT disclosure.**
+  Preserved Tableau's `<local-type>datetime</local-type>` vs `date` distinction (`has_time`) in
+  `connection_to_m._columns_by_parent` and added `assemble_model.date_key_columns` so **Import**
+  fact timestamp columns joined to a calculated `Date` dimension emit a hidden midnight-truncated
+  calculated key column (`<col> (Date Key)` = `IF(ISBLANK(c), BLANK(), DATE(YEAR(c), MONTH(c),
+  DAY(c)))`, `isHidden`) and point the relationship's `fromColumn` there — eliminating silent
+  VertiPaq `BLANK` join misses on non-midnight timestamps (verified live on Salesforce Nonprofit
+  Case Management `Case[CreatedDate]` → `'Date (Intake)'[Year]`: 2,046/2,046 rows matched across
+  2017–2020, 0 BLANKs) while keeping the visible `dateTime` column intact with full `HH:MM:SS`
+  precision (compatible with Tableau timestamp formulas and `fabric-tableau-gateway`), keeping pure
+  `date` columns and DirectQuery models untouched, keeping `CALENDAR(...)` bounds on physical
+  columns (zero circular dependency), and teaching `fidelity_oracle._parse_tmdl_relationships` to
+  strip `(Date Key)` when crediting active date axes. Also added additive `physical_join_fanout`
+  metadata (`connection_to_m.py`, `assemble_model.py`, `migrate_estate.py`) and a **Physical join
+  fanout notice (UAT reconciliation)** section in `summary.md` whenever a Tableau datasource uses
+  physical SQL join trees rather than logical Relationships so UAT reviewers expect un-duplicated
+  star-schema `SUM`/`AVG` totals vs Tableau's join-multiplied figures.
+
 ### Added
 
 - **`tableau-migration` (skill `2.438.0` -> `2.439.0`): first-class Starburst / Trino / Presto connector support via Power BI's built-in `StarburstPresto.Contents`.**

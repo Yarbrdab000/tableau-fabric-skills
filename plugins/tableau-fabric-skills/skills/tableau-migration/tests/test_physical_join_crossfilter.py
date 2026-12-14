@@ -106,3 +106,34 @@ def test_a_model_with_no_physical_joins_is_untouched():
     rels = [_rel("Fact", "DimA"), _rel("Fact", "DimB")]
     out, warnings = M._guard_bidirectional_ambiguity(rels)
     assert out == rels and not warnings
+
+
+def test_physical_join_fanout_disclosed_in_report_and_summary_md(tmp_path):
+    """A physical LEFT JOIN tree surfaces additive `physical_join_fanout` in report.json and summary.md,
+    while a single-table datasource emits neither (byte-identical)."""
+    import json
+    import migrate_estate as E
+    from test_connection_to_m import PHYSICAL_JOIN_KEYS, LIVE_SQLSERVER
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    (in_dir / "JoinDS.tds").write_text(PHYSICAL_JOIN_KEYS, encoding="utf-8")
+    (in_dir / "SingleDS.tds").write_text(LIVE_SQLSERVER, encoding="utf-8")
+
+    rep = E.migrate_estate(E.LocalFilesSource(str(in_dir)), str(out_dir))
+    by_name = {d["name"]: d for d in rep["datasources"]}
+
+    fanout = by_name["JoinDS"].get("physical_join_fanout")
+    assert fanout and fanout["detected"] is True
+    assert fanout["join_count"] == 2
+    assert set(fanout["tables"]) == {"Customer", "Manager", "Orders"}
+    assert "star schema" in fanout["note"] and "COUNTD" in fanout["note"]
+    # Negative control: single-table source with no physical joins omits the key
+    assert "physical_join_fanout" not in by_name["SingleDS"]
+
+    md = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "## Physical join fanout notice (UAT reconciliation)" in md
+    assert "**JoinDS**" in md
+    assert "**SingleDS**" not in md.split("## Physical join fanout notice", 1)[1].split("## Audit", 1)[0]
+

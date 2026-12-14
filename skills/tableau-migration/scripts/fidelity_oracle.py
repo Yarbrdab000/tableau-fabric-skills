@@ -3291,7 +3291,11 @@ def _parse_tmdl_relationships(definition_dir):
             cur["date_behavior"] = val or None
         elif key == "fromcolumn":
             t, c = _split_tmdl_colref(val)
-            cur["from_table"], cur["from_col"], cur["from_norm"] = t, c, (_norm(c) if c else None)
+            # Strip our synthetic hidden midnight-truncated date-key suffix (``<col> (Date Key)``)
+            # when computing ``from_norm`` so ``_date_implied_sources`` still credits an active
+            # calendar join over a datetime fact column back to Tableau's source date field.
+            base_c = re.sub(r"\s*\(Date Key(?:\s+\d+)?\)$", "", c, flags=re.IGNORECASE) if c else c
+            cur["from_table"], cur["from_col"], cur["from_norm"] = t, c, (_norm(base_c) if base_c else None)
         elif key == "tocolumn":
             t, c = _split_tmdl_colref(val)
             cur["to_table"], cur["to_col"] = t, c

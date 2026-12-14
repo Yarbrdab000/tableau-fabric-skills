@@ -989,7 +989,8 @@ def _columns_by_parent(datasource, root=None):
         parent = _strip_brackets((_txt("parent-name") or "").strip()) or None
         remote = (_txt("remote-name") or "").strip() or None
         local = (_txt("local-name") or "").strip() or None
-        tmdl_type = tableau_type_to_tmdl(_txt("local-type"))
+        local_type_raw = (_txt("local-type") or "").strip().lower()
+        tmdl_type = tableau_type_to_tmdl(local_type_raw)
         if not parent or not remote or tmdl_type is None:
             continue
         model_name = clean_col(remote)
@@ -999,6 +1000,12 @@ def _columns_by_parent(datasource, root=None):
             "tmdl_type": tmdl_type,
             "local_name": _strip_brackets(local) if local else remote,
         }
+        if local_type_raw == "datetime":
+            # Preserve Tableau's date-vs-datetime distinction (both map to TMDL ``dateTime``).
+            # Used on Import models to emit a hidden midnight-truncated date join key so
+            # non-midnight timestamps match ``Date[Date]`` (00:00:00) without losing HH:MM:SS on
+            # the visible column.
+            col["has_time"] = True
         # Physical column position, when Tableau records it. Used to reconcile a Tableau alias
         # (remote-name) back to the real Excel/CSV header at the same position when the two diverge
         # (see reconcile_flatfile_headers) -- a deterministic anchor, not a guess.
@@ -1027,7 +1034,7 @@ def _columns_by_parent(datasource, root=None):
         # for phantom-drop / header-remap; twin collapse simply no longer depends on a readable header.
         prior = seen.get((parent, model_name))
         if prior is not None:
-            for k in ("ordinal", "format_string", "data_category"):
+            for k in ("ordinal", "format_string", "data_category", "has_time"):
                 if k not in prior and k in col:
                     prior[k] = col[k]
             continue
@@ -2781,7 +2788,23 @@ def parse_tds(xml_text, select=None):
     # de-duplicating against the object-graph relationships in either orientation (a datasource
     # normally uses one representation or the other, but guard against overlap).
     join_relationships, join_rel_warnings = _extract_join_relationships(datasource, relations)
+    physical_joins = []
     if join_relationships:
+        _join_types = sorted({
+            (el.get("join") or "join").strip().lower()
+            for el in _findall_local(datasource, "relation")
+            if (el.get("type") or "").strip().lower() == "join"
+        })
+        physical_joins.append({
+            "datasource": (datasource.get("caption") or datasource.get("formatted-name")
+                           or datasource.get("name") or ""),
+            "join_count": len(join_relationships),
+            "join_types": _join_types or ["join"],
+            "tables": sorted({
+                t for r in join_relationships
+                for t in (r.get("from_table"), r.get("to_table")) if t
+            }),
+        })
         _rel_seen = set()
         for r in relationships:
             _rel_seen.add((r["from_table"].lower(), r["from_col"].lower(),
@@ -2860,6 +2883,7 @@ def parse_tds(xml_text, select=None):
         "hidden_prune": hidden_prune,
         "logical_fields": _logical_fields(datasource),
         "unsupported_reasons": unsupported,
+        **({"physical_joins": physical_joins} if physical_joins else {}),
         **odbc_facts,
     }
 
@@ -3037,6 +3061,7 @@ def combine_descriptors(descriptors, *, captions=None):
         "relations": [], "relationships": [], "relationship_warnings": [],
         "logical_fields": [], "connections": {}, "unsupported_reasons": [],
     })
+    combined_physical_joins = []
 
     def _display(rel):
         return rel.get("name") or rel.get("item") or "Table"
@@ -3120,6 +3145,15 @@ def combine_descriptors(descriptors, *, captions=None):
         combined["unsupported_reasons"].extend(
             ("%s: %s" % (caption, r) if caption and not str(r).startswith("%s: " % caption) else r)
             for r in (desc.get("unsupported_reasons", []) or []))
+        for pj in desc.get("physical_joins", []) or []:
+            combined_physical_joins.append({
+                "datasource": caption,
+                "join_count": int(pj.get("join_count") or 0),
+                "join_types": list(pj.get("join_types") or ["join"]),
+                "tables": sorted({
+                    rename.get(t, t) for t in (pj.get("tables") or []) if t
+                }),
+            })
         for cid, facts in (desc.get("connections") or {}).items():
             combined["connections"].setdefault(cid, facts)
     # This descriptor spans every datasource's upstreams, so it IS a multi-named-connection source:
@@ -3143,6 +3177,8 @@ def combine_descriptors(descriptors, *, captions=None):
             "columns_emitted": sum(int(p.get("columns_emitted") or 0) for p in prunes),
             "columns_pruned_hidden": sum(int(p.get("columns_pruned_hidden") or 0) for p in prunes),
         }
+    if combined_physical_joins:
+        combined["physical_joins"] = combined_physical_joins
     return combined
 
 

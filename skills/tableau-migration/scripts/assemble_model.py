@@ -4193,6 +4193,145 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
     return {k: "\n".join(v) for k, v in blocks.items()}, mapping
 
 
+def date_key_column_name(col_name, existing_names=()):
+    """Deterministic, collision-free name for a hidden midnight-truncated Date join key column."""
+    taken = {str(n).casefold() for n in (existing_names or ()) if n}
+    base = f"{col_name} (Date Key)"
+    if base.casefold() not in taken:
+        return base
+    n = 2
+    while f"{col_name} (Date Key {n})".casefold() in taken:
+        n += 1
+    return f"{col_name} (Date Key {n})"
+
+
+def date_key_columns(tables, date_rels, date_report=None, *, mode="import"):
+    """Emit hidden midnight-truncated date join key columns for Import ``datetime`` fact dates.
+
+    Tableau's ``<local-type>datetime</local-type>`` columns (e.g. Salesforce ``Case[CreatedDate]``
+    with values like ``2020-12-05 01:52:36``) map to TMDL ``dateTime``, the same type as
+    ``Date[Date]`` (midnight ``00:00:00``). Because ``datePartOnly`` relationships involving a
+    calculated ``Date`` table are silently dropped by Power BI Desktop on open, a direct exact
+    join on a timestamp column sends every non-midnight row into ``Date[Year] = BLANK``.
+
+    On **Import** models, this adds a hidden midnight-truncated calculated column
+    (``IF(ISBLANK(c), BLANK(), DATE(YEAR(c), MONTH(c), DAY(c)))``) on the fact table and re-points
+    the ``Date`` relationship's ``from_col`` to it while keeping the visible ``dateTime`` column
+    intact with full ``HH:MM:SS`` precision (preserving Tableau timestamp formulas and live
+    ``fabric-tableau-gateway`` precision). Pure ``<local-type>date</local-type>`` columns are
+    untouched, and **DirectQuery** models skip calculated join keys (per Microsoft Learn guidance;
+    they keep the explicit ``CAST(... AS DATE)`` warning emitted by ``_build_date_dimension``).
+
+    Mutates matching entries in ``date_rels`` (stamping ``source_date_col`` + updating ``from_col``)
+    and ``date_report`` (adding additive ``join_column`` + ``truncated_date_keys``). Returns
+    ``{table_display_name: tmdl_block}`` ready for ``T.enrich_table_tmdl``.
+    """
+    if (mode or "").lower() == "directquery" or not date_rels:
+        return {}
+    # Index physical columns per displayed table so we know which date columns carry time-of-day
+    # (Tableau ``<local-type>datetime</local-type>``) and which names are already occupied.
+    has_time_by_table = {}
+    owned_by_table = {}
+    for rel in tables or []:
+        disp = _table_display(rel)
+        if not disp:
+            continue
+        owned = owned_by_table.setdefault(disp, set())
+        ht = has_time_by_table.setdefault(disp, set())
+        for c in rel.get("columns") or []:
+            mn = (c.get("model_name") or "").strip()
+            if not mn:
+                continue
+            owned.add(mn.casefold())
+            if c.get("tmdl_type") == "dateTime" and c.get("has_time"):
+                ht.add(mn.casefold())
+
+    blocks = {}
+    created = {}   # (disp, col_name) -> key_name
+    truncated = []
+    for rel in date_rels:
+        disp = rel.get("from_table")
+        col_name = rel.get("from_col")
+        if not disp or not col_name:
+            continue
+        if col_name.casefold() not in has_time_by_table.get(disp, ()):
+            continue
+        pair = (disp, col_name)
+        key_name = created.get(pair)
+        if key_name is None:
+            owned = owned_by_table.setdefault(disp, set())
+            key_name = date_key_column_name(col_name, owned)
+            owned.add(key_name.casefold())
+            created[pair] = key_name
+            tref = T._dax_table_ref(disp)
+            col_ref = "%s[%s]" % (tref, col_name.replace("]", "]]"))
+            dax = "IF(ISBLANK(%s), BLANK(), DATE(YEAR(%s), MONTH(%s), DAY(%s)))" % (
+                col_ref, col_ref, col_ref, col_ref)
+            blocks.setdefault(disp, []).append(T.generate_calc_column_tmdl(
+                key_name,
+                "DATETRUNC('day', [%s])" % col_name,
+                dax=dax,
+                tmdl_type="dateTime",
+                is_hidden=True,
+                format_string="Short Date",
+                translated_by="deterministic (date-key truncation)"))
+            truncated.append({"table": disp, "column": col_name, "join_column": key_name})
+        rel["source_date_col"] = col_name
+        rel["from_col"] = key_name
+
+    if truncated and isinstance(date_report, dict):
+        # Record additive join_column onto date_report relationship entries while keeping ``column``
+        # as the logical fact date column so downstream date-axis rebinding stays intact.
+        sections = date_report.get("islands") if date_report.get("per_island") else [date_report]
+        for sec in sections or ():
+            if not isinstance(sec, dict):
+                continue
+            for r in sec.get("relationships") or ():
+                kn = created.get((r.get("table"), r.get("column")))
+                if kn:
+                    r["join_column"] = kn
+        date_report["truncated_date_keys"] = truncated
+
+    return {k: "\n".join(v) for k, v in blocks.items()}
+
+
+def _physical_join_fanout_report(descriptor):
+    """Build an additive UAT disclosure when Tableau defined physical SQL join tree(s).
+
+    Tableau physical ``<relation type='join'>`` trees denormalize joined tables into one flat
+    rowset (duplicating rows across 1:many sibling branches), whereas Power BI relates each table
+    at its native grain in a star schema. Bare ``SUM``/``AVG`` measures therefore report the true,
+    un-duplicated fact total in Power BI rather than Tableau's join-multiplied figure, while
+    ``COUNTD`` matches identically. Returns ``None`` when no physical joins exist.
+    """
+    pjs = (descriptor or {}).get("physical_joins") or []
+    if not pjs:
+        return None
+    total_joins = sum(int(p.get("join_count") or 0) for p in pjs)
+    all_tables = sorted({t for p in pjs for t in (p.get("tables") or []) if t})
+    return {
+        "detected": True,
+        "join_count": total_joins,
+        "tables": all_tables,
+        "by_datasource": [
+            {
+                "datasource": p.get("datasource") or "",
+                "join_count": int(p.get("join_count") or 0),
+                "join_types": list(p.get("join_types") or ["join"]),
+                "tables": list(p.get("tables") or []),
+            }
+            for p in pjs
+        ],
+        "note": (
+            "Tableau defined this datasource with physical join tree(s) rather than logical "
+            "Relationships. Power BI rebuilds each table at its native grain in a star schema, "
+            "eliminating row-duplication (fanout) across 1:many sibling tables: bare SUM/AVG "
+            "measures may report lower, un-duplicated totals than Tableau while COUNTD measures "
+            "match identically. Confirm expected totals against the raw fact tables during UAT."
+        ),
+    }
+
+
 def _build_date_dimensions(tables, emitted_names, relationships, *, mark_as_date=True,
                            mode="import", date_range=None, date_usage=None,
                            date_usage_by_island=None):
@@ -6157,8 +6296,13 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
             # first one built, and any hub left un-excluded manufactures spurious co-occurrence
             # paths that force a false-ambiguity stub in _unique_countd_path.
             date_table_names = [n for n, _ in _date_built]
+            _dk_blocks = date_key_columns(tables, date_rels, date_report, mode=mode)
+            for _disp, _block in _dk_blocks.items():
+                _path = f"definition/tables/{_disp}.tmdl"
+                if _path in parts:
+                    parts[_path] = T.enrich_table_tmdl(parts[_path], calc_columns=_block)
             all_rels = all_rels + date_rels
-            active_date_cols = {(r["from_table"], r["from_col"])
+            active_date_cols = {(r["from_table"], r.get("source_date_col") or r["from_col"])
                                 for r in date_rels if r.get("is_active")}
         else:
             date_name = None
@@ -6738,6 +6882,9 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     hidden_prune = descriptor.get("hidden_prune")
     if hidden_prune:
         report["column_prune"] = hidden_prune
+    fanout = _physical_join_fanout_report(descriptor)
+    if fanout:
+        report["physical_join_fanout"] = fanout
     # Spec 6: surface the base-table -> consolidated-name map the consolidation computed (present
     # only on a combine_descriptors union) so an authoring / second-compiler pass can resolve a
     # field to its exact consolidated table without reverse-engineering the naming rule.

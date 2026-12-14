@@ -530,3 +530,98 @@ def test_iso_date_attribute_calc_binds_and_adds_coverage():
     assert _calc_row(out["report"], "Order Quarter")["date_attribute"] == "Quarter No"
     assert all(_calc_row(out["report"], c)["date_bound"] is True
                for c in ("Order ISO Year", "Order Weekday", "Order Quarter"))
+
+
+# =============================================================================
+# Hidden midnight-truncated Date join keys for Import <local-type>datetime</local-type>.
+# =============================================================================
+IMPORT_MIXED_DATE_AND_DATETIME = """<?xml version='1.0' encoding='utf-8' ?>
+<datasource formatted-name='Cases' inline='true' version='18.1'>
+  <connection class='federated'>
+    <named-connections>
+      <named-connection caption='Cases' name='textscan.1'>
+        <connection class='textscan' directory='Data' filename='Case.csv' />
+      </named-connection>
+    </named-connections>
+    <relation connection='textscan.1' name='Case' table='[Case#csv]' type='table' />
+    <metadata-records>
+      <metadata-record class='column'>
+        <remote-name>CreatedDate</remote-name><local-name>[CreatedDate]</local-name>
+        <parent-name>[Case]</parent-name><local-type>datetime</local-type>
+      </metadata-record>
+      <metadata-record class='column'>
+        <remote-name>DeliveryDate</remote-name><local-name>[DeliveryDate]</local-name>
+        <parent-name>[Case]</parent-name><local-type>date</local-type>
+      </metadata-record>
+      <metadata-record class='column'>
+        <remote-name>Amount</remote-name><local-name>[Amount]</local-name>
+        <parent-name>[Case]</parent-name><local-type>real</local-type>
+      </metadata-record>
+    </metadata-records>
+  </connection>
+</datasource>"""
+
+
+def test_import_datetime_emits_hidden_midnight_date_key_while_pure_date_stays_direct():
+    from openability_gate import check_model_openability
+    import fidelity_oracle as FO
+
+    dim_calcs = [{"name": "Created Year", "formula": "YEAR([CreatedDate])"}]
+    out = migrate_tds_to_semantic_model(
+        IMPORT_MIXED_DATE_AND_DATETIME, model_name="Cases",
+        dim_calcs=dim_calcs, date_usage={"createddate": 4})
+    parts = out["parts"]
+    case_tmdl = parts["definition/tables/Case.tmdl"]
+    rels = parts["definition/relationships.tmdl"]
+    date_tmdl = parts["definition/tables/Date.tmdl"]
+
+    # datetime CreatedDate -> hidden midnight-truncated calc column + relationship to Date.Date
+    assert (
+        "column 'CreatedDate (Date Key)' = "
+        "IF(ISBLANK('Case'[CreatedDate]), BLANK(), "
+        "DATE(YEAR('Case'[CreatedDate]), MONTH('Case'[CreatedDate]), DAY('Case'[CreatedDate])))"
+    ) in case_tmdl
+    assert "fromColumn: Case.'CreatedDate (Date Key)'" in rels
+    # Visible CreatedDate column stays intact with full HH:MM:SS precision
+    assert "\tcolumn CreatedDate\n\t\tdataType: dateTime" in case_tmdl
+    # Pure <local-type>date</local-type> DeliveryDate stays a direct join with NO extra key column
+    assert "DeliveryDate (Date Key)" not in case_tmdl
+    assert "fromColumn: Case.DeliveryDate" in rels
+    # CALENDAR(...) bounds scan the physical column (never the calc key) -> no circular dependency
+    assert "MIN('Case'[CreatedDate])" in date_tmdl
+    assert "CreatedDate (Date Key)" not in date_tmdl
+    # Active-date attribute routing & report metadata keep the logical column name `CreatedDate`
+    assert "column 'Created Year' = RELATED('Date'[Year])" in case_tmdl
+    dt = out["report"]["date_table"]
+    act = [r for r in dt["relationships"] if r["active"]]
+    assert len(act) == 1 and act[0]["column"] == "CreatedDate"
+    assert act[0]["join_column"] == "CreatedDate (Date Key)"
+    assert dt["truncated_date_keys"] == [
+        {"table": "Case", "column": "CreatedDate", "join_column": "CreatedDate (Date Key)"}
+    ]
+    # Openability gate passes cleanly
+    chk = check_model_openability(parts)
+    assert chk["ok"] is True, chk["issues"]
+    assert chk["checks"]["relationship_columns_exist"] is True
+    # Fidelity oracle normalises `<col> (Date Key)` back to `<col>` so active calendar joins still credit
+    import tempfile, os
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "relationships.tmdl"), "w", encoding="utf-8") as fh:
+            fh.write(rels)
+        parsed = FO._parse_tmdl_relationships(td)
+        active_parsed = [r for r in parsed if r["active"]]
+        assert len(active_parsed) == 1
+        assert active_parsed[0]["from_col"] == "CreatedDate (Date Key)"
+        assert active_parsed[0]["from_norm"] == "createddate"
+
+
+def test_directquery_datetime_skips_calculated_date_key_and_keeps_source_warning():
+    # Per Microsoft Learn DirectQuery guidance ("Avoid joins on calculated expression columns"),
+    # DirectQuery keeps direct exact dateTime joins + its explicit CAST(... AS DATE) warning.
+    out = migrate_tds_to_semantic_model(DATES_SQLSERVER, model_name="Sales")
+    orders = out["parts"]["definition/tables/Orders.tmdl"]
+    assert "(Date Key)" not in orders
+    assert "fromColumn: Orders.Order_Date" in out["parts"]["definition/relationships.tmdl"]
+    assert "truncated_date_keys" not in out["report"]["date_table"]
+    assert any("CAST(... AS DATE)" in w for w in out["report"]["date_table"]["warnings"])
+
