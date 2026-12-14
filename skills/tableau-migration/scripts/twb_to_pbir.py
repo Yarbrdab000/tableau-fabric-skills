@@ -2942,6 +2942,76 @@ def _filter_member_literals(group):
     return out
 
 
+_TOPN_ORDER_EXPR_RE = re.compile(
+    r"^\s*(SUM|AVG|MIN|MAX|COUNT|COUNTD)\s*\(\s*\[([^\]]+)\]\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+_TOPN_AGG_CANON = {
+    "SUM": "Sum", "AVG": "Avg", "MIN": "Min", "MAX": "Max",
+    "COUNT": "Count", "COUNTD": "CountD",
+}
+
+
+def _parse_filter_top_n(filt, ds_default, base_cols, instances, index, ds_caption,
+                        worksheet, warnings, internal_fields=None):
+    """Parse a Tableau Top-N / Bottom-N categorical filter:
+    ``<groupfilter function='end' count='10' end='top'><groupfilter function='order' expression='MAX([Expected Amount])'>``.
+    Returns ``{"direction": "Top"|"Bottom", "count": int, "order_agg": str, "order_field": dict}``
+    or ``None`` if absent / unresolvable."""
+    for gf in _findall_local(filt, "groupfilter"):
+        if (gf.get("function") or "").lower() != "end":
+            continue
+        end = (gf.get("end") or "").strip().lower()
+        if end not in ("top", "bottom"):
+            continue
+        try:
+            count = int(gf.get("count") or 0)
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        order_gf = next(
+            (c for c in _children_local(gf, "groupfilter")
+             if (c.get("function") or "").lower() == "order" and c.get("expression")),
+            None,
+        )
+        if order_gf is None:
+            continue
+        m = _TOPN_ORDER_EXPR_RE.match(order_gf.get("expression") or "")
+        if not m:
+            continue
+        agg_canon = _TOPN_AGG_CANON.get(m.group(1).upper())
+        col_name = m.group(2).strip()
+        if not agg_canon or not col_name:
+            continue
+        _agg_tok_prefix = {
+            "Sum": "sum", "Avg": "avg", "Min": "min", "Max": "max",
+            "Count": "cnt", "CountD": "ctd",
+        }.get(agg_canon, "sum")
+        # Try exact instance token (e.g. max:Expected Amount:qk) first, then bare column name so
+        # _resolve_field finds it via base_cols without emitting a bogus "could not resolve" warning.
+        order_f = None
+        for _cand in (f"{_agg_tok_prefix}:{col_name}:qk", f"sum:{col_name}:qk", col_name):
+            _tmp_w = []
+            _hit = _resolve_field(
+                ds_default, _cand, base_cols, instances, index,
+                ds_caption, worksheet, _tmp_w, warn_special=False,
+                internal_fields=internal_fields, for_filter=True)
+            if _hit is not None and _hit.get("entity") and _hit.get("property") and not _hit.get("is_calc"):
+                order_f = _hit
+                break
+        if order_f is None:
+            continue
+        return {
+            "direction": "Top" if end == "top" else "Bottom",
+            "count": count,
+            "order_agg": agg_canon,
+            "order_field": order_f,
+        }
+    return None
+
+
 def _parse_filter_selection(filt):
     """Extract a categorical filter's applied member selection.
 
@@ -3345,6 +3415,12 @@ def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
         # filter never fabricates a control.
         f["filter_token"] = (ds, fid)
         f["selection"] = _parse_filter_selection(filt) if cls == "categorical" else None
+        f["top_n"] = (
+            _parse_filter_top_n(
+                filt, ds or ds_default, base_cols, instances, index, ds_caption,
+                worksheet, warnings, internal_fields=internal_fields)
+            if cls == "categorical" else None
+        )
         f["range"] = _parse_filter_range(filt) if cls == "quantitative" else None
         # A title/text zone can embed this field as a live token (``<[ds].[field]>``), which Tableau
         # renders as the field's value IN THIS VIEW. That is knowable exactly when the sheet pins it:
@@ -3956,6 +4032,51 @@ def _parse_hidden_axes(table, dims_rows, dims_cols, meas_rows, meas_cols):
     return hidden
 
 
+def _parse_hidden_display_fields(table):
+    """Return normalized field keys explicitly hidden via ``<format attr='display' value='false'>``
+    (without axis ``scope='rows'/'cols'``), e.g. a hidden ``Opportunity ID`` header on a Top-N table."""
+    out = set()
+    if table is None:
+        return out
+    style = _first(table, "style")
+    if style is None:
+        return out
+    for rule in _children_local(style, "style-rule"):
+        for fmt in _children_local(rule, "format"):
+            if (fmt.get("attr") or "").lower() != "display":
+                continue
+            if (fmt.get("value") or "").strip().lower() != "false":
+                continue
+            if fmt.get("scope") in ("rows", "cols"):
+                continue
+            fld = fmt.get("field")
+            if fld:
+                out.update(_field_ref_keys_from_text(fld))
+    return out
+
+
+def _parse_quick_filter_titles(table):
+    """Return ``{(ds, instance): custom_title}`` from ``<style-rule element='quick-filter'>``
+    ``<format attr='title' field='...' value='...'/>`` declarations."""
+    out = {}
+    if table is None:
+        return out
+    style = _first(table, "style")
+    if style is None:
+        return out
+    for rule in _children_local(style, "style-rule"):
+        if (rule.get("element") or "").lower() != "quick-filter":
+            continue
+        for fmt in _children_local(rule, "format"):
+            if (fmt.get("attr") or "").lower() != "title":
+                continue
+            val = (fmt.get("value") or "").strip()
+            tok = _split_token_attr(fmt.get("field"))
+            if val and tok[1] is not None:
+                out[tok] = val
+    return out
+
+
 def _members_drawn_as_labels(table, dims_rows, dims_cols):
     """True when a pane's ``<customized-label>`` prints one of the axis DIMENSIONS as a mark label.
 
@@ -4324,6 +4445,8 @@ def _parse_title_style(ws, static_only=False):
     # made only of them is not TEXT -- but it declares no font either, and counting it as a text run
     # made ``_uniform`` see a partial declaration and defer every property the real runs agreed on.
     text_runs = [r for r in runs if _run_visible_text(r)]
+    if not text_runs and not static_only:
+        text_runs = [r for r in runs if (r.text or "").replace("\u00c6", "").strip()]
     if static_only:
         text_runs = [r for r in text_runs
                      if not _TITLE_FULL_REF_RE.match((r.text or "").strip())]
@@ -6681,6 +6804,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     filter_hdr_style = _resolve_element_font(_tbl_style, "quick-filter-title")
     filter_itm_style = _resolve_element_font(_tbl_style, "quick-filter")
     filter_plate_fill = _resolve_element_fill(_tbl_style, "quick-filter")
+    quick_filter_titles = _parse_quick_filter_titles(table)
+    hidden_display_fields = _parse_hidden_display_fields(table)
     # Grid (matrix/table) header / body / total faces + plates from the same cascade -- resolves to
     # the documented 9pt when silent, matching Tableau's compact grid instead of Power BI's larger
     # default. Only consumed for the matrix/table family at emit time (_grid_font_objects).
@@ -6821,6 +6946,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "filter_hdr_style": filter_hdr_style,
         "filter_itm_style": filter_itm_style,
         "filter_plate_fill": filter_plate_fill,
+        "quick_filter_titles": quick_filter_titles,
+        "hidden_display_fields": hidden_display_fields,
         "grid_styles": grid_styles,
         "canvas_fill": canvas_fill,
         # The worksheet's own basemap token (#128). Captured HERE, at parse time, because the
@@ -8345,6 +8472,8 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                     "dynamic title resolved to its current parameter display value "
                     f"({resolved!r}); a live re-selection at view time is not reproduced"))
         else:
+            if (w.get("title_style") or {}).get("font_color"):
+                w["banner_font_color"] = w["title_style"]["font_color"]
             w["title"] = None
             w["title_style"] = None
             warnings.append(_warn(
@@ -9111,17 +9240,34 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
             state["Values"] = {"projections": _role_projections(
                 val, model_table, field_map, used_refs)}
     elif vt in (VT_COLUMN, VT_BAR):
-        cat = drop_calc_axis(_dedupe(categories(rows) + categories(cols)))
+        col_cats = drop_calc_axis(_dedupe(categories(cols)))
+        row_cats = drop_calc_axis(_dedupe(categories(rows)))
         val = _dedupe(values(rows) + values(cols))
-        series = [color] if (_model_bound_category(color, field_map)) else []
-        if series and any(f not in series for f in cat):
-            cat = [f for f in cat if f not in series]
-        elif series and cat:
-            # Color encodes the SOLE category dimension (e.g. horizontal bars of Stage colored by
-            # Stage). Moving it into Series empties Category, which fails _query_state_complete and
-            # silently drops the entire visual. Keep it on Category and clear Series; per-member
-            # palette fills still apply directly to Category via _data_point_colors.
-            series = []
+        # Tableau column-chart trellis: continuous/date x-axis on Columns + discrete paning
+        # dimension(s) alongside the Y measure on Rows (e.g. Breakdown by Stage | by Day).
+        # Map the paning dimension to Power BI's native Small Multiples well ("Rows") just like
+        # VT_LINE / VT_AREA, instead of collapsing into a single stacked bar.
+        small = []
+        if (vt == VT_COLUMN and col_cats and row_cats and values(rows)
+                and any((c.get("datatype") in _DATE_TYPES or ws.get("continuous_axis"))
+                        for c in col_cats)):
+            cat = col_cats
+            small = [f for f in row_cats if f not in cat]
+            series = [color] if (_model_bound_category(color, field_map)) else []
+            # Never duplicate the Small Multiples paning field in Series: Power BI rejects
+            # projecting the same column into both Rows and Series ("Error fetching data").
+            series = [f for f in series if f not in cat and f not in small]
+        else:
+            cat = drop_calc_axis(_dedupe(categories(rows) + categories(cols)))
+            series = [color] if (_model_bound_category(color, field_map)) else []
+            if series and any(f not in series for f in cat):
+                cat = [f for f in cat if f not in series]
+            elif series and cat:
+                # Color encodes the SOLE category dimension (e.g. horizontal bars of Stage colored by
+                # Stage). Moving it into Series empties Category, which fails _query_state_complete and
+                # silently drops the entire visual. Keep it on Category and clear Series; per-member
+                # palette fills still apply directly to Category via _data_point_colors.
+                series = []
         # Several date PARTS of one date on the bar/column axis fold onto the calendar's scalar
         # grain column; a Power BI Category role holding both renders them as a COLLAPSED drill
         # hierarchy that sums across the lower level (#191). Declines on every other shape.
@@ -9140,6 +9286,9 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
         if series:
             state["Series"] = {"projections": _role_projections(
                 series, model_table, field_map, used_refs)}
+        if small:
+            state["Rows"] = {"projections": _role_projections(
+                small, model_table, field_map, used_refs)}
     elif vt in (VT_LINE, VT_AREA):
         # A line/area chart's x-axis is the continuous shelf: Tableau puts the date/continuous
         # dimension on Columns. A discrete dimension on the OTHER shelf (Rows) panes the line
@@ -9223,8 +9372,13 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
             state["Values"] = {"projections": _role_projections(
                 vals, model_table, field_map, used_refs)}
     elif vt == VT_TABLE:
-        ordered = drop_calc_axis(_dedupe(
-            categories(rows) + categories(cols))) + _dedupe(
+        tbl_cats = drop_calc_axis(_dedupe(categories(rows) + categories(cols)))
+        hidden_disp = ws.get("hidden_display_fields") or set()
+        if len(tbl_cats) >= 2 and hidden_disp:
+            visible_cats = [f for f in tbl_cats if not (_field_ref_keys(f) & hidden_disp)]
+            if visible_cats:
+                tbl_cats = visible_cats
+        ordered = tbl_cats + _dedupe(
             values(rows) + values(cols)
             + ([label] if label and label["kind"] == "value" else []))
         if not ordered:
@@ -10439,7 +10593,31 @@ def _sort_definition(ws, state, model_table, field_map):
         return None
     expr, qref, nref = _field_expression(sort["field"], model_table, field_map)
     if not _bind_sort_field(state, expr, qref, nref, ws.get("visual_type")):
-        return None
+        # On visuals without a Tooltips well (e.g. tableEx), Tableau's <computed-sort> may sort
+        # by MAX(col) while Values projects SUM(col) on the same column (identical at 1-row grain).
+        # Match that already-projected aggregation on the same (Entity, Property) so the sort holds.
+        col_inner = (expr.get("Aggregation") or {}).get("Expression", {}).get("Column") or expr.get("Column")
+        matched = None
+        if isinstance(col_inner, dict):
+            target_pair = (
+                ((col_inner.get("Expression") or {}).get("SourceRef") or {}).get("Entity"),
+                col_inner.get("Property"),
+            )
+            if all(target_pair):
+                for p in _state_projections(state):
+                    pf = p.get("field") or {}
+                    pcol = (pf.get("Aggregation") or {}).get("Expression", {}).get("Column") or pf.get("Column")
+                    if isinstance(pcol, dict):
+                        ppair = (
+                            ((pcol.get("Expression") or {}).get("SourceRef") or {}).get("Entity"),
+                            pcol.get("Property"),
+                        )
+                        if ppair == target_pair:
+                            matched = pf
+                            break
+        if matched is None:
+            return None
+        expr = matched
     return {"sort": [{"field": expr, "direction": sort["direction"]}],
             "isDefaultSort": False}
 
@@ -11683,7 +11861,7 @@ def _apply_one_formula_table_calc(ws, state, usage, value_key, model_table, fiel
 # meant a three-series green line/area rebuilt in a single flat colour (or Power BI's default blue),
 # which is the most visible per-visual colour defect there is. Tables / matrices are still excluded:
 # they carry the backColor heat scale instead.
-_DATAPOINT_COLOR_TYPES = (VT_COLUMN, VT_BAR, VT_PIE, VT_DONUT, VT_LINE, VT_AREA, VT_COMBO)
+_DATAPOINT_COLOR_TYPES = (VT_COLUMN, VT_BAR, VT_PIE, VT_DONUT, VT_LINE, VT_AREA, VT_COMBO, VT_TREEMAP)
 
 
 def _mark_transparency_pct(table):
@@ -11858,6 +12036,63 @@ def _with_constant_mark_color(ws, pbir_vtype, data_point_objects, extra_objects)
     return objs.get("dataPoint"), extra_objects
 
 
+def _table_categorical_cell_fill(ws, state, model_table, field_map):
+    """Categorical highlight-table cell fill (e.g. Top 10 Opportunities Square mark coloured by Stage).
+
+    Emits official PBIR ``values.backColor`` ``Conditional.Cases[]`` targeting each numeric value
+    column's ``metadata`` queryRef via ``Aggregation(Function: 3 [Min], color_col)`` == member -> hex.
+    Returns ``(value_objects, fact)`` or ``(None, None)``.
+    """
+    if ws.get("visual_type") not in (VT_TABLE, VT_MATRIX):
+        return None, None
+    mc = ws.get("mark_colors")
+    color = (ws.get("encodings") or {}).get("color")
+    if not (mc and mc.get("members") and color and color.get("kind") == "category"):
+        return None, None
+    col_expr, _, _ = _field_expression(color, model_table, field_map)
+    if not (isinstance(col_expr, dict) and "Column" in col_expr):
+        return None, None
+    val_projs = (state.get("Values") or {}).get("projections") or []
+    num_qrefs = [
+        p.get("queryRef") for p in val_projs
+        if p.get("queryRef") and ("Aggregation" in (p.get("field") or {}) or "Measure" in (p.get("field") or {}))
+    ]
+    if not num_qrefs:
+        return None, None
+    left_agg = {"Aggregation": {"Expression": col_expr, "Function": 3}}
+    cases = []
+    for m in mc["members"]:
+        cases.append({
+            "Condition": {"Comparison": {
+                "ComparisonKind": 0,
+                "Left": left_agg,
+                "Right": {"Literal": {"Value": _scope_member_literal(m["value"], color)}},
+            }},
+            "Value": {"Literal": {"Value": _semantic_string_literal(m["color"])}},
+        })
+    if not cases:
+        return None, None
+    entries = []
+    for qref in num_qrefs:
+        entries.append({
+            "properties": {
+                "backColor": {"solid": {"color": {"expr": {
+                    "Conditional": {
+                        "Cases": cases,
+                        "DefaultValue": {"Literal": {"Value": "'#FFFFFF'"}},
+                    }
+                }}}},
+            },
+            "selector": {
+                "data": [{"dataViewWildcard": {"matchingOption": 1}}],
+                "metadata": qref,
+            },
+        })
+    fact = {"kind": "categorical_palette", "field_token": mc["field_token"],
+            "members": mc["members"], "status": "emitted"}
+    return entries, fact
+
+
 def _data_point_colors(ws, state, vtype, model_table, field_map, warnings):
     """Explicit categorical mark-colour palette (member -> hex) -> (data_point_objects, fact).
 
@@ -11904,6 +12139,38 @@ def _data_point_colors(ws, state, vtype, model_table, field_map, warnings):
         fact["status"] = "deferred"
         fact["reason"] = reason
         return None, fact
+
+    # When the coloured dimension is projected ONLY in ``Rows`` (Small Multiples) rather than
+    # Category/Series, Power BI's per-member ``scopeId`` selector targets Category/Series and does
+    # not tint small-multiple bars; emit a rule-based ``Conditional.Cases`` fill over
+    # ``Aggregation(Min, left)`` (no selector, per PBIR conditional-formatting rules) instead.
+    in_cat_or_series = any(
+        p["field"] == left
+        for role_name in ("Category", "Series", "Group")
+        for p in (state.get(role_name) or {}).get("projections", [])
+    )
+    if not in_cat_or_series and any(
+        p["field"] == left for p in (state.get("Rows") or {}).get("projections", [])
+    ):
+        left_agg = {"Aggregation": {"Expression": left, "Function": 3}}
+        cases = [{
+            "Condition": {"Comparison": {
+                "ComparisonKind": 0,
+                "Left": left_agg,
+                "Right": {"Literal": {"Value": _scope_member_literal(m["value"], color)}},
+            }},
+            "Value": {"Literal": {"Value": _semantic_string_literal(m["color"])}},
+        } for m in mc["members"]]
+        fact["status"] = "emitted"
+        return [{
+            "properties": {"fill": {"solid": {"color": {"expr": {
+                "Conditional": {
+                    "Cases": cases,
+                    "DefaultValue": {"Literal": {"Value": "'#118DFF'"}},
+                }
+            }}}}},
+            "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}]},
+        }], fact
 
     data_point_objects = []
     for m in mc["members"]:
@@ -13170,8 +13437,8 @@ def _card_label_objects(ws, vtype, *, hide_category=False, multi_kpi_count=1):
                               position={"expr": {"Literal": {"Value": "'belowValue'"}}})
         value_props["horizontalAlignment"] = center
         if multi_kpi_count >= 2:
-            # Hero-sized callouts in ONE horizontal row with crisp 10pt grey labels underneath so
-            # KPI tiles remain bold and legible under FitToPage without clipping or scrollbars.
+            # Hero-sized callouts in ONE horizontal row; Measure Names column-header strips
+            # place labels above values (matching Tableau's header-above-number layout).
             value_props["fontSize"] = {"expr": {"Literal": {
                 "Value": "20D" if multi_kpi_count >= 3 else "22D"}}}
             category_props["show"] = _bool_literal(True)
@@ -13179,6 +13446,8 @@ def _card_label_objects(ws, vtype, *, hide_category=False, multi_kpi_count=1):
             category_props.setdefault("fontColor", {"solid": {"color": {"expr": {
                 "Literal": {"Value": "'#666666'"}}}}})
             category_props["textWrap"] = _bool_literal(True)
+            if ws.get("uses_measure_values"):
+                category_props["position"] = {"expr": {"Literal": {"Value": "'aboveValue'"}}}
         return {"label": _card_instance(category_props), "value": _card_instance(value_props)}
     out = {}
     if category_props:
@@ -14891,6 +15160,67 @@ def _applied_filter_config_for(ws, surfaced_keys, model_table, field_map, warnin
     has_live_manifest = bool(live_set)
     containers, seen = [], set()
     for i, f in enumerate(ws.get("filters") or []):
+        # Tableau Top-N / Bottom-N categorical filter (e.g. Top 10 Opportunity ID by MAX(Expected Amount)).
+        # Emitted as an official visual-level PBIR ``TopN`` subquery filter using an Aggregation
+        # expression in OrderBy (never a Measure reference, which crashes SemanticQueryRewriter).
+        top_n = f.get("top_n")
+        if isinstance(top_n, dict) and top_n.get("order_field") and top_n.get("count"):
+            t_ent, t_prop, t_bind = _apply_override(f, model_table, field_map)
+            o_ent, o_prop, o_bind = _apply_override(top_n["order_field"], model_table, field_map)
+            o_fn = _AGG_FUNC.get(top_n.get("order_agg"))
+            if (t_bind == "column" and o_bind in ("column", "aggregation") and t_ent and t_prop
+                    and o_ent and o_prop and o_fn is not None):
+                sub_from = [{"Name": "t", "Entity": t_ent, "Type": 0}]
+                o_alias = "t"
+                if o_ent != t_ent:
+                    sub_from.append({"Name": "o", "Entity": o_ent, "Type": 0})
+                    o_alias = "o"
+                containers.append({
+                    "name": _sanitize(f"wsfilter-{ws.get('name')}-{i}-topn-{t_prop}"),
+                    "field": {"Column": {"Expression": {"SourceRef": {"Entity": t_ent}}, "Property": t_prop}},
+                    "type": "TopN",
+                    "filter": {
+                        "Version": 2,
+                        "From": [
+                            {
+                                "Name": "subquery",
+                                "Expression": {"Subquery": {"Query": {
+                                    "Version": 2,
+                                    "From": sub_from,
+                                    "Select": [{
+                                        "Column": {"Expression": {"SourceRef": {"Source": "t"}}, "Property": t_prop},
+                                        "Name": "field",
+                                    }],
+                                    "OrderBy": [{
+                                        "Direction": 2 if top_n.get("direction") != "Bottom" else 1,
+                                        "Expression": {"Aggregation": {
+                                            "Expression": {"Column": {
+                                                "Expression": {"SourceRef": {"Source": o_alias}},
+                                                "Property": o_prop,
+                                            }},
+                                            "Function": o_fn,
+                                        }},
+                                    }],
+                                    "Top": int(top_n["count"]),
+                                }}},
+                                "Type": 2,
+                            },
+                            {"Name": _FILTER_SOURCE_ALIAS, "Entity": t_ent, "Type": 0},
+                        ],
+                        "Where": [{
+                            "Condition": {"In": {
+                                "Expressions": [{"Column": {
+                                    "Expression": {"SourceRef": {"Source": _FILTER_SOURCE_ALIAS}},
+                                    "Property": t_prop,
+                                }}],
+                                "Table": {"SourceRef": {"Source": "subquery"}},
+                            }}
+                        }],
+                    },
+                    "howCreated": "User",
+                })
+                seen.add((t_ent, t_prop))
+                continue
         if not (f.get("selection") or f.get("range")):
             continue
         entity, prop, binding = _apply_override(f, model_table, field_map)
@@ -15427,7 +15757,8 @@ def _slicer_json(name, field, position, model_table, field_map, *, mode=None, wa
         hdr_style=(field.get("_slicer_hdr") if isinstance(field, dict) else None) or _default_pt,
         itm_style=(field.get("_slicer_itm") if isinstance(field, dict) else None) or _default_pt,
         plate_fill=(field.get("_slicer_plate") if isinstance(field, dict) else None),
-        header_text=(field.get("caption") if isinstance(field, dict) else None))
+        header_text=((field.get("_slicer_title") or field.get("caption"))
+                     if isinstance(field, dict) else None))
     # Stamp the open-on selection AFTER formatting so neither clobbers the other's ``objects``.
     if pre:
         out["visual"].setdefault("objects", {}).setdefault("general", []).append(pre)
@@ -17274,8 +17605,16 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         _mo = port_band_member_projections(state, _mstate, _mo)
                         value_objects = list(value_objects or []) + list(_mo)
                         cf_fact = cf_fact or _mf
-            data_point_objects, mc_fact = _data_point_colors(
-                ws, state, ws["visual_type"], model_table, field_map, warnings)
+            _tbl_cat_objs, _tbl_cat_fact = (
+                _table_categorical_cell_fill(ws, state, model_table, field_map)
+                if not value_objects else (None, None)
+            )
+            if _tbl_cat_objs:
+                value_objects = _tbl_cat_objs
+                data_point_objects, mc_fact = None, _tbl_cat_fact
+            else:
+                data_point_objects, mc_fact = _data_point_colors(
+                    ws, state, ws["visual_type"], model_table, field_map, warnings)
             if ws.get("strip_dot_plot"):
                 # A 1D strip dot plot uses a constant baseline measure on Color; skip continuous
                 # gradient fills so Power BI paints solid brand dots without a bogus 1.00-1.00 ramp.
@@ -17310,9 +17649,30 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         _vp["bold"] = _bool_literal(True)
                         _vp["textWrap"] = _bool_literal(True)
             else:
+                # Single-value string banner card with title hidden (e.g. Show Manager -> "All teams"):
+                # hide the redundant category label below the text and apply Tableau's authored title color.
+                _single_str_banner = (
+                    vtype == _SINGLE_VALUE_CARD and _card_n == 1
+                    and not zone.get("show_title", True)
+                    and not ws.get("card_label_title")
+                    and any((f.get("datatype") or "").lower() == "string"
+                            for f in (ws.get("encodings", {}).get("label_fields") or [])
+                            if isinstance(f, dict))
+                )
+                _card_ws_for_lbl = ws
+                if _single_str_banner:
+                    _ts_col = (ws.get("title_style") or {}).get("font_color") or ws.get("banner_font_color")
+                    _cc_copy = dict(ws.get("card_label_colors") or {})
+                    if _ts_col and "value_color" not in _cc_copy:
+                        _cc_copy["value_color"] = _ts_col
+                    _cc_copy.setdefault("value_size", "20D")
+                    _card_ws_for_lbl = dict(ws, card_label_colors=_cc_copy)
                 card_label_objects = _card_label_objects(
-                    ws, vtype,
-                    hide_category=bool(ws.get("card_label_title") and vtype == _SINGLE_VALUE_CARD and _card_n == 1),
+                    _card_ws_for_lbl, vtype,
+                    hide_category=bool(
+                        (ws.get("card_label_title") and vtype == _SINGLE_VALUE_CARD and _card_n == 1)
+                        or _single_str_banner
+                    ),
                     multi_kpi_count=_card_n)
             label_objects, dl_fact = _data_labels(ws, ws["visual_type"], warnings)
             if label_objects is None and ws.get("lipstick_overlap"):
@@ -17437,6 +17797,32 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                         _dash_axis_hidden.append("valueAxis")
                     if "categoryAxis" not in _dash_axis_titles:
                         _dash_axis_titles["categoryAxis"] = {"text": None, "hide": True}
+            if ((state.get("Rows") or {}).get("projections")
+                    and vtype in ("clusteredColumnChart", "stackedColumnChart",
+                                  "clusteredBarChart", "stackedBarChart", "lineChart", "areaChart")):
+                # Tableau Rows paning dimension -> vertical 1-column stack of small multiples.
+                # Power BI ignores rowCount/columnCount unless layoutType is explicitly 'custom'.
+                _sm_obj = {
+                    "smallMultiplesLayout": [{"properties": {
+                        "layoutType": {"expr": {"Literal": {"Value": "'custom'"}}},
+                        "columnCount": {"expr": {"Literal": {"Value": "1L"}}},
+                        "rowCount": {"expr": {"Literal": {"Value": "6L"}}},
+                        "gridPadding": {"expr": {"Literal": {"Value": "2D"}}},
+                        "gridLineType": {"expr": {"Literal": {"Value": "'innerHorizontal'"}}},
+                    }}],
+                    "subheader": [{"properties": {
+                        "fontSize": {"expr": {"Literal": {"Value": "8D"}}},
+                        "textAlign": {"expr": {"Literal": {"Value": "'left'"}}},
+                    }}],
+                }
+                if "valueAxis" not in _dash_axis_titles:
+                    _dash_axis_titles["valueAxis"] = {"text": None, "hide": True}
+                _dash_extra = _merge_extra_objects(_dash_extra, _sm_obj)
+                # Hide redundant per-chart legend when Series duplicates the Small Multiples paning field.
+                _sm_refs = {p.get("queryRef") for p in (state.get("Rows") or {}).get("projections") or []}
+                _ser_refs = {p.get("queryRef") for p in (state.get("Series") or {}).get("projections") or []}
+                if _ser_refs and _ser_refs <= _sm_refs:
+                    legend_objects = [{"properties": {"show": _bool_literal(False)}}]
             _hero_kpi_refs = (
                 _build_hero_kpi_refs(ws, state, model_table, field_map)
                 if (vtype == _SINGLE_VALUE_CARD and not _vertical_kpi) else None
@@ -17948,8 +18334,19 @@ def _layout_slicers(entries, *, ctrl_h=SLICER_CTRL_H, pad_x=SLICER_PAD_X,
     for row in rows:
         top = min(e["y"] for e in row) + shift
         zone_h = max(e["h"] for e in row)
+        has_date_between = any(
+            isinstance(e.get("f"), dict)
+            and e["f"].get("filter_kind") == "date_range"
+            and not e["f"].get("preselect_object")
+            for e in row
+        )
         if solved:
-            box = zone_h
+            # _slicer_json enforces 95px on Between date-range slicers so the calendar boxes and
+            # slider never clip; reflect that floor here so sibling slicers beneath in the same
+            # column shift down instead of being overlapped by the grown date slicer.
+            box = max(zone_h, 95.0) if has_date_between else zone_h
+        elif has_date_between:
+            box = max(zone_h, 95.0)
         elif any(e.get("mode") == "Dropdown" for e in row):
             box = max(zone_h, SLICER_DROPDOWN_MIN_H)
         else:
@@ -18055,11 +18452,18 @@ def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_z
     # resolved through ``tech filters``, whose only rule is ``font-size 6`` -- so 55 of 57 captions
     # rebuilt as unreadable 6pt grey with no plate.
     ws_style = {}
+    ws_qf_titles = {}
+    any_qf_titles = {}
     for _ws in ws_list:
         _nm = _ws.get("name")
         if _nm:
             ws_style[_nm] = (_ws.get("filter_hdr_style"), _ws.get("filter_itm_style"),
                              _ws.get("filter_plate_fill"))
+            _qft = _ws.get("quick_filter_titles") or {}
+            if _qft:
+                ws_qf_titles[_nm] = _qft
+                for _tk, _tv in _qft.items():
+                    any_qf_titles.setdefault(_tk, _tv)
     seen = set()
     entries = []
     for i, fz in enumerate(filter_zones):
@@ -18081,16 +18485,23 @@ def _emit_dashboard_slicers(ws_list, page_name, model_table, field_map, filter_z
             continue
         seen.add(key)
         _own = ws_style.get(fz.get("owner"))
-        if _own and any(_own):
-            # Copy so two cards on different sheets can wear different faces for the same field.
-            _hdr, _itm, _plate = _own
+        _custom_hdr = (ws_qf_titles.get(fz.get("owner")) or {}).get(tok) or any_qf_titles.get(tok)
+        if (_own and any(_own)) or _custom_hdr:
+            # Copy so two cards on different sheets can wear different faces/titles for the same field.
             f = dict(f)
-            if _hdr:
-                f["_slicer_hdr"] = _hdr
-            if _itm:
-                f["_slicer_itm"] = _itm
-            if _plate:
-                f["_slicer_plate"] = _plate
+            if _own and any(_own):
+                _hdr, _itm, _plate = _own
+                if _hdr:
+                    f["_slicer_hdr"] = _hdr
+                if _itm:
+                    f["_slicer_itm"] = _itm
+                if _plate:
+                    f["_slicer_plate"] = _plate
+            if _custom_hdr:
+                # Preserve f["caption"] intact so _apply_override / _field_expression still resolve
+                # the original Tableau field caption (e.g. "Name (User)" -> Manager.Name) rather than
+                # colliding with the display title ("Manager").
+                f["_slicer_title"] = _custom_hdr
         x, y, w, h = _scale_zone(fz, ref_w, ref_h)
         entries.append({"x": x, "y": y, "w": w, "h": h,
                         "mode": _tableau_filter_mode_to_pbi(fz.get("mode")),

@@ -12,6 +12,26 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.441.0` -> `2.442.0`): Open Pipeline visual & query parity — PBIR `TopN` visual filter, hidden table headers & highlight-table cell colors, `treemap` categorical palettes, `clusteredColumnChart` Small Multiples, custom quick-filter titles, non-overlapping date slicers, and KPI/banner card polish.**
+  Added `_parse_filter_top_n` and visual-level PBIR `TopN` subquery filter emission in
+  `twb_to_pbir.py`, `_parse_hidden_display_fields` to omit Tableau `attr="display" value="false"`
+  identity headers (e.g. Salesforce `Opportunity ID`) from `tableEx` when visible row dimensions
+  remain, same-column aggregation sort matching in `_sort_definition` (sorting `Sum(ExpectedRevenue)`
+  descending when `<computed-sort>` uses `Max`), and `_table_categorical_cell_fill` (rules-based
+  `values.backColor` `Conditional.Cases` for Tableau Square-mark highlight tables). Enabled
+  per-member `dataPoint` palette fills on `VT_TREEMAP`, added `VT_COLUMN` Small Multiples (`Rows`
+  well + `smallMultiplesLayout` `layoutType='custom'` 1-column stack + per-panel wildcard
+  `Conditional` fills + suppressed repeated Y-axis title, avoiding invalid `Rows`+`Series`
+  duplication), applied `<style-rule element="quick-filter"><format attr="title">` custom slicer
+  captions without clobbering field binding (`_slicer_title`), shifted sibling slicers beneath
+  95px Between date-range slicers to eliminate overlap, hid redundant category labels on
+  `show-title="false"` string banner cards, placed labels above values on `Measure Names` KPI
+  strips, and scoped `workbook_calc_usage.extract_calc_outer_aggs` to `<worksheet>` blocks so
+  stale `<datasource><style>` buckets never mask unambiguous aggregations. Live-verified in Power BI
+  Desktop `2.161.602.0` on `Salesforce_Open_Pipeline_en-us.twbx`.
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.440.0` -> `2.441.0`): bare `{FIXED}` outer shelf aggregation, bar/column sole-category color recovery, legacy `zone_tree` ordering, and dashboard `<Sheet Name>` resolution.**

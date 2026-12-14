@@ -566,11 +566,18 @@ def extract_calc_outer_aggs(xml_text: str) -> Dict[str, str]:
     with no aggregated calc pills (byte-identical downstream).
     """
     seen: Dict[str, set] = {}
-    for m in _CALC_AGG_TOKEN_RE.finditer(xml_text or ""):
-        agg = _TABLEAU_AGG_CANON.get(m.group(1))
-        if not agg:
-            continue
-        seen.setdefault(m.group(2).strip().lower(), set()).add(agg)
+    # Prefer scanning only <worksheet> blocks when present so unused <datasource><style><map>
+    # <bucket> color-encoding entries (which frequently carry stale sum:/avg: tokens) never
+    # falsely mark a single-aggregation calc as ambiguous. Fall back to the full string for
+    # minimal test snippets that omit <worksheet>.
+    scan_chunks = re.findall(r"<worksheet\b[^>]*>.*?</worksheet>", xml_text or "", re.DOTALL)
+    haystacks = scan_chunks if scan_chunks else [xml_text or ""]
+    for chunk in haystacks:
+        for m in _CALC_AGG_TOKEN_RE.finditer(chunk):
+            agg = _TABLEAU_AGG_CANON.get(m.group(1))
+            if not agg:
+                continue
+            seen.setdefault(m.group(2).strip().lower(), set()).add(agg)
     return {cid: next(iter(aggs)) for cid, aggs in seen.items() if len(aggs) == 1}
 
 
