@@ -12214,6 +12214,24 @@ def test_v2444_title_zone_shape_backdrop_action_button_fold_cap_null_palette_and
     assert white_card["objects"]["value"][0]["properties"]["fontSize"]["expr"]["Literal"]["Value"] == "18D"
 
 
+def test_v2445_year_month_pair_rebinds_to_month_trunc_companion():
+    from twb_to_pbir import month_trunc_fields, _rebind_month_trunc_fields
+    yr = {"entity": "Opportunities", "property": "Opportunity Close Date", "caption": "Opportunity Close Date",
+          "binding": "column", "derivation": "Year", "date_rebound": False, "datasource": "ds"}
+    mn = dict(yr, derivation="Month")
+    ir = {"worksheets": [{"name": "Trend", "rows": [], "cols": [yr, mn]}]}
+    specs = month_trunc_fields(ir)
+    assert len(specs) == 1 and specs[0]["property"] == "Opportunity Close Date"
+    rebound = _rebind_month_trunc_fields(
+        [yr, mn], None, None,
+        {"Opportunities": {"opportunity close date": "Opportunity Close Date (Month)"}},
+    )
+    assert len(rebound) == 1
+    assert rebound[0]["property"] == "Opportunity Close Date (Month)"
+    assert rebound[0]["derivation"] is None
+
+
+
 
 
 

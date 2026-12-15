@@ -107,6 +107,22 @@ def _format_string(tmdl_type, summarize):
 # its type-derived floor -- the format is additive and never regresses.
 _DEFAULT_FORMAT_PREFIXES = ("c", "n", "p", "*")
 _UPPER_LCID_PERCENT_RE = re.compile(r"^C\d+%$")
+_PBI_SCALED_SUFFIX_RE = re.compile(r'([#0],+(?:\.[#0]+)?)([A-Za-z]+)(?![A-Za-z"])')
+
+
+def normalize_pbi_format_string(fmt):
+    """Quote unquoted alphabetic scaling suffixes immediately following trailing-comma numeric
+    scaling (e.g. ``#,##0,K`` -> ``#,##0,"K"``).
+
+    Verified live in Power BI Desktop ``2.161.602.0``: Power BI's JavaScript visual formatter
+    ignores trailing-comma 1,000x scaling when followed by an unquoted suffix letter, silently
+    displaying unscaled numbers 1,000x too large (e.g. ``77,079`` -> ``$ 77,079K`` = $77M instead
+    of ``$ 77K``, and ``5,148,107`` -> ``5,148,107K`` = $5.1B instead of ``5,148K``). Quoting the
+    suffix makes BOTH VertiPaq ``FORMAT()`` and Power BI Desktop visuals scale accurately.
+    """
+    if not fmt or "," not in fmt:
+        return fmt
+    return _PBI_SCALED_SUFFIX_RE.sub(r'\1"\2"', fmt)
 
 def tableau_default_format_to_pbi(code):
     """Decode a Tableau ``<column @default-format>`` code to a Power BI ``formatString``.
@@ -222,7 +238,7 @@ def generate_column_tmdl(col_name, tmdl_type, summarize, is_hidden, format_strin
     lines = [f"\tcolumn {q(col_name)}", f"\t\tdataType: {tmdl_type}"]
     if is_hidden:
         lines.append("\t\tisHidden")
-    fmt = format_string or _format_string(tmdl_type, summarize)
+    fmt = normalize_pbi_format_string(format_string) if format_string else _format_string(tmdl_type, summarize)
     if fmt:
         lines.append(f"\t\tformatString: {fmt}")
     lines.append(f"\t\tlineageTag: {uuid.uuid4()}")
@@ -368,7 +384,7 @@ def generate_measure_tmdl(field_name, formula, dax=None, *, suggestion=None,
     expr = dax if dax else "BLANK()"
     out = _tmdl_assignment(f"\n\tmeasure {q(field_name)}", expr)
     if format_string:
-        out += f"\t\tformatString: {format_string}\n"
+        out += f"\t\tformatString: {normalize_pbi_format_string(format_string)}\n"
     out += f"\t\tlineageTag: {uuid.uuid4()}\n"
     out += tmdl_annotation_value("TableauFormula", formula)
     if dax:

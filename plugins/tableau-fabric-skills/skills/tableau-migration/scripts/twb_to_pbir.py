@@ -9058,6 +9058,17 @@ def _tableau_number_format(default_format):
     return pattern or None
 
 
+_PBI_SCALED_SUFFIX_RE = re.compile(r'([#0],+(?:\.[#0]+)?)([A-Za-z]+)(?![A-Za-z"])')
+
+
+def _pbi_safe_number_format(fmt):
+    """Quote unquoted alphabetic scaling suffixes after trailing commas (``#,##0,K`` -> ``#,##0,"K"``)
+    so Power BI Desktop's JS formatter divides by 1,000 instead of rendering 1,000x unscaled values."""
+    if not fmt or "," not in fmt:
+        return fmt
+    return _PBI_SCALED_SUFFIX_RE.sub(r'\1"\2"', fmt)
+
+
 def _role_projections(fields, model_table, field_map, used_refs, pairs_out=None):
     """Fields -> PBIR projections.
 
@@ -9084,7 +9095,7 @@ def _role_projections(fields, model_table, field_map, used_refs, pairs_out=None)
         # format is unambiguous, whereas a date/category axis format is Tableau's own token dialect.
         _fmt = f.get("number_format")
         if _fmt and f.get("kind") == "value" and "format" not in proj:
-            proj["format"] = _fmt
+            proj["format"] = _pbi_safe_number_format(_fmt)
         out.append(proj)
         if pairs_out is not None:
             pairs_out.append((f, proj))
@@ -9339,26 +9350,52 @@ def _unsynthesize_table_aggregations(ws):
                 _use_raw_value(f)
 
 
+def _is_unbound_year_month_pair(fields, idx):
+    """True when ``fields[idx]`` and ``fields[idx + 1]`` are consecutive discrete Year + Month
+    pills over the SAME unbound date column (e.g. ``yr:CloseDate / mn:CloseDate`` on Trend)."""
+    if idx + 1 >= len(fields):
+        return False
+    a, b = fields[idx], fields[idx + 1]
+    if not (isinstance(a, dict) and isinstance(b, dict)):
+        return False
+    if a.get("date_rebound") or b.get("date_rebound"):
+        return False
+    if a.get("binding") != "column" or b.get("binding") != "column":
+        return False
+    if a.get("derivation") != "Year" or b.get("derivation") != "Month":
+        return False
+    ak = ((a.get("entity") or "").lower(), (a.get("property") or a.get("caption") or "").lower())
+    bk = ((b.get("entity") or "").lower(), (b.get("property") or b.get("caption") or "").lower())
+    return bool(ak[1]) and ak == bk
+
+
 def _rebind_month_trunc_fields(fields, model_table, field_map, month_trunc_binding,
                                warnings=None, ws_name=None):
-    """Redirect unbound ``Month-Trunc`` (``tmn:``) axis pills onto the model's materialized
-    ``<col> (Month)`` companion column when present in ``month_trunc_binding``.
+    """Redirect unbound ``Month-Trunc`` (``tmn:``) pills AND consecutive discrete ``(Year, Month)``
+    date pairs (``yr:X / mn:X``) onto the model's materialized ``<col> (Month)`` companion column
+    when present in ``month_trunc_binding``.
 
     Active business dates already rebound to ``Date[Month Start]`` (``date_rebound=True``) and are
-    untouched. When a pill is redirected, any stale ``date part 'Month-Trunc' ... approximated``
-    warning emitted during extraction for that pill is cleared. Fail-closed: if no companion column
-    exists in the shipped model, returns ``fields`` unchanged.
+    untouched. When a pill is redirected, any stale ``date part ... approximated`` warning emitted
+    during extraction for that pill is cleared. Fail-closed: if no companion column exists in the
+    shipped model, returns ``fields`` unchanged.
     """
     if not (fields and month_trunc_binding):
         return fields
     out = []
     changed = False
     rebound_captions = set()
-    for f in fields:
-        if (isinstance(f, dict)
-                and f.get("derivation") == "Month-Trunc"
-                and not f.get("date_rebound")
-                and f.get("binding") == "column"):
+    i = 0
+    while i < len(fields):
+        f = fields[i]
+        is_ym = _is_unbound_year_month_pair(fields, i)
+        is_tmn = (
+            isinstance(f, dict)
+            and f.get("derivation") == "Month-Trunc"
+            and not f.get("date_rebound")
+            and f.get("binding") == "column"
+        )
+        if is_tmn or is_ym:
             ent, prop, _b = _apply_override(f, model_table, field_map)
             mcol = (month_trunc_binding.get(ent) or {}).get((prop or "").lower())
             if mcol:
@@ -9372,8 +9409,10 @@ def _rebind_month_trunc_fields(fields, model_table, field_map, month_trunc_bindi
                 for _c in (f.get("caption"), f.get("property"), prop):
                     if _c:
                         rebound_captions.add(str(_c))
+                i += 2 if is_ym else 1
                 continue
         out.append(f)
+        i += 1
     if changed and warnings is not None and ws_name and rebound_captions:
         warnings.append({"_month_trunc_rebound": (ws_name, frozenset(rebound_captions))})
     return out if changed else fields
@@ -12847,28 +12886,36 @@ def scatter_composite_keys(ir):
 
 
 def month_trunc_fields(ir):
-    """``[{entity, property, datasource}]`` -- inactive/unbound ``Month-Trunc`` (``tmn:``) shelf
-    date pills that need a first-of-month calculated companion column on their own table.
+    """``[{entity, property, caption, datasource}]`` -- inactive/unbound ``Month-Trunc`` (``tmn:``)
+    and discrete ``(Year, Month)`` shelf date pills that need a first-of-month calculated companion
+    column on their own table.
 
     Active business dates bind to ``Date[Month Start]`` (``date_rebound=True``); secondary/inactive
-    date fields keep ``derivation == "Month-Trunc"`` and would otherwise degrade to raw daily grain.
-    Returns ``[]`` when no worksheet has such a pill.
+    date fields keep ``derivation == "Month-Trunc"`` or ``(Year, Month)`` and would otherwise
+    degrade to raw daily grain. Returns ``[]`` when no worksheet has such a pill.
     """
     out, seen = [], set()
     for ws in (ir or {}).get("worksheets") or []:
         for shelf in ("rows", "cols"):
-            for f in (ws.get(shelf) or []):
-                if (isinstance(f, dict)
-                        and f.get("derivation") == "Month-Trunc"
-                        and not f.get("date_rebound")
-                        and f.get("binding") == "column"):
+            sfields = ws.get(shelf) or []
+            for idx, f in enumerate(sfields):
+                is_tmn = (
+                    isinstance(f, dict)
+                    and f.get("derivation") == "Month-Trunc"
+                    and not f.get("date_rebound")
+                    and f.get("binding") == "column"
+                )
+                is_ym = _is_unbound_year_month_pair(sfields, idx)
+                if is_tmn or is_ym:
                     ent = (f.get("entity") or "").strip()
                     prop = (f.get("property") or "").strip()
+                    cap = (f.get("caption") or "").strip()
                     ds = (f.get("datasource") or "").strip()
-                    key = (ds.lower(), ent.lower(), prop.lower())
-                    if prop and key not in seen:
+                    key = (ds.lower(), ent.lower(), (prop or cap).lower())
+                    if (prop or cap) and key not in seen:
                         seen.add(key)
-                        out.append({"entity": ent, "property": prop, "datasource": ds})
+                        out.append({"entity": ent, "property": prop or cap,
+                                    "caption": cap, "datasource": ds})
     return out
 
 

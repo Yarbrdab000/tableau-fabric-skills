@@ -1157,7 +1157,9 @@ def translate_flag_gated_measure(formula, resolver, flag_ref_lookup, *, param_re
 
 
 def _param_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
-                           reserved_names=None, skip_lower=None, resolve_for=None, island_tables=None):
+                           reserved_names=None, skip_lower=None, resolve_for=None, island_tables=None,
+                           column_refs=None, inline_calcs=None, relationships=None,
+                           text_row_exprs_out=None):
     """Recognize a row-level BOOLEAN calc of parameter(s) vs a data column used as a keep-filter.
 
     The peer of :func:`build_date_window_flags` for the *general* parameter-range predicate — e.g.
@@ -1213,6 +1215,38 @@ def _param_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
             (calc or {}).get("formula", ""), (calc or {}).get("datasource"),
             resolve_for, _island_dss, resolve)
 
+    # Collect calc keys (caption/internal_name) whose formulas directly OR transitively reference
+    # `[Parameters]` via `inline_calcs`, so parameter-driven row predicates like
+    # `Pipeline Review - DONE - Cat 1` (`SPLIT([Pipeline Review - DONE - Key], "|", 1)`) qualify.
+    _param_dep_keys = set()
+    _all_ic = dict(inline_calcs or {})
+    for _c in (calcs or []):
+        _f = (_c.get("formula") or "")
+        if "[parameters]" in _f.lower():
+            if _c.get("name"):
+                _param_dep_keys.add(_c["name"].strip().lower())
+            _cid0 = _calc_id_key(_c)
+            if _cid0:
+                _param_dep_keys.add(_cid0)
+    for _ik, _if in _all_ic.items():
+        if "[parameters]" in (_if or "").lower():
+            _param_dep_keys.add(_ik)
+    _dep_changed = True
+    while _dep_changed:
+        _dep_changed = False
+        for _c in (calcs or []):
+            _nm = (_c.get("name") or "").strip().lower()
+            _cid0 = _calc_id_key(_c)
+            if (_nm and _nm in _param_dep_keys) or (_cid0 and _cid0 in _param_dep_keys):
+                continue
+            _refs0 = {r.strip().lower() for r in re.findall(r"\[([^\[\]]+)\]", _c.get("formula") or "")}
+            if _refs0 & _param_dep_keys:
+                if _nm:
+                    _param_dep_keys.add(_nm)
+                if _cid0:
+                    _param_dep_keys.add(_cid0)
+                _dep_changed = True
+
     for calc in calcs or []:
         name = calc.get("name")
         formula = calc.get("formula")
@@ -1221,10 +1255,26 @@ def _param_predicate_flags(calcs, resolve, param_resolver, *, known_tables,
         cid = _calc_id_key(calc)
         if name.lower() in skip_lower or (cid and cid in skip_lower):
             continue
-        if "[parameters]" not in formula.lower():
+        _is_param_dep = (
+            "[parameters]" in formula.lower()
+            or name.strip().lower() in _param_dep_keys
+            or (cid and cid in _param_dep_keys)
+        )
+        if not _is_param_dep:
             continue
         pred, _reason, tables, dtype = translate_tableau_calc_to_column_dax_typed(
-            formula, _rc(calc), known_tables=known_tables, param_resolver=param_resolver)
+            formula, _rc(calc), known_tables=known_tables, param_resolver=param_resolver,
+            column_refs=column_refs, inline_calcs=inline_calcs,
+            relationships=relationships, prefer_related=True)
+        if pred and dtype == "text" and len(tables) == 1 and text_row_exprs_out is not None:
+            raw_cid_t = str(calc.get("internal_name") or "").strip().strip("[]").strip()
+            text_row_exprs_out.append({
+                "name": name,
+                "calc_id": raw_cid_t or name,
+                "table": next(iter(tables)),
+                "expr_dax": pred,
+            })
+            continue
         if not pred or dtype != "bool" or len(tables) != 1:
             continue
         table = next(iter(tables))
@@ -2180,7 +2230,7 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             related_tables=related_tables, conformed_hubs=conformed_hubs,
             nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs,
             nullable_columns=nullable_columns, filter_graph=filter_graph,
-            measure_tables=measure_tables)
+            measure_tables=measure_tables, relationships=relationships)
         if dax is None and related_fixed_lod and calc.get("related_fixed_lod_usage") is not None:
             match = related_fixed_lod(calc)
             if match is not None:
@@ -4152,15 +4202,16 @@ def month_trunc_companion_name(column_name):
     return "%s%s" % ((column_name or "").strip(), MONTH_TRUNC_COLUMN_SUFFIX)
 
 
-def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambiguous_date_cols=None):
+def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambiguous_date_cols=None,
+                        calc_col_refs=None):
     """``({table_display: rendered TMDL}, {(table_display, column): companion_name})``.
 
     Materializes a first-of-month ``DATE(YEAR(...), MONTH(...), 1)`` companion column (formatted
-    ``mmm yyyy``) for each physical ``dateTime`` column used with Tableau's ``Month-Trunc``
-    (``tmn:``) derivation when that column is NOT already unambiguously bound to the island's active
-    ``Date`` dimension. Without this column, inactive/role-playing AND cross-table-ambiguous
-    monthly charts fall back to the raw daily column and render daily hairlines instead of monthly
-    bars/sparklines.
+    ``mmm yyyy``) for each physical OR calculated ``dateTime`` column used with Tableau's
+    ``Month-Trunc`` (``tmn:``) or discrete ``(Year, Month)`` derivation when that column is NOT
+    already unambiguously bound to the island's active ``Date`` dimension. Without this column,
+    inactive/role-playing AND cross-table-ambiguous monthly charts fall back to the raw daily
+    column and render daily hairlines instead of monthly bars/sparklines.
 
     Additive and fail-closed: empty specs -> ``({}, {})``, unambiguous active date columns are
     skipped, and an existing same-named column is never duplicated.
@@ -4174,6 +4225,14 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
             ambig.add((str(item[0] or "").casefold(), str(item[1]).casefold()))
         elif isinstance(item, str) and item:
             ambig.add(("", item.casefold()))
+    calc_dates_by_table = {}
+    for _ck, _cv in (calc_col_refs or {}).items():
+        if (isinstance(_cv, tuple) and len(_cv) == 3
+                and _cv[0] != _INLINE_REF_SENTINEL and _cv[2] == "dateTime"):
+            _ct, _cc, _ = _cv
+            calc_dates_by_table.setdefault(_ct, {}).setdefault(_cc, set()).update(
+                {_cc.casefold(), str(_ck).casefold()}
+            )
     blocks, mapping = {}, {}
     seen = set()
     for spec in month_trunc_specs:
@@ -4181,10 +4240,11 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
             continue
         ent = (spec.get("entity") or spec.get("table") or "").strip()
         prop = (spec.get("property") or spec.get("column") or "").strip()
+        cap_spec = (spec.get("caption") or "").strip()
         ds = (spec.get("datasource") or "").strip()
-        if not prop:
+        if not (prop or cap_spec):
             continue
-        prop_cf = prop.casefold()
+        spec_keys = {k.casefold() for k in (prop, cap_spec) if k}
         for rel in tables:
             disp = _table_display(rel)
             if not disp:
@@ -4198,20 +4258,26 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
                     or (ds and disp.casefold() == f"{ent} ({ds})".casefold())
                     or (item.casefold() == ent_cf and (not ds or not src_ds or src_ds.casefold() == ds.casefold()))
                 )
-                if not table_match:
+                if not table_match and disp not in calc_dates_by_table:
                     continue
             elif ds and src_ds and src_ds.casefold() != ds.casefold():
                 continue
             cols = rel.get("columns") or []
             owned = {(c.get("model_name") or "").casefold() for c in cols}
+            owned |= {cn.casefold() for cn in calc_dates_by_table.get(disp, ())}
+            candidates = []
             for col in cols:
                 if (col.get("tmdl_type") or "") != "dateTime":
                     continue
                 mname = (col.get("model_name") or "").strip()
                 sname = (col.get("source_column") or "").strip()
                 cap = (col.get("caption") or "").strip()
-                if prop_cf not in {mname.casefold(), sname.casefold(), cap.casefold()}:
-                    continue
+                if spec_keys & {mname.casefold(), sname.casefold(), cap.casefold()}:
+                    candidates.append(mname)
+            for cname_calc, ckeys in calc_dates_by_table.get(disp, {}).items():
+                if spec_keys & ckeys:
+                    candidates.append(cname_calc)
+            for mname in candidates:
                 if not mname:
                     continue
                 is_active = (disp.casefold(), mname.casefold()) in active
@@ -6491,7 +6557,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
                                           for rel in tables
                                           for c in (rel.get("columns") or [])
                                           if c.get("tmdl_type") == "dateTime"
-                                          and _table_display(rel)})
+                                          and _table_display(rel)},
+                               field_locator=field_locator)
     param_resolver = vp["param_resolver"] if vp["table_names"] else None
 
     # Parameter-driven positional date-band -> a faithful keep-flag measure (1 keep / BLANK drop)
@@ -6511,11 +6578,29 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         for _k in (_fm.get("source_calc_name"), _fm.get("source_calc_id")):
             if _k:
                 _band_flag_sources.add(_k)
+    _flag_col_refs = _build_column_refs(
+        dim_calcs, _anchoring_rc(lambda c: _raw_scoped_resolver((c or {}).get("datasource")) or resolve),
+        set(table_names), consumed_lower=consumed_lower, relationships=all_rels,
+        seed=synthetic_refs)
+    _flag_inline_calcs = {}
+    for _dc in (dim_calcs or []):
+        _df = (_dc.get("formula") or "").strip()
+        if not _df:
+            continue
+        _dnm = (_dc.get("name") or "").strip().lower()
+        if _dnm:
+            _flag_inline_calcs[_dnm] = _df
+        _dtid = (_dc.get("internal_name") or "").strip().strip("[]").strip().lower()
+        if _dtid and _dtid not in _flag_inline_calcs:
+            _flag_inline_calcs[_dtid] = _df
+    param_text_row_exprs = []
     _pred_flags, _pred_bindings = _param_predicate_flags(
         all_calcs, resolve, param_resolver, known_tables=set(table_names),
         reserved_names=reserved | {(fm.get("measure") or "").lower() for fm in flag_measures},
         skip_lower=_band_flag_sources, resolve_for=_raw_scoped_resolver,
-        island_tables=tables_by_source if descriptor.get("table_map") else None)
+        island_tables=tables_by_source if descriptor.get("table_map") else None,
+        column_refs=_flag_col_refs, inline_calcs=_flag_inline_calcs,
+        relationships=all_rels, text_row_exprs_out=param_text_row_exprs)
     flag_measures.extend(_pred_flags)
     for _tok, _spec in _pred_bindings.items():
         filter_bindings.setdefault(_tok, _spec)
@@ -6753,7 +6838,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         for _mn in (_act_set & _island_inactive_names.get(_ds_cf, set()))
     }
     _month_blocks, _month_map = month_trunc_columns(
-        tables, month_trunc_cols, active_date_cols, ambiguous_date_cols=_ambig_date_cols)
+        tables, month_trunc_cols, active_date_cols, ambiguous_date_cols=_ambig_date_cols,
+        calc_col_refs=calc_col_refs)
     for disp, block in _month_blocks.items():
         path = f"definition/tables/{disp}.tmdl"
         if path in parts:
@@ -6953,6 +7039,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
     }
     if filter_bindings:
         report["filter_bindings"] = filter_bindings
+    if param_text_row_exprs:
+        report["param_text_row_exprs"] = param_text_row_exprs
     if pbuckets["specs"]:
         report["param_buckets"] = pbuckets["specs"]
     # Additive hidden-column prune summary (present ONLY when the source hid columns; a Superstore-

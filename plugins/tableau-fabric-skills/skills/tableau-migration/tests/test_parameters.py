@@ -1202,5 +1202,28 @@ def test_field_locator_resolves_internal_name_tuple_calc_column_homes():
     assert loc("Missing") is None
 
 
+def test_dynamic_source_field_string_list_parameter_emits_distinct_picker():
+    xml = """<workbook><datasources><datasource name='Parameters'>
+      <column caption='pSelectOwner' name='[Owner Param]' datatype='string'
+              param-domain-type='list' source-field='[federated.1].[Calculation_99]'
+              value='&quot;Bellina Catmull&quot;' />
+    </datasource></datasources></workbook>"""
+    params = P.parse_parameters(xml)
+    assert params[0]["source_field"] == "[federated.1].[Calculation_99]"
+    loc = P.field_locator_from_resolver(
+        lambda _c: None,
+        calc_column_homes={"Calculation_99": ("Owned By", "Opportunity Owner")},
+    )
+    res = P.emit_value_parameters(
+        params, calcs=[{"formula": "[Parameters].[Owner Param] = [Opportunity Owner]"}],
+        reserved_names=set(), field_locator=loc,
+    )
+    assert res["table_names"] == ["pSelectOwner"]
+    tmdl = dict(res["parts"])["pSelectOwner.tmdl"]
+    assert "DISTINCT('Owned By'[Opportunity Owner])" in tmdl
+    assert '"Bellina Catmull"' in tmdl
+
+
+
 
 

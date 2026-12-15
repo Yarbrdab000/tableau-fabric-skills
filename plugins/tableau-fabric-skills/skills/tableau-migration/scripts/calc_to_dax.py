@@ -548,12 +548,13 @@ class _Parser:
                  conformed_hubs=None, related_wrap=None, related_m2o=None, tablecalc=None,
                  nullable_measures=(), scalar_measure_refs=None, null_safe_comparisons=False,
                  nullable_columns=(), filter_graph=None, measure_tables=None, column_ref_keys=None,
-                 inline_measure_calcs=None):
+                 inline_measure_calcs=None, relationships=None):
         self.toks = toks
         self.pos = 0
         self.resolver = resolver
         self.column_ref_keys = set(column_ref_keys) if column_ref_keys else set()
         self.related_m2o = set(related_m2o) if related_m2o else set()
+        self.relationships = list(relationships) if relationships else []
         self.inline_measure_calcs = (
             {(k or "").strip().lower(): v for k, v in inline_measure_calcs.items()}
             if inline_measure_calcs else {}
@@ -1648,7 +1649,9 @@ class _Parser:
         if not self._is_kw("IF"):
             raise _CalcError("COUNTD(...) supports only COUNTD(IF cond THEN [field] END)")
         self._next()  # IF
+        cond_start = self.pos
         cond, cond_tables = self._in_row_context(self._or)
+        cond_end = self.pos
         self._expect_bool(cond)
         self._expect_kw("THEN")
         k, v = self._peek()
@@ -1682,7 +1685,77 @@ class _Parser:
         cross = self._countd_if_cross_table(table, col, cond, cond_tables, tables_before)
         if cross is not None:
             return cross
+        # Multi-table condition over a fact home table H + direct active M:1 parent table(s) F
+        # (e.g. ``COUNTD(IF STARTSWITH([Opp.Cat], "Overdue") AND [Account.Type]="Prospects" THEN [Account.Name] END)``):
+        # rewrite foreign condition references as ``RELATED('F'[col])`` inside ``FILTER('H', ...)``,
+        # and push qualifying FK values onto ``F`` via ``TREATAS`` when the counted field lives on ``F``.
+        rel_home = self._countd_if_related_home(table, col, cond_start, cond_end, span, tables_before)
+        if rel_home is not None:
+            return rel_home
         raise _CalcError("COUNTD(IF ...) must reference exactly one table")
+
+    def _countd_if_related_home(self, f_table, f_col, cond_start, cond_end, span, tables_before):
+        """Translate ``COUNTD(IF cond THEN [F.col] END)`` whose condition spans a child fact table H
+        plus direct active ``many_to_one`` parent table(s) using ``RELATED()`` inside ``FILTER('H')``."""
+        if not self.relationships or len(span) < 2:
+            return None
+        hw = find_related_home(span, self.relationships)
+        if hw is None:
+            return None
+        home, wrap = hw
+        # Require EVERY foreign table in `wrap` to be backed by an active many_to_one relationship
+        # from `home` -> `ft` so `RELATED()` is guaranteed valid in VertiPaq row context on `home`.
+        related_wrap = {}
+        related_m2o = set()
+        for ft, (f_pk, h_fk) in wrap.items():
+            is_m2o = any(
+                r.get("from_table") == home and r.get("to_table") == ft
+                and r.get("from_col") == h_fk and r.get("to_col") == f_pk
+                and r.get("cardinality") == "many_to_one"
+                and r.get("is_active", True) is not False
+                for r in self.relationships
+            )
+            if not is_m2o:
+                return None
+            related_wrap[ft] = (f_pk, home, h_fk)
+            related_m2o.add(ft)
+        cond_toks = self.toks[cond_start:cond_end]
+        if not cond_toks:
+            return None
+        sub_tables = set()
+        sub = _Parser(
+            cond_toks, self.resolver, sub_tables, mode="column",
+            param_resolver=self.param_resolver, measure_refs=self.measure_refs,
+            known_tables=self.known_tables, inline_calcs=self.inline_calcs,
+            related_tables=self.related_tables, conformed_hubs=self.conformed_hubs,
+            related_wrap=related_wrap, related_m2o=related_m2o,
+            column_ref_keys=self.column_ref_keys,
+        )
+        try:
+            cnode = sub._or()
+            if sub.pos != len(sub.toks) or cnode[1] != "bool":
+                return None
+        except _CalcError:
+            return None
+        if sub_tables != {home}:
+            return None
+        self.tables_used.clear()
+        self.tables_used.update(tables_before)
+        self.tables_used.add(f_table)
+        h_dax = _dax_table(home)
+        flt = f"FILTER({h_dax}, {cnode[0]})"
+        if f_table == home:
+            return (
+                f"COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK({h_dax}{_dax_col(f_col)}), {flt}), 0)",
+                "number",
+            )
+        f_pk, h_fk = wrap[f_table]
+        f_dax = _dax_table(f_table)
+        return (
+            f"COALESCE(CALCULATE(DISTINCTCOUNTNOBLANK({f_dax}{_dax_col(f_col)}), "
+            f"TREATAS(SUMMARIZE({flt}, {h_dax}{_dax_col(h_fk)}), {f_dax}{_dax_col(f_pk)})), 0)",
+            "number",
+        )
 
     def _direct_relationships(self, c_table, f_table):
         """Return the ``(key_on_C, key_on_F)`` pairs of every DIRECT relationship between C and F.
@@ -3083,7 +3156,8 @@ def find_related_home(tables_used, relationships):
 
 def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measure_refs=None,
                                   known_tables=None, inline_calcs=None, related_tables=None,
-                                  conformed_hubs=None, filter_graph=None, measure_tables=None):
+                                  conformed_hubs=None, filter_graph=None, measure_tables=None,
+                                  relationships=None):
     """Translate a SAFE-subset Tableau calc to DAX. Returns (dax|None, reason, tables_used).
 
     dax is None on any unsupported construct -> caller keeps the inert `= 0` stub.
@@ -3123,7 +3197,7 @@ def translate_tableau_calc_to_dax(formula, resolver, param_resolver=None, measur
         formula, resolver, param_resolver=param_resolver, measure_refs=measure_refs,
         known_tables=known_tables, inline_calcs=inline_calcs, related_tables=related_tables,
         conformed_hubs=conformed_hubs, filter_graph=filter_graph,
-        measure_tables=measure_tables)
+        measure_tables=measure_tables, relationships=relationships)
     return dax, reason, tables_used
 
 
@@ -3131,7 +3205,8 @@ def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, 
                                         known_tables=None, inline_calcs=None, related_tables=None,
                                         conformed_hubs=None, nullable_measures=(),
                                         scalar_measure_refs=None, nullable_columns=(),
-                                        filter_graph=None, measure_tables=None):
+                                        filter_graph=None, measure_tables=None,
+                                        relationships=None):
     """Like ``translate_tableau_calc_to_dax`` but also returns the result dtype as a 4th item.
 
     Returns ``(dax|None, reason, tables_used, dtype|None)``. The extra ``dtype`` ("number" /
@@ -3153,14 +3228,14 @@ def translate_tableau_calc_to_dax_typed(formula, resolver, param_resolver=None, 
         related_tables=related_tables, conformed_hubs=conformed_hubs,
         nullable_measures=nullable_measures, scalar_measure_refs=scalar_measure_refs,
         nullable_columns=nullable_columns, filter_graph=filter_graph,
-        measure_tables=measure_tables)
+        measure_tables=measure_tables, relationships=relationships)
 
 
 def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=None,
                             known_tables=None, inline_calcs=None, related_tables=None,
                             conformed_hubs=None, nullable_measures=(),
                             scalar_measure_refs=None, nullable_columns=(),
-                            filter_graph=None, measure_tables=None):
+                            filter_graph=None, measure_tables=None, relationships=None):
     """Measure-mode parse + the shared post-parse guards, over an ALREADY-tokenized formula.
 
     Lifted verbatim out of ``translate_tableau_calc_to_dax_typed`` (which now delegates here, so
@@ -3180,7 +3255,7 @@ def _translate_measure_toks(toks, resolver, param_resolver=None, measure_refs=No
             conformed_hubs=conformed_hubs, nullable_measures=nullable_measures,
             scalar_measure_refs=scalar_measure_refs,
             nullable_columns=nullable_columns, filter_graph=filter_graph,
-            measure_tables=measure_tables)
+            measure_tables=measure_tables, relationships=relationships)
         dax, dtype = parser.parse()
         # Single-table only for multiplicity-sensitive aggregations (SUM/AVG/COUNT/COUNTD/LOD).
         # Pure idempotent MIN/MAX measures spanning >1 table are allowed strictly when every pair

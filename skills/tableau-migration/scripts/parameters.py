@@ -155,6 +155,9 @@ def parse_parameters(xml):
             "members": members,
             "aliases": aliases,
         }
+        src_field = (col.get("source-field") or "").strip()
+        if src_field:
+            entry["source_field"] = src_field
         if ann_refs and (_param_keys(entry) & ann_refs):
             entry["referenced_in_annotations"] = True
         out.append(entry)
@@ -764,7 +767,7 @@ def _string_picker_labels(param):
 
 
 def _emit_one_value_param(param, table_name, column_name, measure_name, date_domain=None,
-                          string_labels=None, date_classification=None):
+                          string_labels=None, date_classification=None, source_col_target=None):
     """Build one scalar picker; the optional last item names its report control contract.
     ``picker_column`` is the table column a slicer should bind to (the friendly Label column for an
     aliased list, else the value column)."""
@@ -805,6 +808,20 @@ def _emit_one_value_param(param, table_name, column_name, measure_name, date_dom
     if datatype == "string":
         members = param.get("members") or []
         if not members:
+            if (param.get("domain") == "list" and source_col_target
+                    and isinstance(source_col_target, tuple) and len(source_col_target) == 2):
+                # Dynamic Tableau list parameter populated from a model column (`source-field`):
+                # materialize a disconnected DISTINCT() picker table backed by that column so
+                # parameter-driven flags & slicers stay live without freezing a static list.
+                stbl, scol = source_col_target
+                sref = f"'{stbl.replace(chr(39), chr(39)*2)}'[{scol.replace(']', ']]')}]"
+                source = f'SELECTCOLUMNS(FILTER(DISTINCT({sref}), NOT ISBLANK({sref})), "Value", {sref})'
+                default_literal = _dax_string(_unescape_member(param.get("default")))
+                tmdl = _value_table_tmdl(
+                    table_name, display_col=column_name, source_col="Value", tmdl_type="string",
+                    fmt=None, source_expr=source, measure_name=measure_name,
+                    default_literal=default_literal, measure_fmt=None)
+                return tmdl, dtype, [], column_name, None
             raise ValueError("free-form text cannot drive a DAX scalar; no fixed text choices")
         label_col = column_name + " Label" if string_labels else None
         label_schema = ', "Label", STRING' if label_col else ""
@@ -1449,7 +1466,28 @@ def _uniquify_reserved(name, reserved_lower, *, prefer_suffix=None):
     return final
 
 
-def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None):
+def _resolve_dynamic_source_field(source_field, field_locator):
+    """Resolve a Tableau parameter ``source-field`` (e.g. ``[federated...].[Calculation_123]``)
+    through ``field_locator`` to ``(table, col)`` or ``None``."""
+    if not (source_field and field_locator):
+        return None
+    parts = re.findall(r"\[([^\[\]]+)\]", str(source_field))
+    if not parts:
+        return None
+    raw = parts[-1].strip()
+    cands = [raw]
+    if ":" in raw:
+        segs = raw.split(":")
+        if len(segs) >= 2 and segs[1].strip():
+            cands.append(segs[1].strip())
+    for c in cands:
+        hit = field_locator(c)
+        if hit and not hit[2] and hit[0] and hit[1]:
+            return (hit[0], hit[1])
+    return None
+
+
+def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None, field_locator=None):
     """Emit a disconnected what-if table + value measure for every scalar parameter that any
     ``calcs`` formula references via ``[Parameters].[X]``.
 
@@ -1492,10 +1530,16 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None)
                        if datatype in ("date", "datetime") else None)
         date_cls = (classify_date_parameter(p, calcs, date_domain=date_domain)
                     if datatype in ("date", "datetime") else None)
+        src_target = (
+            _resolve_dynamic_source_field(p.get("source_field"), field_locator)
+            if (datatype == "string" and p.get("domain") == "list" and not (p.get("members") or []))
+            else None
+        )
         try:
             tmdl, _dtype, warn, picker_column, input_style = _emit_one_value_param(
                 p, table_name, column_name, measure_name, date_domain=date_domain,
-                string_labels=string_labels, date_classification=date_cls)
+                string_labels=string_labels, date_classification=date_cls,
+                source_col_target=src_target)
         except (ValueError, InvalidOperation) as exc:
             reserved.discard(measure_name.lower())
             reserved.discard(table_name.lower())

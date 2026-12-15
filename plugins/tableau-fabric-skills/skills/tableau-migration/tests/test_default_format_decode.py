@@ -82,3 +82,14 @@ def test_decode_never_raises_on_odd_input():
     # the decoder must be total over str input (callers pass raw attribute values)
     for code in ["", " ", "c", "%", "()", "c;;;", "*", "C%", "C1033%%"]:
         decode(code)  # must not raise
+
+
+def test_normalize_pbi_format_string_quotes_scaled_suffixes():
+    from tmdl_generate import normalize_pbi_format_string, generate_measure_tmdl
+    assert normalize_pbi_format_string('#,##0,K;-#,##0,K') == '#,##0,"K";-#,##0,"K"'
+    assert normalize_pbi_format_string('"$ "#,##0,K;("$ "#,##0,K)') == '"$ "#,##0,"K";("$ "#,##0,"K")'
+    assert normalize_pbi_format_string('#,##0,"K"') == '#,##0,"K"'
+    assert normalize_pbi_format_string("0.0%") == "0.0%"
+    m_tmdl = generate_measure_tmdl("Sales Velocity", "SUM([X])", "SUM('T'[X])", format_string='"$ "#,##0,K')
+    assert 'formatString: "$ "#,##0,"K"' in m_tmdl
+

@@ -3251,6 +3251,33 @@ def test_v2444_column_fixed_lod_expands_pure_measure_formula():
     assert d_bad is None
 
 
+def test_v2445_countd_if_related_home_m2o_condition_and_parent_count():
+    fields = {
+        "Cat": ("Opportunities", "ReviewCat", "string"),
+        "ClientType": ("Account", "ClientType", "string"),
+        "AccountName": ("Account", "Name", "string"),
+    }
+    rels = [{"from_table": "Opportunities", "from_col": "AccountId",
+             "to_table": "Account", "to_col": "Id", "cardinality": "many_to_one"}]
+    dax, reason, tables = translate_tableau_calc_to_dax(
+        'COUNTD(IF STARTSWITH([Cat], "Overdue") AND [ClientType] = "Prospects" THEN [AccountName] END)',
+        fields.get, known_tables={"Opportunities", "Account"},
+        related_tables=build_table_adjacency(rels), relationships=rels)
+    assert reason == "ok"
+    assert tables == {"Account"}
+    assert "RELATED('Account'[ClientType])" in dax
+    assert "TREATAS(SUMMARIZE(FILTER('Opportunities'" in dax
+    assert "DISTINCTCOUNTNOBLANK('Account'[Name])" in dax
+    # Non-M:1 relationship must stay fail-closed.
+    rels_m2m = [{**rels[0], "cardinality": "many_to_many"}]
+    d_bad, r_bad, _ = translate_tableau_calc_to_dax(
+        'COUNTD(IF STARTSWITH([Cat], "Overdue") AND [ClientType] = "Prospects" THEN [AccountName] END)',
+        fields.get, known_tables={"Opportunities", "Account"},
+        related_tables=build_table_adjacency(rels_m2m), relationships=rels_m2m)
+    assert d_bad is None and "exactly one table" in r_bad
+
+
+
 
 
 

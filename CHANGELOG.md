@@ -14,6 +14,33 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.444.0` -> `2.445.0`): Global data-integrity hardening — Power BI scaled-format suffix quoting (`#,##0,"K"`), M:1 `RELATED()` inside `COUNTD(IF ...)`, role-playing `(Year, Month)` & calculated-date monthly companions, dynamic `source-field` string list parameters, and parameter/text row-predicate visual filter wrapping.**
+  Added `tmdl_generate.normalize_pbi_format_string` (and `twb_to_pbir._pbi_safe_number_format`) to
+  quote unquoted alphabetic scaling suffixes after trailing scaling commas (e.g. `#,##0,K` ->
+  `#,##0,"K"`, `"$ "#,##0,K` -> `"$ "#,##0,"K"`), fixing a live-verified Power BI Desktop JS
+  formatter bug that ignored unquoted `,K` scaling and rendered numbers 1,000x too large
+  (`$ 77,079K` -> `$ 77K`, `5,148,107K` -> `5,148K`, scatter axis `5,000,000K` -> `5,000K`).
+  In `calc_to_dax.py` + `assemble_model.py`, added `_countd_if_related_home` to resolve multi-table
+  `COUNTD(IF ...)` conditions spanning a child fact table and direct active `many_to_one` parent(s)
+  via `RELATED()` + `TREATAS`, unlocking all 6 previously stubbed `Performance Review` account-count
+  measures (`17/0`, `41/1`, `0/0` exact match to Tableau). Extended `month_trunc_fields`,
+  `_rebind_month_trunc_fields`, and `month_trunc_columns` to cover consecutive discrete `(Year, Month)`
+  date pairs and calculated `dateTime` columns (materializing `Opportunities[Opportunity Close Date (Month)]`
+  so `Trend` and `Opportunity Owner` aggregate at exact month grain — `$12.4M` / `289 opps` in Apr 2022
+  instead of daily `$4.5M` spikes). Captured `source-field` on `parameters.parse_parameters` and
+  emitted `DISTINCT()`-backed disconnected pickers for dynamic string list parameters
+  (`pSelectOpportunityOwner` defaulting to `"Bellina Catmull"`). Threaded `column_refs`, `inline_calcs`,
+  `relationships`, and `param_text_row_exprs` through `_param_predicate_flags` and
+  `migrate_estate._apply_row_predicate_wrapped_measures` (skipping `= BLANK()` stub base measures so
+  `measure_value_path_not_blank` stays green, and preserving `row_filter`-backed disconnected slicers
+  so Benchmark visuals remain unfiltered across all owners), wrapping 23 visuals across
+  `Performance Review` (`$14,129,340.57` Won+Lost and `$7,692,010.07` Overdue+Closing exact to the
+  penny) and `Opportunity Owner Deep-dive` (`Bellina Catmull`: `$5,148K` PipeGen, `97.9%` ConvRate,
+  `$2,678K` Total Sales). Verified live in Power BI Desktop `2.161.602.0` (`103/153 = 67.3%` calc
+  coverage, `openability ok=True`, `0` ref drops, `REFRESH: DATA_OK + PERSISTED`) and against the
+  full 34-workbook deterministic corpus (`34/34 viz built`, `298/306 = 97.4%` calcs, `92 rebuilt /
+  81 warned`, `0` ref drops).
+
 - **`tableau-migration` (skill `2.443.0` -> `2.444.0`): Multi-dashboard visual & model fidelity — dashboard `<title>` zones, `shape` backdrops/dividers, clickable `actionButton` `PageNavigation`, Field Parameter `internal_name` resolution, multi-pane color/GanttBar/trellis/KPI strips, `%null%` palette mapping, white-on-white card contrast guard, and column `{FIXED}` measure expansion.**
   Added `<dashboard><layout-options><title>` + `type-v2='title'` multi-run header rendering at
   `z=50` (behind top-right slicers), filled empty `type-v2='text'` backdrop/sidebar/1px-divider

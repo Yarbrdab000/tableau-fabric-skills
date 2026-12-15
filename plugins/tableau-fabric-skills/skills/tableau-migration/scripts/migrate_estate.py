@@ -2254,6 +2254,57 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                     "table": table,
                     "predicate_dax": pred,
                 })
+    # Parameter-driven text row expressions (e.g. ``Pipeline Review - DONE/FOCUS - Cat 1``):
+    # when a worksheet applies a categorical include/exclude filter against one of these calcs
+    # (e.g. ``exclude ["Other"]``), translate that filter directly into a row predicate so the
+    # visual's measures wrap with ``FILTER('<table>', NOT (EXACT(<expr>, "Other")))``.
+    text_exprs = (res_report or {}).get("param_text_row_exprs") or []
+    ir_worksheets = ((result or {}).get("ir") or {}).get("worksheets") or []
+    if text_exprs and ir_worksheets:
+        te_by_key = {}
+        for te in text_exprs:
+            if not isinstance(te, dict) or not (te.get("table") and te.get("expr_dax")):
+                continue
+            for k in (te.get("name"), te.get("calc_id")):
+                if k:
+                    te_by_key[str(k).strip().lower()] = te
+        for ws in ir_worksheets:
+            wname = ws.get("name")
+            if not wname:
+                continue
+            for flt in (ws.get("filters") or []):
+                sel = flt.get("selection") if isinstance(flt, dict) else None
+                if not isinstance(sel, dict):
+                    continue
+                mode = (sel.get("mode") or "").lower()
+                vals = [v for v in (sel.get("values") or []) if v is not None]
+                if mode not in ("include", "exclude") or not vals:
+                    continue
+                te = None
+                for cand in (flt.get("caption"), flt.get("property"), flt.get("field_id")):
+                    if cand and str(cand).strip().lower() in te_by_key:
+                        te = te_by_key[str(cand).strip().lower()]
+                        break
+                if te is None:
+                    continue
+                eq_terms = []
+                for v in vals:
+                    s = str(v)
+                    if s == "%null%":
+                        eq_terms.append(f"ISBLANK({te['expr_dax']})")
+                    else:
+                        lit = '"' + s.replace('"', '""') + '"'
+                        eq_terms.append(f"EXACT({te['expr_dax']}, {lit})")
+                if not eq_terms:
+                    continue
+                disj = eq_terms[0] if len(eq_terms) == 1 else " || ".join(f"({t})" for t in eq_terms)
+                pred_dax = f"NOT ({disj})" if mode == "exclude" else disj
+                ws_bindings.setdefault(wname, []).append({
+                    "token": te.get("name") or flt.get("caption") or "",
+                    "flag_measure": None,
+                    "table": te["table"],
+                    "predicate_dax": pred_dax,
+                })
     bucket_by_col = {}
     if isinstance(raw_buckets, list):
         for b in raw_buckets:
@@ -2288,6 +2339,13 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
 
     existing_measures, _ = _model_object_names(model_parts)
     reserved_lower = set(existing_measures or ())
+    stub_measures_lower = {
+        (m.group(1).replace("''", "'") if m.group(1) is not None else m.group(2)).strip().lower()
+        for m in re.finditer(
+            r"^\tmeasure\s+(?:'((?:[^']|'')+)'|([^\s=]+))\s*=\s*BLANK\(\)\s*$",
+            measures_tmdl, re.M,
+        )
+    }
     out_report = dict(report_parts)
     out_model = dict(model_parts)
     format_index = _declared_format_index(model_parts)
@@ -2390,6 +2448,11 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                 field = (proj or {}).get("field")
                 if not (isinstance(field, dict) and ("Measure" in field or "Aggregation" in field)):
                     continue
+                _mprop = ((field.get("Measure") or {}).get("Property") or "").strip().lower()
+                if _mprop and _mprop in stub_measures_lower:
+                    # Never wrap a disclosed BLANK() stub in a fake-live CALCULATE([Stub], FILTER(...));
+                    # leave the stub explicit so openability's measure_value_path_not_blank stays clean.
+                    continue
                 base_dax = _projection_base_dax(field)
                 if not base_dax:
                     failed = True
@@ -2408,6 +2471,9 @@ def _apply_row_predicate_wrapped_measures(report_parts, model_parts, result, res
                 val_box = (ref_entry.get("properties") or {}).get("value")
                 field = val_box.get("expr") if isinstance(val_box, dict) else None
                 if not (isinstance(field, dict) and ("Measure" in field or "Aggregation" in field)):
+                    continue
+                _rmprop = ((field.get("Measure") or {}).get("Property") or "").strip().lower()
+                if _rmprop and _rmprop in stub_measures_lower:
                     continue
                 base_dax = _projection_base_dax(field)
                 if not base_dax:
@@ -6577,8 +6643,24 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     if wb_slicers:
         if not isinstance(param_binding, dict):
             param_binding = {"slicers": {}, "flags": {}}
+        # Do not clobber a disconnected parameter picker whose parameter actively drives a
+        # per-visual ``row_filter`` (e.g. a dynamic ``source-field`` parameter like
+        # ``pSelectOpportunityOwner`` where single-owner visuals filter to the selected owner
+        # while sibling Benchmark visuals on the same page must remain unfiltered across all owners).
+        _rf_params = set()
+        for _fb_spec in ((res_report or {}).get("filter_bindings") or {}).values():
+            if (isinstance(_fb_spec, dict)
+                    and isinstance(_fb_spec.get("row_filter"), dict)
+                    and _fb_spec.get("visuals")):
+                _pi = (_fb_spec.get("param_internal") or "").strip().strip("[]").lower()
+                if _pi:
+                    _rf_params.add(_pi)
         merged = dict(param_binding.get("slicers") or {})
-        merged.update(wb_slicers)
+        for _wk, _wv in wb_slicers.items():
+            _wk_norm = str(_wk or "").strip().strip("[]").lower()
+            if _wk in merged and _wk_norm in _rf_params:
+                continue
+            merged[_wk] = _wv
         param_binding["slicers"] = merged
         param_binding.setdefault("flags", {})
     field_model_table, field_map, _ambiguous_names = _field_map_from_model(res_report)
