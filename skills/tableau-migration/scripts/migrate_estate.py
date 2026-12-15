@@ -4073,58 +4073,88 @@ def _apply_matrix_column_sorts(report_parts, model_parts, rebuilt):
             if _table_has_col(dim_tmdl, sort_col) or _table_has_col(dim_tmdl, sorted_col):
                 continue
             fact_match = None
-            for ft, fc, tt, tc in edges:
-                cand = None
-                if tt == dim_t and tc != dim_c:
-                    cand = (tc, ft, fc)
-                elif ft == dim_t and fc != dim_c:
-                    cand = (fc, tt, tc)
-                if cand is None:
-                    continue
-                pk, f_tbl, fk = cand
-                f_tmdl = out_model.get(f"definition/tables/{f_tbl}.tmdl")
-                if not isinstance(f_tmdl, str) or not _table_has_col(f_tmdl, using_c):
-                    continue
-                if f_tbl == sp.get("using_entity"):
-                    fact_match = cand
-                    break
-                if fact_match is None:
-                    fact_match = cand
-            if fact_match is None:
+            same_table_sort = (sp.get("using_entity") == dim_t and _table_has_col(dim_tmdl, using_c))
+            if not same_table_sort:
+                for ft, fc, tt, tc in edges:
+                    cand = None
+                    if tt == dim_t and tc != dim_c:
+                        cand = (tc, ft, fc)
+                    elif ft == dim_t and fc != dim_c:
+                        cand = (fc, tt, tc)
+                    if cand is None:
+                        continue
+                    pk, f_tbl, fk = cand
+                    f_tmdl = out_model.get(f"definition/tables/{f_tbl}.tmdl")
+                    if not isinstance(f_tmdl, str) or not _table_has_col(f_tmdl, using_c):
+                        continue
+                    if f_tbl == sp.get("using_entity"):
+                        fact_match = cand
+                        break
+                    if fact_match is None:
+                        fact_match = cand
+            if not same_table_sort and fact_match is None:
                 continue
-            pk, f_tbl, fk = fact_match
             dt_q = "'" + dim_t.replace("'", "''") + "'"
             dc_q = "[" + dim_c.replace("]", "]]") + "]"
-            pk_q = "[" + pk.replace("]", "]]") + "]"
-            ft_q = "'" + f_tbl.replace("'", "''") + "'"
-            fk_q = "[" + fk.replace("]", "]]") + "]"
             uc_q = "[" + using_c.replace("]", "]]") + "]"
             sign = "-" if direction == "Descending" else ""
-            # Group across ALL rows of dim sharing the same display value `[dim_c]` so duplicate
-            # dimension keys (e.g. two Salesforce Program IDs both named "Job Training") receive
-            # the exact same sort value -> guaranteed 1-to-1 sortByColumn with zero column split.
-            ids_var = (f"VAR __nm = {dt_q}{dc_q} "
-                       f"VAR __ids = SELECTCOLUMNS(FILTER({dt_q}, {dt_q}{dc_q} = __nm), \"__k\", {dt_q}{pk_q}) ")
             col_meta_sort = _column_meta_from_model(out_model)
             sort_tmdl_type = "int64"
-            if agg in ("countd", "cntd"):
-                sort_dax = (ids_var
-                            + f"VAR __n = COUNTROWS(DISTINCT(SELECTCOLUMNS("
-                              f"FILTER({ft_q}, {ft_q}{fk_q} IN __ids && NOT ISBLANK({ft_q}{uc_q})), "
-                              f"\"__v\", {ft_q}{uc_q}))) "
-                              f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
-            elif agg in ("count", "cnt"):
-                # Tableau COUNT([field]) counts non-null values (not all rows).
-                sort_dax = (ids_var
-                            + f"VAR __n = COUNTROWS(FILTER({ft_q}, {ft_q}{fk_q} IN __ids && NOT ISBLANK({ft_q}{uc_q}))) "
-                              f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
+            if same_table_sort:
+                f_tbl = dim_t
+                ft_q = dt_q
+                row_filter_expr = f"FILTER({dt_q}, {dt_q}{dc_q} = __nm)"
+                if agg in ("countd", "cntd"):
+                    sort_dax = (
+                        f"VAR __nm = {dt_q}{dc_q} "
+                        f"VAR __n = COUNTROWS(DISTINCT(SELECTCOLUMNS("
+                        f"FILTER({dt_q}, {dt_q}{dc_q} = __nm && NOT ISBLANK({dt_q}{uc_q})), "
+                        f"\"__v\", {dt_q}{uc_q}))) "
+                        f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)"
+                    )
+                elif agg in ("count", "cnt"):
+                    sort_dax = (
+                        f"VAR __nm = {dt_q}{dc_q} "
+                        f"VAR __n = COUNTROWS(FILTER({dt_q}, {dt_q}{dc_q} = __nm && NOT ISBLANK({dt_q}{uc_q}))) "
+                        f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)"
+                    )
+                else:
+                    u_dt = str((col_meta_sort.get((f_tbl.lower(), using_c.lower())) or {}).get("dataType") or "").lower()
+                    if u_dt in ("double", "decimal"):
+                        sort_tmdl_type = "double"
+                    sort_dax = (
+                        f"VAR __nm = {dt_q}{dc_q} "
+                        f"VAR __n = SUMX({row_filter_expr}, {dt_q}{uc_q}) "
+                        f"RETURN IF(ISBLANK(__n), 999999999, {sign}__n)"
+                    )
             else:
-                u_dt = str((col_meta_sort.get((f_tbl.lower(), using_c.lower())) or {}).get("dataType") or "").lower()
-                if u_dt in ("double", "decimal"):
-                    sort_tmdl_type = "double"
-                sort_dax = (ids_var
-                            + f"VAR __n = SUMX(FILTER({ft_q}, {ft_q}{fk_q} IN __ids), {ft_q}{uc_q}) "
-                              f"RETURN IF(ISBLANK(__n), 999999999, {sign}__n)")
+                pk, f_tbl, fk = fact_match
+                pk_q = "[" + pk.replace("]", "]]") + "]"
+                ft_q = "'" + f_tbl.replace("'", "''") + "'"
+                fk_q = "[" + fk.replace("]", "]]") + "]"
+                # Group across ALL rows of dim sharing the same display value `[dim_c]` so duplicate
+                # dimension keys (e.g. two Salesforce Program IDs both named "Job Training") receive
+                # the exact same sort value -> guaranteed 1-to-1 sortByColumn with zero column split.
+                ids_var = (f"VAR __nm = {dt_q}{dc_q} "
+                           f"VAR __ids = SELECTCOLUMNS(FILTER({dt_q}, {dt_q}{dc_q} = __nm), \"__k\", {dt_q}{pk_q}) ")
+                if agg in ("countd", "cntd"):
+                    sort_dax = (ids_var
+                                + f"VAR __n = COUNTROWS(DISTINCT(SELECTCOLUMNS("
+                                  f"FILTER({ft_q}, {ft_q}{fk_q} IN __ids && NOT ISBLANK({ft_q}{uc_q})), "
+                                  f"\"__v\", {ft_q}{uc_q}))) "
+                                  f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
+                elif agg in ("count", "cnt"):
+                    # Tableau COUNT([field]) counts non-null values (not all rows).
+                    sort_dax = (ids_var
+                                + f"VAR __n = COUNTROWS(FILTER({ft_q}, {ft_q}{fk_q} IN __ids && NOT ISBLANK({ft_q}{uc_q}))) "
+                                  f"RETURN IF(ISBLANK(__n) || __n = 0, 999999999, {sign}__n)")
+                else:
+                    u_dt = str((col_meta_sort.get((f_tbl.lower(), using_c.lower())) or {}).get("dataType") or "").lower()
+                    if u_dt in ("double", "decimal"):
+                        sort_tmdl_type = "double"
+                    sort_dax = (ids_var
+                                + f"VAR __n = SUMX(FILTER({ft_q}, {ft_q}{fk_q} IN __ids), {ft_q}{uc_q}) "
+                                  f"RETURN IF(ISBLANK(__n), 999999999, {sign}__n)")
             sort_block = _tg.generate_calc_column_tmdl(
                 sort_col,
                 f"matrix column computed-sort key for '{sp.get('worksheet')}' (refresh-time static)",
@@ -5786,6 +5816,21 @@ def _field_map_from_model(res_report):
         if not model_table or not model_name:
             continue
         target = {"entity": model_table, "property": model_name}
+        src_rel = (col.get("source_relation") or "").strip()
+        src_rem = (col.get("source_remote_name") or "").strip()
+        if src_rel:
+            # Materialized physical-join column: scope relation-qualified keys ONLY to this column's
+            # own source_relation so sibling relations collapsed into the same table never pollute
+            # each other's ``<ds>||<relation>||<ref>`` mappings.
+            ds_owners = sorted({ds for ds, _rel in pairs_by_table.get(model_table, ())})
+            for ds in ds_owners:
+                for ref in (col.get("tableau_field"), src_rem, model_name):
+                    if ref:
+                        field_map.setdefault("%s||%s||%s" % (ds, src_rel, ref), target)
+                for ref in (col.get("tableau_field"), model_name):
+                    if ref:
+                        ds_scoped.setdefault("%s||%s" % (ds, ref), []).append(target)
+            continue
         for ds, relation in pairs_by_table.get(model_table, ()):
             for ref in (col.get("tableau_field"), col.get("source_column")):
                 if ref:
@@ -9331,16 +9376,24 @@ def _render_summary_md(report):
         and asset["physical_join_fanout"].get("detected")
     ]
     if fanout_assets:
+        all_materialized = all(info.get("materialized") for _, info in fanout_assets)
         lines += [
             "",
             "## Physical join fanout notice (UAT reconciliation)",
             "",
-            "The Tableau source(s) below used physical SQL join trees rather than logical "
-            "Relationships. Power BI rebuilds each table at its true native grain in a star "
-            "schema, eliminating row-duplication (fanout) across 1:many sibling tables. Bare "
-            "`SUM`/`AVG` measures may therefore report lower, un-duplicated totals in Power BI "
-            "than in Tableau while `COUNTD` measures match identically — confirm expected totals "
-            "against the raw fact tables during UAT.",
+            (
+                "The Tableau source(s) below used physical SQL join trees rather than logical "
+                "Relationships. Each fanout/FULL-OUTER/self-join tree was **materialized as a "
+                "single joined Import table** using exact SQL join semantics so Power BI "
+                "reproduces Tableau's exact row grain and `SUM`/`AVG`/`COUNTD` numbers."
+                if all_materialized else
+                "The Tableau source(s) below used physical SQL join trees rather than logical "
+                "Relationships. Power BI rebuilds un-materialized tables at their true native "
+                "grain in a star schema, eliminating row-duplication (fanout) across 1:many "
+                "sibling tables. Bare `SUM`/`AVG` measures may therefore report lower, "
+                "un-duplicated totals in Power BI than in Tableau while `COUNTD` measures match "
+                "identically — confirm expected totals against the raw fact tables during UAT."
+            ),
             "",
         ]
         for name, info in fanout_assets:
@@ -9349,7 +9402,9 @@ def _render_summary_md(report):
                 parts_desc = "; ".join(
                     f"`{isl.get('datasource') or 'default'}` ({isl.get('join_count', 0)} "
                     f"{'/'.join(isl.get('join_types') or ['join'])} join(s) across "
-                    f"{len(isl.get('tables') or [])} tables)"
+                    f"{len(isl.get('tables') or [])} tables"
+                    + (f" -> materialized `{isl['materialized_table']}`, {isl['joined_rows']} rows)"
+                       if isl.get("materialized_table") else ")")
                     for isl in islands
                 )
                 lines.append(f"- **{name}**: {info.get('join_count', 0)} physical joins — {parts_desc}")
@@ -9357,9 +9412,13 @@ def _render_summary_md(report):
                 jtypes = "/".join((islands[0].get("join_types") if islands else None) or ["join"])
                 tables_list = ", ".join(f"`{t}`" for t in (info.get("tables") or [])[:8])
                 extra = f" (+{len(info.get('tables') or []) - 8} more)" if len(info.get("tables") or []) > 8 else ""
+                mat_suffix = (
+                    f" -> materialized `{islands[0]['materialized_table']}`, {islands[0]['joined_rows']} rows"
+                    if islands and islands[0].get("materialized_table") else ""
+                )
                 lines.append(
                     f"- **{name}**: {info.get('join_count', 0)} physical {jtypes} join(s) across "
-                    f"{len(info.get('tables') or [])} tables ({tables_list}{extra})"
+                    f"{len(info.get('tables') or [])} tables ({tables_list}{extra}){mat_suffix}"
                 )
 
     lines += [

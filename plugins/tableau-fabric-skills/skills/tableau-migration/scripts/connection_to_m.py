@@ -2567,6 +2567,167 @@ def _extract_join_relationships(datasource, relations):
     return out, warnings
 
 
+def _extract_equality_clauses(clause_el):
+    """Return a list of ``(left_op, right_op)`` equality pairs from a ``<clause type='join'>``
+    (supports both a single ``<expression op='='>`` and nested ``<expression op='AND'>`` conjunctions).
+    Returns ``None`` if any sub-expression is not an equality predicate (fail-closed)."""
+    top = _children_local(clause_el, "expression")
+    if len(top) != 1:
+        return None
+    pairs = []
+
+    def _walk(expr):
+        op = (expr.get("op") or "").strip().upper()
+        kids = _children_local(expr, "expression")
+        if op == "=":
+            if len(kids) != 2:
+                return False
+            a, b = (kids[0].get("op") or "").strip(), (kids[1].get("op") or "").strip()
+            if not (a and b):
+                return False
+            pairs.append((a, b))
+            return True
+        if op == "AND" and len(kids) >= 2:
+            return all(_walk(k) for k in kids)
+        return False
+
+    if not _walk(top[0]) or not pairs:
+        return None
+    return pairs
+
+
+def _extract_physical_join_tree(datasource, relations):
+    """Parse the top-level physical ``<relation type='join'>`` tree into a structured AST.
+
+    Captures the exact binary join topology (``left``, ``inner``, ``right``, ``full``) and equality
+    join keys so downstream Import materialisation can reproduce Tableau's exact physical rowset
+    (preserving 1:many fanout, ``FULL OUTER`` unmatched rows, and self-joins) whenever star-schema
+    splitting would alter Tableau's aggregated numbers. Fail-closed: returns ``None`` if there is no
+    physical join tree, if any join uses a non-equality / unsupported predicate, or if any leaf
+    relation did not surface in ``relations``.
+    """
+    name_index = {}
+    for r in relations:
+        if r.get("kind") in ("table", "custom_sql"):
+            disp = _table_display(r)
+            if disp:
+                name_index.setdefault(disp.lower(), disp)
+    if len(name_index) < 2:
+        return None
+
+    # Prefer the top-level <relation type='join'> directly under the datasource's <connection>
+    # (on a federated datasource, <relation type='join'> is a direct child of <connection class='federated'>,
+    # NOT of the inner <named-connection><connection>); fall back to an enabled <extract><connection>.
+    root_join = None
+    for conn in _children_local(datasource, "connection"):
+        for rel in _children_local(conn, "relation"):
+            if (rel.get("type") or "").strip().lower() == "join":
+                root_join = rel
+                break
+        if root_join is not None:
+            break
+    if root_join is None:
+        for ex in _findall_local(datasource, "extract"):
+            if (ex.get("enabled") or "true").lower() == "false":
+                continue
+            for conn in _children_local(ex, "connection"):
+                for rel in _children_local(conn, "relation"):
+                    if (rel.get("type") or "").strip().lower() == "join":
+                        root_join = rel
+                        break
+                if root_join is not None:
+                    break
+            if root_join is not None:
+                break
+    if root_join is None:
+        return None
+
+    leaves = []
+
+    def _walk(el):
+        rtype = (el.get("type") or "").strip().lower()
+        if rtype in ("table", "text"):
+            raw_name = (el.get("name") or "").strip()
+            disp = name_index.get(raw_name.lower())
+            if not disp:
+                _, _, item = _parse_table_name(el.get("table") or "")
+                disp = name_index.get((item or "").lower())
+            if not disp:
+                return None
+            leaves.append(disp)
+            return {"kind": "table", "table": disp, "orig_table": disp}
+        if rtype == "join":
+            jtype = (el.get("join") or "inner").strip().lower()
+            if jtype not in ("left", "inner", "right", "full"):
+                return None
+            child_rels = _children_local(el, "relation")
+            if len(child_rels) != 2:
+                return None
+            left_node = _walk(child_rels[0])
+            right_node = _walk(child_rels[1])
+            if left_node is None or right_node is None:
+                return None
+            clauses = []
+            for cl in _children_local(el, "clause"):
+                pairs = _extract_equality_clauses(cl)
+                if not pairs:
+                    return None
+                for op_a, op_b in pairs:
+                    ft, fc_op = _split_qualified_operand(op_a)
+                    tt, tc_op = _split_qualified_operand(op_b)
+                    if not (ft and tt and fc_op and tc_op):
+                        return None
+                    lt = name_index.get(ft.lower())
+                    rt = name_index.get(tt.lower())
+                    lc = _strip_brackets(fc_op)
+                    rc = _strip_brackets(tc_op)
+                    if not (lt and rt and lc and rc):
+                        return None
+                    clauses.append([lt, lc, rt, rc])
+            if not clauses:
+                return None
+            return {
+                "kind": "join",
+                "join_type": jtype,
+                "clauses": clauses,
+                "left": left_node,
+                "right": right_node,
+            }
+        return None
+
+    tree = _walk(root_join)
+    if tree is None or len(set(leaves)) < 2:
+        return None
+    ds_label = (datasource.get("caption") or datasource.get("formatted-name")
+                or datasource.get("name") or "")
+    return {
+        "datasource": ds_label,
+        "tables": list(dict.fromkeys(leaves)),
+        "tree": tree,
+    }
+
+
+def _rename_physical_join_tree(node, rename):
+    """Return a copy of a ``physical_join_tree`` AST with consolidated table renames applied.
+    ``orig_table`` stays untouched so each column keeps its original Tableau relation name."""
+    if not isinstance(node, dict) or not rename:
+        return node
+    if node.get("kind") == "table":
+        t = node.get("table")
+        return {**node, "table": rename.get(t, t)}
+    if node.get("kind") == "join":
+        return {
+            **node,
+            "clauses": [
+                [rename.get(lt, lt), lc, rename.get(rt, rt), rc]
+                for lt, lc, rt, rc in (node.get("clauses") or [])
+            ],
+            "left": _rename_physical_join_tree(node.get("left"), rename),
+            "right": _rename_physical_join_tree(node.get("right"), rename),
+        }
+    return node
+
+
 class AmbiguousDatasourceError(ValueError):
     """Raised when a workbook exposes more than one real datasource and none was selected.
 
@@ -2789,6 +2950,7 @@ def parse_tds(xml_text, select=None):
     # normally uses one representation or the other, but guard against overlap).
     join_relationships, join_rel_warnings = _extract_join_relationships(datasource, relations)
     physical_joins = []
+    physical_join_trees = []
     if join_relationships:
         _join_types = sorted({
             (el.get("join") or "join").strip().lower()
@@ -2805,6 +2967,9 @@ def parse_tds(xml_text, select=None):
                 for t in (r.get("from_table"), r.get("to_table")) if t
             }),
         })
+        _pjt = _extract_physical_join_tree(datasource, relations)
+        if _pjt is not None:
+            physical_join_trees.append(_pjt)
         _rel_seen = set()
         for r in relationships:
             _rel_seen.add((r["from_table"].lower(), r["from_col"].lower(),
@@ -2884,6 +3049,7 @@ def parse_tds(xml_text, select=None):
         "logical_fields": _logical_fields(datasource),
         "unsupported_reasons": unsupported,
         **({"physical_joins": physical_joins} if physical_joins else {}),
+        **({"physical_join_trees": physical_join_trees} if physical_join_trees else {}),
         **odbc_facts,
     }
 
@@ -3062,6 +3228,7 @@ def combine_descriptors(descriptors, *, captions=None):
         "logical_fields": [], "connections": {}, "unsupported_reasons": [],
     })
     combined_physical_joins = []
+    combined_physical_join_trees = []
 
     def _display(rel):
         return rel.get("name") or rel.get("item") or "Table"
@@ -3154,6 +3321,12 @@ def combine_descriptors(descriptors, *, captions=None):
                     rename.get(t, t) for t in (pj.get("tables") or []) if t
                 }),
             })
+        for pjt in desc.get("physical_join_trees", []) or []:
+            combined_physical_join_trees.append({
+                "datasource": caption,
+                "tables": [rename.get(t, t) for t in (pjt.get("tables") or []) if t],
+                "tree": _rename_physical_join_tree(pjt.get("tree"), rename),
+            })
         for cid, facts in (desc.get("connections") or {}).items():
             combined["connections"].setdefault(cid, facts)
     # This descriptor spans every datasource's upstreams, so it IS a multi-named-connection source:
@@ -3179,6 +3352,8 @@ def combine_descriptors(descriptors, *, captions=None):
         }
     if combined_physical_joins:
         combined["physical_joins"] = combined_physical_joins
+    if combined_physical_join_trees:
+        combined["physical_join_trees"] = combined_physical_join_trees
     return combined
 
 
@@ -4138,6 +4313,23 @@ def emit_flatfile_source(relation, conn, cls):
             f"Typed = Table.TransformColumnTypes({prev}, "
             f"{{{', '.join(type_pairs)}}}{culture_arg})")
         prev = "Typed"
+
+    # On a materialized physical-join CSV (LEFT / RIGHT / FULL OUTER SQL join), unmatched string
+    # columns are written as empty cells ``""``; Csv.Document reads empty text cells as ``""``
+    # instead of ``null``, which makes DAX DISTINCTCOUNTNOBLANK count ``""`` as an extra non-blank
+    # member (+1) and breaks SUMMARIZE BLANK-skipping. Restore ANSI SQL NULL semantics on string
+    # columns of materialized join tables.
+    if connector == "Csv.Document" and relation.get("materialized_physical_join"):
+        str_cols = [
+            f'"{escape_m_string(c.get("remote_name") or c["model_name"])}"'
+            for c in cols if c.get("tmdl_type") == "string"
+        ]
+        if str_cols:
+            steps.append(
+                f'Nulls = Table.ReplaceValue({prev}, "", null, Replacer.ReplaceValue, '
+                f'{{{", ".join(str_cols)}}})'
+            )
+            prev = "Nulls"
 
     body = ",\n\t\t\t\t".join(steps)
     return f"let\n\t\t\t\t{body}\n\t\t\tin\n\t\t\t\t{prev}"

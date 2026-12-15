@@ -137,3 +137,228 @@ def test_physical_join_fanout_disclosed_in_report_and_summary_md(tmp_path):
     assert "**JoinDS**" in md
     assert "**SingleDS**" not in md.split("## Physical join fanout notice", 1)[1].split("## Audit", 1)[0]
 
+
+def test_extract_physical_join_tree_captures_left_and_full_outer_joins():
+    """parse_tds extracts the exact binary physical join AST (left/full/inner/right) cleanly."""
+    import connection_to_m as C
+
+    xml = """<?xml version='1.0' encoding='utf-8' ?>
+    <datasource caption='Service Delivery' name='federated.sd' version='18.1'>
+      <connection class='federated'>
+        <named-connections>
+          <named-connection caption='sfdc' name='salesforce.1'>
+            <connection class='salesforce' server='login.salesforce.com' />
+          </named-connection>
+        </named-connections>
+        <relation join='left' type='join'>
+          <clause type='join'><expression op='='>
+            <expression op='[Contact].[Id]' />
+            <expression op='[Goal].[ContactId]' />
+          </expression></clause>
+          <relation join='full' type='join'>
+            <clause type='join'><expression op='='>
+              <expression op='[Delivery].[ContactId]' />
+              <expression op='[Contact].[Id]' />
+            </expression></clause>
+            <relation connection='salesforce.1' name='Delivery' table='[Delivery]' type='table' />
+            <relation connection='salesforce.1' name='Contact' table='[Contact]' type='table' />
+          </relation>
+          <relation connection='salesforce.1' name='Goal' table='[Goal]' type='table' />
+        </relation>
+        <metadata-records>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Id (Delivery)]</local-name><parent-name>[Delivery]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>ContactId</remote-name><local-name>[ContactId]</local-name><parent-name>[Delivery]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Quantity</remote-name><local-name>[Quantity]</local-name><parent-name>[Delivery]</parent-name><local-type>real</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Id (Contact)]</local-name><parent-name>[Contact]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Id (Goal)]</local-name><parent-name>[Goal]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>ContactId</remote-name><local-name>[ContactId (Goal)]</local-name><parent-name>[Goal]</parent-name><local-type>string</local-type></metadata-record>
+        </metadata-records>
+      </connection>
+    </datasource>"""
+    desc = C.parse_tds(xml)
+    trees = desc.get("physical_join_trees") or []
+    assert len(trees) == 1
+    pjt = trees[0]
+    assert pjt["datasource"] == "Service Delivery"
+    assert pjt["tables"] == ["Delivery", "Contact", "Goal"]
+    assert pjt["tree"]["join_type"] == "left"
+    assert pjt["tree"]["left"]["join_type"] == "full"
+    assert pjt["tree"]["clauses"] == [["Contact", "Id", "Goal", "ContactId"]]
+
+
+def test_materialize_physical_join_preserves_fanout_and_sql_nulls(tmp_path):
+    """A 1:many sibling physical LEFT JOIN materializes as one joined Import table whose CSV reproduces
+    Tableau's exact fanout rowset (e.g. 2 deliveries x 3 goals = 6 rows, SUM(Qty) = 60 vs raw 20),
+    restores SQL NULLs on empty string cells via Table.ReplaceValue, and leaves no intra-island rels."""
+    import csv
+    import connection_to_m as C
+
+    xml = """<?xml version='1.0' encoding='utf-8' ?>
+    <datasource caption='Service Delivery' name='federated.sd' version='18.1'>
+      <connection class='federated'>
+        <named-connections>
+          <named-connection caption='sfdc' name='salesforce.1'>
+            <connection class='salesforce' server='login.salesforce.com' />
+          </named-connection>
+        </named-connections>
+        <relation join='left' type='join'>
+          <clause type='join'><expression op='='>
+            <expression op='[Delivery].[ContactId]' />
+            <expression op='[Goal].[ContactId]' />
+          </expression></clause>
+          <relation connection='salesforce.1' name='Delivery' table='[Delivery]' type='table' />
+          <relation connection='salesforce.1' name='Goal' table='[Goal]' type='table' />
+        </relation>
+        <metadata-records>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Id (Delivery)]</local-name><parent-name>[Delivery]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>ContactId</remote-name><local-name>[ContactId]</local-name><parent-name>[Delivery]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Quantity</remote-name><local-name>[Quantity]</local-name><parent-name>[Delivery]</parent-name><local-type>real</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Id (Goal)]</local-name><parent-name>[Goal]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>ContactId</remote-name><local-name>[ContactId (Goal)]</local-name><parent-name>[Goal]</parent-name><local-type>string</local-type></metadata-record>
+        </metadata-records>
+      </connection>
+    </datasource>"""
+
+    d_csv = tmp_path / "Delivery.csv"
+    g_csv = tmp_path / "Goal.csv"
+    d_csv.write_text("Id,ContactId,Quantity\nD1,C1,10\nD2,C2,15\n", encoding="utf-8")
+    g_csv.write_text("Id,ContactId\nG1,C1\nG2,C1\nG3,C1\n", encoding="utf-8")
+
+    desc = C.parse_tds(xml)
+    out = M.assemble_local_import_model(
+        desc, model_name="TestSD",
+        table_csv_paths={"Delivery": str(d_csv), "Goal": str(g_csv)},
+        calcs=[{"name": "Total Qty", "formula": "SUM([Quantity])", "role": "measure"}],
+    )
+    parts = out["parts"]
+    rep = out["report"]
+    assert "definition/tables/Service Delivery.tmdl" in parts
+    assert "definition/tables/Delivery.tmdl" not in parts
+    assert "definition/tables/Goal.tmdl" not in parts
+
+    # Emitted M partition converts empty text cells from LEFT JOIN back to SQL null.
+    sd_tmdl = parts["definition/tables/Service Delivery.tmdl"]
+    assert 'Table.ReplaceValue(Typed, "", null, Replacer.ReplaceValue,' in sd_tmdl
+
+    # Materialized joined CSV has exact 4 rows (D1 x 3 goals + D2 x 1 unmatched LEFT row) -> SUM(Qty) = 45.
+    mat = rep["local_import"]["materialized_physical_joins"]
+    assert len(mat) == 1 and mat[0]["joined_rows"] == 4 and mat[0]["root_rows"] == 2
+    with open(mat[0]["csv_path"], encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 4
+    assert sum(float(r["Quantity"]) for r in rows) == 45.0
+    assert sum(1 for r in rows if r["Id__Goal"] == "") == 1
+    assert rep["physical_join_fanout"]["materialized"] is True
+
+
+def test_pure_m1_left_join_without_fanout_stays_star_schema(tmp_path):
+    """A pure M:1 LEFT JOIN with unique right keys (joined_rows == root_rows, no self-join, no FULL/RIGHT)
+    keeps its clean star schema without unnecessary denormalization."""
+    import connection_to_m as C
+
+    xml = """<?xml version='1.0' encoding='utf-8' ?>
+    <datasource caption='Orders Star' name='federated.os' version='18.1'>
+      <connection class='federated'>
+        <named-connections>
+          <named-connection caption='db' name='sqlserver.1'>
+            <connection class='sqlserver' server='srv' dbname='db' />
+          </named-connection>
+        </named-connections>
+        <relation join='left' type='join'>
+          <clause type='join'><expression op='='>
+            <expression op='[Orders].[CustId]' />
+            <expression op='[Customer].[Id]' />
+          </expression></clause>
+          <relation connection='sqlserver.1' name='Orders' table='[Orders]' type='table' />
+          <relation connection='sqlserver.1' name='Customer' table='[Customer]' type='table' />
+        </relation>
+        <metadata-records>
+          <metadata-record class='column'><remote-name>OrderId</remote-name><local-name>[OrderId]</local-name><parent-name>[Orders]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>CustId</remote-name><local-name>[CustId]</local-name><parent-name>[Orders]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Sales</remote-name><local-name>[Sales]</local-name><parent-name>[Orders]</parent-name><local-type>real</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Id]</local-name><parent-name>[Customer]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Region</remote-name><local-name>[Region]</local-name><parent-name>[Customer]</parent-name><local-type>string</local-type></metadata-record>
+        </metadata-records>
+      </connection>
+    </datasource>"""
+
+    o_csv = tmp_path / "Orders.csv"
+    c_csv = tmp_path / "Customer.csv"
+    o_csv.write_text("OrderId,CustId,Sales\nO1,C1,100\nO2,C2,200\n", encoding="utf-8")
+    c_csv.write_text("Id,Region\nC1,East\nC2,West\n", encoding="utf-8")
+
+    desc = C.parse_tds(xml)
+    out = M.assemble_local_import_model(
+        desc, model_name="StarTest",
+        table_csv_paths={"Orders": str(o_csv), "Customer": str(c_csv)},
+    )
+    parts = out["parts"]
+    assert "definition/tables/Orders.tmdl" in parts
+    assert "definition/tables/Customer.tmdl" in parts
+    assert "materialized_physical_joins" not in out["report"]["local_import"]
+
+
+def test_full_outer_join_and_assisted_boolean_calc_column(tmp_path):
+    """A FULL OUTER physical join preserves unmatched rows on both sides, scopes source_relation keys
+    without false ambiguity warnings, and emits dataType: boolean on assisted-approved bool dim calcs."""
+    import csv
+    import connection_to_m as C
+    import migrate_estate as E
+
+    xml = """<?xml version='1.0' encoding='utf-8' ?>
+    <datasource caption='Intake' name='federated.in' version='18.1'>
+      <connection class='federated'>
+        <named-connections>
+          <named-connection caption='sfdc' name='salesforce.1'>
+            <connection class='salesforce' server='login.salesforce.com' />
+          </named-connection>
+        </named-connections>
+        <relation join='full' type='join'>
+          <clause type='join'><expression op='='>
+            <expression op='[Case].[IntakeId]' />
+            <expression op='[IntakeRec].[Id]' />
+          </expression></clause>
+          <relation connection='salesforce.1' name='Case' table='[Case]' type='table' />
+          <relation connection='salesforce.1' name='IntakeRec' table='[IntakeRec]' type='table' />
+        </relation>
+        <metadata-records>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Case ID]</local-name><parent-name>[Case]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>IntakeId</remote-name><local-name>[IntakeId]</local-name><parent-name>[Case]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Id</remote-name><local-name>[Record ID]</local-name><parent-name>[IntakeRec]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Stage</remote-name><local-name>[Stage]</local-name><parent-name>[IntakeRec]</parent-name><local-type>string</local-type></metadata-record>
+        </metadata-records>
+      </connection>
+    </datasource>"""
+
+    c_csv = tmp_path / "Case.csv"
+    i_csv = tmp_path / "IntakeRec.csv"
+    c_csv.write_text("Id,IntakeId\nC1,I1\nC2,\n", encoding="utf-8")
+    i_csv.write_text("Id,Stage\nI1,Open\nI2,New\n", encoding="utf-8")
+
+    desc = C.parse_tds(xml)
+    out = M.assemble_local_import_model(
+        desc, model_name="TestIntake",
+        table_csv_paths={"Case": str(c_csv), "IntakeRec": str(i_csv)},
+        dim_calcs=[{"name": "Ordered Check", "formula": "[Case ID] > [Record ID]", "role": "dimension"}],
+        approved_calc_dax={
+            "Ordered Check": {"dax": "'Intake'[Case_ID] > 'Intake'[Record_ID]", "dtype": "boolean"}
+        },
+    )
+    mat = out["report"]["local_import"]["materialized_physical_joins"]
+    assert len(mat) == 1 and mat[0]["joined_rows"] == 3
+    with open(mat[0]["csv_path"], encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 3  # (C1,I1), (C2,None), (None,I2)
+
+    intake_tmdl = out["parts"]["definition/tables/Intake.tmdl"]
+    assert "column 'Ordered Check' = 'Intake'[Case_ID] > 'Intake'[Record_ID]" in intake_tmdl
+    assert "dataType: boolean" in intake_tmdl
+
+    # Per-column source_relation mapping yields zero false ambiguity warnings on Id.
+    _, fmap, ambig = E._field_map_from_model(out["report"])
+    assert not ambig
+    assert fmap.get("Intake||Case||Id") == {"entity": "Intake", "property": "Case_ID"}
+    assert fmap.get("Intake||IntakeRec||Id") == {"entity": "Intake", "property": "Record_ID"}
+
+
+

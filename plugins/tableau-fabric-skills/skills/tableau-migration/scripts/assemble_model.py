@@ -33,6 +33,7 @@ import re
 try:  # package or scripts-on-path
     from .connection_to_m import (
         build_m_field_resolver,
+        clean_col,
         connection_details_for_bind,
         connection_parameter_specs,
         connection_parameter_suffixes,
@@ -91,6 +92,7 @@ try:  # package or scripts-on-path
 except ImportError:
     from connection_to_m import (
         build_m_field_resolver,
+        clean_col,
         connection_details_for_bind,
         connection_parameter_specs,
         connection_parameter_suffixes,
@@ -3750,9 +3752,14 @@ def build_model_manifest(*, table_names, relations, measure_report, calc_column_
             model_name = c.get("model_name") or c.get("remote_name")
             caption = c.get("local_name") or c.get("remote_name")
             remote = c.get("remote_name")
-            columns.append({"model_table": disp, "model_name": model_name,
-                            "tableau_field": caption, "source_column": remote,
-                            "type": c.get("tmdl_type"), "calculated": False})
+            col_entry = {"model_table": disp, "model_name": model_name,
+                         "tableau_field": caption, "source_column": remote,
+                         "type": c.get("tmdl_type"), "calculated": False}
+            if c.get("source_relation"):
+                col_entry["source_relation"] = c["source_relation"]
+            if c.get("source_remote_name"):
+                col_entry["source_remote_name"] = c["source_remote_name"]
+            columns.append(col_entry)
             _name(caption, disp, model_name, "column")
             if remote and remote != caption:
                 _name(remote, disp, model_name, "column")
@@ -4253,10 +4260,13 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
             item = (rel.get("item") or "").strip()
             if ent:
                 ent_cf = ent.casefold()
+                src_rels_cf = {str(c.get("source_relation") or "").strip().casefold()
+                               for c in (rel.get("columns") or ()) if c.get("source_relation")}
                 table_match = (
                     disp.casefold() == ent_cf
                     or (ds and disp.casefold() == f"{ent} ({ds})".casefold())
                     or (item.casefold() == ent_cf and (not ds or not src_ds or src_ds.casefold() == ds.casefold()))
+                    or (ent_cf in src_rels_cf and (not ds or not src_ds or src_ds.casefold() == ds.casefold()))
                 )
                 if not table_match and disp not in calc_dates_by_table:
                     continue
@@ -4271,8 +4281,14 @@ def month_trunc_columns(tables, month_trunc_specs, active_date_cols=None, ambigu
                     continue
                 mname = (col.get("model_name") or "").strip()
                 sname = (col.get("source_column") or "").strip()
-                cap = (col.get("caption") or "").strip()
-                if spec_keys & {mname.casefold(), sname.casefold(), cap.casefold()}:
+                srem = (col.get("source_remote_name") or "").strip()
+                srel = (col.get("source_relation") or "").strip()
+                cap = (col.get("caption") or col.get("local_name") or "").strip()
+                # On a materialized physical-join table, when the spec named a specific source
+                # relation (e.g. Case vs caseman__Intake__c), only match columns from that relation.
+                if ent and srel and srel.casefold() != ent.casefold() and disp.casefold() != ent.casefold():
+                    continue
+                if spec_keys & {k.casefold() for k in (mname, sname, srem, cap) if k}:
                     candidates.append(mname)
             for cname_calc, ckeys in calc_dates_by_table.get(disp, {}).items():
                 if spec_keys & ckeys:
@@ -4414,18 +4430,31 @@ def date_key_columns(tables, date_rels, date_report=None, *, mode="import"):
 def _physical_join_fanout_report(descriptor):
     """Build an additive UAT disclosure when Tableau defined physical SQL join tree(s).
 
-    Tableau physical ``<relation type='join'>`` trees denormalize joined tables into one flat
-    rowset (duplicating rows across 1:many sibling branches), whereas Power BI relates each table
-    at its native grain in a star schema. Bare ``SUM``/``AVG`` measures therefore report the true,
-    un-duplicated fact total in Power BI rather than Tableau's join-multiplied figure, while
-    ``COUNTD`` matches identically. Returns ``None`` when no physical joins exist.
+    When local extract/CSV data allowed materialising the physical join tree directly, reports
+    ``materialized: True`` alongside the exact row counts so UAT reviewers know Tableau's physical
+    join grain is preserved faithfully. Otherwise (live / un-materialised star-schema rebuild),
+    surfaces the star-schema fanout UAT notice. Returns ``None`` when no physical joins exist.
     """
     pjs = (descriptor or {}).get("physical_joins") or []
     if not pjs:
         return None
     total_joins = sum(int(p.get("join_count") or 0) for p in pjs)
     all_tables = sorted({t for p in pjs for t in (p.get("tables") or []) if t})
-    return {
+    mat_joins = list((descriptor or {}).get("materialized_physical_joins") or [])
+    mat_by_ds = {(m.get("datasource") or "").lower(): m for m in mat_joins}
+    all_mat = bool(mat_joins) and all((p.get("datasource") or "").lower() in mat_by_ds for p in pjs)
+    note = (
+        "Tableau physical join tree(s) were materialized as joined Import table(s) using exact "
+        "SQL join semantics (LEFT/INNER/RIGHT/FULL OUTER), preserving Tableau's exact row grain, "
+        "join multiplicity, and SUM/AVG/COUNTD calculation parity."
+        if all_mat else
+        "Tableau defined this datasource with physical join tree(s) rather than logical "
+        "Relationships. Power BI rebuilds each table at its native grain in a star schema, "
+        "eliminating row-duplication (fanout) across 1:many sibling tables: bare SUM/AVG "
+        "measures may report lower, un-duplicated totals than Tableau while COUNTD measures "
+        "match identically. Confirm expected totals against the raw fact tables during UAT."
+    )
+    out = {
         "detected": True,
         "join_count": total_joins,
         "tables": all_tables,
@@ -4435,17 +4464,18 @@ def _physical_join_fanout_report(descriptor):
                 "join_count": int(p.get("join_count") or 0),
                 "join_types": list(p.get("join_types") or ["join"]),
                 "tables": list(p.get("tables") or []),
+                **({"materialized_table": mat_by_ds[(p.get("datasource") or "").lower()]["table"],
+                    "joined_rows": mat_by_ds[(p.get("datasource") or "").lower()]["joined_rows"]}
+                   if (p.get("datasource") or "").lower() in mat_by_ds else {}),
             }
             for p in pjs
         ],
-        "note": (
-            "Tableau defined this datasource with physical join tree(s) rather than logical "
-            "Relationships. Power BI rebuilds each table at its native grain in a star schema, "
-            "eliminating row-duplication (fanout) across 1:many sibling tables: bare SUM/AVG "
-            "measures may report lower, un-duplicated totals than Tableau while COUNTD measures "
-            "match identically. Confirm expected totals against the raw fact tables during UAT."
-        ),
+        "note": note,
     }
+    if mat_joins:
+        out["materialized"] = all_mat
+        out["materialized_joins"] = mat_joins
+    return out
 
 
 def _build_date_dimensions(tables, emitted_names, relationships, *, mark_as_date=True,
@@ -5673,8 +5703,12 @@ def _calc_columns_part(dim_calcs, resolve, anchor_table, *,
                 row["approved_target"] = approved_tbl
             if approved_target_unknown:
                 row["approved_target_unknown"] = approved_target_unknown
+            _app_dtype = _approved_dtype(approved_lower.get(name.lower()))
+            _app_tmdl_type = ("boolean"
+                              if (_app_dtype == "bool" or (calc.get("datatype") or "").lower() == "boolean")
+                              else None)
             by_table[target] = by_table.get(target, "") + T.generate_calc_column_tmdl(
-                name, formula, approved_expr,
+                name, formula, approved_expr, tmdl_type=_app_tmdl_type,
                 translated_by="assisted translation (human-approved)")
             report.append(row)
             continue
@@ -7219,6 +7253,410 @@ def _reconcile_local_csv_columns(relations, matched):
     return out, {"dropped": dropped, "deduped": deduped, "remapped": remapped}
 
 
+_MAX_MATERIALIZED_JOIN_ROWS = 250_000
+
+
+def _materialize_physical_join_trees(descriptor, relations, matched, filt_rels, *,
+                                     model_name="", kwargs=None):
+    """Materialize Tableau physical SQL join trees into single joined Import tables when star-schema
+    splitting would alter Tableau's aggregated numbers.
+
+    Tableau executes a physical ``<relation type='join'>`` tree (``LEFT``/``INNER``/``RIGHT``/``FULL``)
+    into one flat rowset before evaluating any calculation or aggregation. Splitting a join tree that
+    exhibits 1:many / M:M fanout, ``FULL OUTER`` / ``RIGHT`` joins, row-filtering ``INNER`` joins, or
+    a self-join into separate Power BI tables changes bare ``SUM``/``AVG`` results and drops
+    same-row cross-branch comparisons. Pure M:1 no-fanout ``LEFT`` star joins (``joined_rows ==
+    root_rows``, no self-join, no ``FULL``/``RIGHT``) remain untouched star schemas.
+
+    Executes the exact Tableau SQL join tree via stdlib ``sqlite3`` (strict ANSI SQL ``NULL != NULL``
+    join semantics), writes the joined CSV beside the island's extracted CSVs, and rewrites the
+    descriptor's relations, intra-island relationships, ``logical_fields``, ``table_map``, and
+    ``kwargs`` (``month_trunc_cols``, ``scatter_keys``, ``row_count_tables``) cleanly. Fail-closed:
+    any missing CSV, missing join key, SQL error, or row count above ``_MAX_MATERIALIZED_JOIN_ROWS``
+    leaves that island untouched.
+    """
+    pjts = list((descriptor or {}).get("physical_join_trees") or [])
+    if not pjts:
+        return descriptor, relations, matched, filt_rels, []
+
+    import csv as _csv
+    import os as _os
+    import sqlite3 as _sqlite3
+
+    rel_by_name = {_table_display(r): r for r in relations}
+    csv_by_name = {m["table"]: m["csv_path"] for m in matched if m.get("csv_path")}
+    taken_names_ci = {_table_display(r).lower() for r in relations}
+
+    new_relations = list(relations)
+    new_matched = list(matched)
+    new_rels = list(filt_rels)
+    logical_fields = [dict(lf) for lf in (descriptor.get("logical_fields") or [])]
+    table_map = dict(descriptor.get("table_map") or {})
+    materialized = []
+
+    join_kw = {
+        "left": "LEFT JOIN",
+        "inner": "INNER JOIN",
+        "right": "RIGHT JOIN",
+        "full": "FULL OUTER JOIN",
+    }
+
+    def _q(ident):
+        return '"' + str(ident).replace('"', '""') + '"'
+
+    def _tree_join_types(node):
+        if not isinstance(node, dict):
+            return []
+        if node.get("kind") == "join":
+            return [node.get("join_type", "inner")] + _tree_join_types(node.get("left")) + _tree_join_types(node.get("right"))
+        return []
+
+    def _tree_leaves(node):
+        if not isinstance(node, dict):
+            return []
+        if node.get("kind") == "table":
+            return [(node.get("table"), node.get("orig_table") or node.get("table"))]
+        if node.get("kind") == "join":
+            return _tree_leaves(node.get("left")) + _tree_leaves(node.get("right"))
+        return []
+
+    for pjt in pjts:
+        tree = pjt.get("tree")
+        leaf_pairs = _tree_leaves(tree)
+        if len(leaf_pairs) < 2:
+            continue
+        leaf_names = [t for t, _ in leaf_pairs]
+        orig_by_leaf = {t: o for t, o in leaf_pairs}
+        # Require unique leaf table names in tree and every leaf present with a readable CSV on disk.
+        if len(set(leaf_names)) != len(leaf_names):
+            continue
+        if not all(t in rel_by_name and t in csv_by_name and _os.path.isfile(csv_by_name[t])
+                   for t in leaf_names):
+            continue
+
+        # Build SQLite in-memory database from the island's leaf CSVs.
+        conn = None
+        try:
+            conn = _sqlite3.connect(":memory:")
+            alias_by_leaf = {}
+            headers_by_leaf = {}
+            hdr_ci_by_leaf = {}
+            row_counts = {}
+            for idx, leaf in enumerate(leaf_names):
+                alias = f"__t{idx}"
+                alias_by_leaf[leaf] = alias
+                path = csv_by_name[leaf]
+                with open(path, encoding="utf-8-sig", newline="") as fh:
+                    reader = _csv.reader(fh)
+                    hdr = next(reader, None)
+                    if not hdr:
+                        raise ValueError(f"empty CSV {path}")
+                    rows = [tuple(None if v == "" else v for v in row) for row in reader]
+                # Deduplicate any repeated CSV headers deterministically before CREATE TABLE.
+                clean_hdr = []
+                seen_h = {}
+                for h in hdr:
+                    hl = h.lower()
+                    if hl in seen_h:
+                        seen_h[hl] += 1
+                        clean_hdr.append(f"{h}__{seen_h[hl]}")
+                    else:
+                        seen_h[hl] = 0
+                        clean_hdr.append(h)
+                headers_by_leaf[leaf] = clean_hdr
+                ci_map = {}
+                for h in clean_hdr:
+                    ci_map.setdefault(h.lower(), []).append(h)
+                hdr_ci_by_leaf[leaf] = ci_map
+                col_defs = ", ".join(f"{_q(h)} TEXT" for h in clean_hdr)
+                conn.execute(f"CREATE TABLE {_q(alias)} ({col_defs})")
+                if rows:
+                    ncols = len(clean_hdr)
+                    norm_rows = [
+                        (r[:ncols] if len(r) >= ncols else r + (None,) * (ncols - len(r)))
+                        for r in rows
+                    ]
+                    ph = ", ".join("?" for _ in range(ncols))
+                    conn.executemany(f"INSERT INTO {_q(alias)} VALUES ({ph})", norm_rows)
+                row_counts[leaf] = len(rows)
+            conn.commit()
+
+            def _resolve_csv_col(leaf, col_name):
+                if col_name in headers_by_leaf[leaf]:
+                    return col_name
+                cands = hdr_ci_by_leaf[leaf].get((col_name or "").lower()) or []
+                if len(cands) == 1:
+                    return cands[0]
+                return None
+
+            def _build_from_sql(node):
+                if node.get("kind") == "table":
+                    return _q(alias_by_leaf[node["table"]])
+                jtype = node.get("join_type", "inner")
+                kw = join_kw.get(jtype)
+                if not kw:
+                    raise ValueError(f"unsupported join type {jtype}")
+                left_sql = _build_from_sql(node["left"])
+                right_node = node["right"]
+                right_sql = _build_from_sql(right_node)
+                if right_node.get("kind") == "join":
+                    right_sql = f"({right_sql})"
+                conds = []
+                for lt, lc, rt, rc in node.get("clauses") or []:
+                    lc_h = _resolve_csv_col(lt, lc)
+                    rc_h = _resolve_csv_col(rt, rc)
+                    if not (lc_h and rc_h):
+                        raise ValueError(f"unresolved join key {lt}.{lc} = {rt}.{rc}")
+                    conds.append(
+                        f"{_q(alias_by_leaf[lt])}.{_q(lc_h)} = {_q(alias_by_leaf[rt])}.{_q(rc_h)}"
+                    )
+                if not conds:
+                    raise ValueError("empty join clause")
+                return f"{left_sql} {kw} {right_sql} ON {' AND '.join(conds)}"
+
+            from_sql = _build_from_sql(tree)
+            joined_rows = int(conn.execute(f"SELECT COUNT(*) FROM {from_sql}").fetchone()[0])
+
+            # Check whether this physical join alters row grain or cannot be expressed as a
+            # Power BI relationship (FULL/RIGHT join, measured fanout, INNER row drop, self-join).
+            jtypes = set(_tree_join_types(tree))
+            has_full_or_right = bool(jtypes & {"full", "right"})
+            root_rows = row_counts[leaf_names[0]]
+            max_leaf_rows = max(row_counts.values()) if row_counts else 0
+            csv_paths_norm = [_os.path.normcase(_os.path.abspath(csv_by_name[t])) for t in leaf_names]
+            has_self_join = len(set(csv_paths_norm)) < len(csv_paths_norm)
+            needs_materialization = (
+                has_full_or_right
+                or has_self_join
+                or joined_rows != root_rows
+                or joined_rows > max_leaf_rows
+            )
+            if not needs_materialization or joined_rows <= 0 or joined_rows > _MAX_MATERIALIZED_JOIN_ROWS:
+                continue
+
+            # Choose a clean, unique table name for the joined island.
+            island_ds = (pjt.get("datasource") or rel_by_name[leaf_names[0]].get("source_datasource")
+                         or model_name or leaf_names[0])
+            base_table_name = (str(island_ds).strip() or leaf_names[0])
+            # Release the collapsed leaves' names before checking collision against non-island tables.
+            leaf_set = set(leaf_names)
+            other_taken_ci = {n for n in taken_names_ci if n not in {l.lower() for l in leaf_set}}
+            joined_table_name = base_table_name
+            if joined_table_name.lower() in other_taken_ci:
+                joined_table_name = f"{base_table_name} (Joined)"
+                n_s = 2
+                while joined_table_name.lower() in other_taken_ci:
+                    joined_table_name = f"{base_table_name} (Joined {n_s})"
+                    n_s += 1
+
+            # Build collision-free merged columns (preserving Tableau's own disambiguated
+            # local_name whenever a physical column name collides across leaves in the island).
+            mname_counts = {}
+            for leaf in leaf_names:
+                for col in (rel_by_name[leaf].get("columns") or []):
+                    mn = (col.get("model_name") or col.get("remote_name") or "").strip().lower()
+                    if mn:
+                        mname_counts[mn] = mname_counts.get(mn, 0) + 1
+
+            select_exprs = []
+            merged_cols = []
+            used_cols_ci = set()
+            col_remap = {}      # (leaf_disp, orig_remote_or_model) -> merged_name
+            col_remap_ci = {}   # (leaf_disp.lower(), orig_remote_or_model.lower()) -> merged_name
+
+            for leaf in leaf_names:
+                rel = rel_by_name[leaf]
+                orig_leaf = orig_by_leaf.get(leaf, leaf)
+                for col in (rel.get("columns") or []):
+                    orig_remote = col.get("remote_name") or col.get("model_name")
+                    orig_model = col.get("model_name") or orig_remote
+                    csv_hdr = _resolve_csv_col(leaf, orig_remote)
+                    if not csv_hdr:
+                        continue
+                    if mname_counts.get((orig_model or "").strip().lower(), 0) == 1:
+                        cand = orig_model
+                    elif col.get("local_name"):
+                        cand = clean_col(col["local_name"])
+                    else:
+                        cand = clean_col(f"{orig_model} ({orig_leaf})")
+                    if not cand:
+                        cand = clean_col(f"{orig_model}_{orig_leaf}")
+                    if cand.lower() in used_cols_ci:
+                        cand = clean_col(f"{orig_model} ({orig_leaf})")
+                    if cand.lower() in used_cols_ci:
+                        k_i = 2
+                        while f"{cand} {k_i}".lower() in used_cols_ci:
+                            k_i += 1
+                        cand = f"{cand} {k_i}"
+                    used_cols_ci.add(cand.lower())
+                    select_exprs.append(f"{_q(alias_by_leaf[leaf])}.{_q(csv_hdr)}")
+                    merged_cols.append({
+                        **col,
+                        "remote_name": cand,
+                        "model_name": cand,
+                        "local_name": col.get("local_name") or orig_remote,
+                        "source_relation": orig_leaf,
+                        "source_remote_name": orig_remote,
+                    })
+                    col_remap[(leaf, orig_remote)] = cand
+                    col_remap[(leaf, orig_model)] = cand
+                    col_remap_ci[(leaf.lower(), str(orig_remote).lower())] = cand
+                    col_remap_ci[(leaf.lower(), str(orig_model).lower())] = cand
+
+            if not merged_cols:
+                continue
+
+            # Write joined CSV beside the island's first leaf CSV.
+            out_dir = _os.path.dirname(_os.path.abspath(csv_by_name[leaf_names[0]]))
+            safe_stem = re.sub(r"[^0-9A-Za-z._-]+", "_", joined_table_name).strip("_") or "Joined"
+            joined_csv_path = _os.path.join(out_dir, f"Joined_{safe_stem}.csv")
+            cur = conn.execute(f"SELECT {', '.join(select_exprs)} FROM {from_sql}")
+            with open(joined_csv_path, "w", encoding="utf-8", newline="") as out_fh:
+                writer = _csv.writer(out_fh)
+                writer.writerow([c["remote_name"] for c in merged_cols])
+                for row in cur:
+                    writer.writerow(["" if v is None else v for v in row])
+
+            # Replace the island's leaf relations with the single materialized joined relation.
+            first_rel = rel_by_name[leaf_names[0]]
+            merged_rel = {
+                "kind": "table",
+                "name": joined_table_name,
+                "item": joined_table_name,
+                "columns": merged_cols,
+                "connection": None,
+                "flatfile_path": joined_csv_path,
+                **({"source_datasource": first_rel["source_datasource"]}
+                   if first_rel.get("source_datasource") is not None else {}),
+                "materialized_physical_join": True,
+                "physical_join_source_tables": list(leaf_names),
+                "physical_join_rows": joined_rows,
+            }
+            replaced = False
+            updated_rels = []
+            for r in new_relations:
+                d_r = _table_display(r)
+                if d_r in leaf_set:
+                    if not replaced:
+                        updated_rels.append(merged_rel)
+                        replaced = True
+                    continue
+                updated_rels.append(r)
+            new_relations = updated_rels
+            rel_by_name = {_table_display(r): r for r in new_relations}
+            taken_names_ci = {_table_display(r).lower() for r in new_relations}
+
+            new_matched = [m for m in new_matched if m["table"] not in leaf_set]
+            new_matched.append({"table": joined_table_name, "csv_path": joined_csv_path})
+            csv_by_name[joined_table_name] = joined_csv_path
+
+            # Drop intra-island relationships; remap any cross-island endpoint if present.
+            updated_edges = []
+            for edge in new_rels:
+                ft, tt = edge.get("from_table"), edge.get("to_table")
+                if ft in leaf_set and tt in leaf_set:
+                    continue
+                e2 = dict(edge)
+                if ft in leaf_set:
+                    mc = col_remap_ci.get((ft.lower(), str(edge.get("from_col") or "").lower()))
+                    if not mc:
+                        continue
+                    e2["from_table"] = joined_table_name
+                    e2["from_col"] = mc
+                if tt in leaf_set:
+                    mc = col_remap_ci.get((tt.lower(), str(edge.get("to_col") or "").lower()))
+                    if not mc:
+                        continue
+                    e2["to_table"] = joined_table_name
+                    e2["to_col"] = mc
+                updated_edges.append(e2)
+            new_rels = updated_edges
+
+            # Rewrite logical_fields targeting any collapsed leaf of this island.
+            updated_lf = []
+            for lf in logical_fields:
+                lt = lf.get("table")
+                if lt in leaf_set:
+                    mc = (col_remap.get((lt, lf.get("physical_col")))
+                          or col_remap_ci.get((lt.lower(), str(lf.get("physical_col") or "").lower())))
+                    if mc:
+                        updated_lf.append({
+                            **lf,
+                            "table": joined_table_name,
+                            "physical_col": mc,
+                            "model_col": mc,
+                        })
+                    # Drop unmapped (pruned) physical columns on collapsed leaves rather than dangling.
+                    continue
+                updated_lf.append(lf)
+            logical_fields = updated_lf
+
+            # Rewrite table_map entries whose consolidated target was one of this island's leaves.
+            for tk, tv in list(table_map.items()):
+                if tv in leaf_set:
+                    table_map[tk] = joined_table_name
+            for leaf in leaf_names:
+                orig_l = orig_by_leaf.get(leaf, leaf)
+                if island_ds:
+                    table_map.setdefault(f"{island_ds}||{orig_l}", joined_table_name)
+
+            # Rewrite optional kwargs specs (scatter_keys, row_count_tables) referencing leaves.
+            if isinstance(kwargs, dict):
+                if kwargs.get("scatter_keys"):
+                    new_sk = []
+                    for sk in kwargs["scatter_keys"]:
+                        if isinstance(sk, dict) and sk.get("table") in leaf_set:
+                            t_old = sk["table"]
+                            remapped_cols = [
+                                col_remap_ci.get((t_old.lower(), str(c).lower()), c)
+                                for c in (sk.get("columns") or [])
+                            ]
+                            new_sk.append({**sk, "table": joined_table_name, "columns": remapped_cols})
+                        else:
+                            new_sk.append(sk)
+                    kwargs["scatter_keys"] = new_sk
+                if kwargs.get("row_count_tables"):
+                    new_rct = []
+                    for rc_item in kwargs["row_count_tables"]:
+                        if isinstance(rc_item, dict) and rc_item.get("table") in leaf_set:
+                            new_rct.append({**rc_item, "table": joined_table_name})
+                        elif isinstance(rc_item, str) and rc_item in leaf_set:
+                            new_rct.append(joined_table_name)
+                        else:
+                            new_rct.append(rc_item)
+                    kwargs["row_count_tables"] = new_rct
+
+            materialized.append({
+                "datasource": island_ds,
+                "table": joined_table_name,
+                "source_tables": list(leaf_names),
+                "join_types": sorted(jtypes),
+                "root_rows": root_rows,
+                "joined_rows": joined_rows,
+                "csv_path": joined_csv_path,
+            })
+        except Exception:
+            # Fail-closed: leave this island as its original star-schema leaf tables.
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not materialized:
+        return descriptor, relations, matched, filt_rels, []
+
+    new_desc = {
+        **descriptor,
+        "logical_fields": logical_fields,
+        **({"table_map": table_map} if table_map else {}),
+        "materialized_physical_joins": materialized,
+    }
+    return new_desc, new_relations, new_matched, new_rels, materialized
+
+
 def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calcs=None,
                                 dim_calcs=None, **kwargs):
     """Assemble a LOCAL Import semantic model whose tables read from on-disk CSV files.
@@ -7296,6 +7734,13 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
     # alias-remap) so the emitted TMDL + Csv.Document type-transform never reference a missing header.
     new_relations, column_reconcile = _reconcile_local_csv_columns(new_relations, matched)
 
+    # Materialize Tableau physical SQL join trees (<relation type='join'>) that have measured fanout,
+    # FULL/RIGHT joins, row-filtering INNER joins, or self-joins into single joined CSV tables so
+    # bare SUM/AVG/COUNTD/cross-branch filters match Tableau's exact rowset and numbers.
+    descriptor, new_relations, matched, filt_rels, materialized_joins = _materialize_physical_join_trees(
+        descriptor, new_relations, matched, filt_rels, model_name=model_name, kwargs=kwargs,
+    )
+
     # With the data materialized, MEASURE each join's "one" side instead of inferring it from column
     # names -- this settles keys no naming rule could ever recognise (``SKU``, ``Email``) and, just as
     # importantly, demotes a column merely NAMED ``Id`` that turns out to be non-unique, which Power
@@ -7326,6 +7771,7 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
         "matched_count": len(matched),
         "extract_guid_fallback": extract_guid_fallback,
         "column_reconcile": column_reconcile,
+        **({"materialized_physical_joins": materialized_joins} if materialized_joins else {}),
     }
     return result
 

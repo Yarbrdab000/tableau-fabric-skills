@@ -14,6 +14,32 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.445.0` -> `2.446.0`): Faithful Tableau physical SQL join tree materialization (`LEFT`/`INNER`/`RIGHT`/`FULL OUTER` + self-joins), ANSI SQL NULL restoration on joined CSVs, per-column `source_relation` field mapping, same-table matrix column sorting, and boolean typing on assisted-approved calculated columns.**
+  Added `connection_to_m._extract_physical_join_tree` (with consolidated table-rename propagation
+  preserving original `orig_table` provenance) to parse Tableau's exact binary `<relation type='join'>`
+  AST (`left`/`inner`/`right`/`full` with single or `AND`-composite equality clauses; fail-closed on
+  non-equality predicates). Added `assemble_model._materialize_physical_join_trees` in
+  `assemble_local_import_model` so any physical join tree exhibiting measured 1:many / M:M fanout,
+  `FULL OUTER` / `RIGHT` joins, row-filtering `INNER` joins, or self-joins materializes as a single
+  joined Import table via stdlib `sqlite3` (strict ANSI SQL `NULL != NULL` join semantics, capped at
+  250,000 rows, leaving pure no-fanout M:1 `LEFT` star joins untouched), rewriting `logical_fields`,
+  `table_map`, `month_trunc_cols`, `scatter_keys`, `row_count_tables`, and intra-island relationships
+  cleanly. Added `Table.ReplaceValue(..., "", null, ...)` on string columns of materialized physical-join
+  CSVs in `connection_to_m.emit_flatfile_source` so unmatched `LEFT`/`FULL OUTER` cells load as true
+  DAX `BLANK()` rather than empty string `""` (fixing `+1` inflation in `DISTINCTCOUNTNOBLANK` and
+  `SUMMARIZE` blank-skipping). Carried per-column `source_relation` / `source_remote_name` through
+  `build_model_manifest`, `month_trunc_columns`, and `migrate_estate._field_map_from_model` (clearing
+  21 false field-ambiguity warnings on collapsed multi-table islands), added same-table sort-key
+  support to `migrate_estate._apply_matrix_column_sorts`, and honored explicit boolean `dtype` on
+  `approved_calc_dax` calculated columns so second-compiler boolean filters wire automatically into PBIR.
+  Verified live in Power BI Desktop 2.161.602.0 across all 5 dashboards of `Salesforce Nonprofit Case
+  Management.twbx` (`Service Delivery`: `890` vs `PY 984` `-9.6%`, `35.6` vs `PY 75.7`, providers
+  `290/128/83/0/389`; `Intake`: `Avg. Days to Close = 29`, `Open Intakes = 548`, `Waitlisted = 20`,
+  `Days to Close = 879/1,157/437/156/142`; `Assessments`: `112`, `4.3%`, `Service Efficacy 9/8, 9/10,
+  12/7`; `Staff Capacity`: `320`, `2,895`, `17.3%`, `15`, Alex `2.3%`; `Clients`: `274`, `802`, exact
+  deduplicated `Client Program Mix` triangle; `167/169 = 98.8%` calcs) and across the full 34-workbook
+  corpus (`34/34` viz built, `305/312 = 97.8%` calcs, `92 rebuilt / 81 warned`, `0` ref drops).
+
 - **`tableau-migration` (skill `2.444.0` -> `2.445.0`): Global data-integrity hardening — Power BI scaled-format suffix quoting (`#,##0,"K"`), M:1 `RELATED()` inside `COUNTD(IF ...)`, role-playing `(Year, Month)` & calculated-date monthly companions, dynamic `source-field` string list parameters, and parameter/text row-predicate visual filter wrapping.**
   Added `tmdl_generate.normalize_pbi_format_string` (and `twb_to_pbir._pbi_safe_number_format`) to
   quote unquoted alphabetic scaling suffixes after trailing scaling commas (e.g. `#,##0,K` ->
