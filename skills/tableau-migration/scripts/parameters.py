@@ -1301,7 +1301,8 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
             e_table, e_col = synth.aggregate(table, col)
             e_is_measure = True
         else:
-            e_table, e_col, e_is_measure = table, col, is_measure
+            e_table = table or (synth.measures_table if is_measure else table)
+            e_col, e_is_measure = col, is_measure
         ref = dax_ref(e_table, e_col, measure=e_is_measure)
         entries.append((label, ref, order_i))
         # ``ref`` is carried on the struct entry because it is the VALUE the hidden Fields column
@@ -1625,7 +1626,8 @@ def extract_field_swap_calcs(xml):
     return out
 
 
-def field_locator_from_resolver(resolve, *, measure_names=None, calc_column_homes=None):
+def field_locator_from_resolver(resolve, *, measure_names=None, calc_column_homes=None,
+                                measure_aliases=None):
     """Adapt a model field resolver into the ``field_locator`` ``emit_field_parameters`` expects.
 
     ``resolve(caption) -> (table, clean_col, tmdl_type) | None`` is the orchestrator's M field
@@ -1655,6 +1657,10 @@ def field_locator_from_resolver(resolve, *, measure_names=None, calc_column_home
     A field that does not resolve returns ``None`` (the branch is dropped fail-closed).
     """
     by_name = {(m or "").strip().lower(): m for m in (measure_names or [])}
+    for alias, target in (measure_aliases or {}).items():
+        ak = (alias or "").strip().strip("[]").strip().lower()
+        if ak and target and ak not in by_name:
+            by_name[ak] = target
     by_col = {}
     for c, v in (calc_column_homes or {}).items():
         if not c:

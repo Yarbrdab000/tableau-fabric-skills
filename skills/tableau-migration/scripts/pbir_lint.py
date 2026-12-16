@@ -990,6 +990,79 @@ def _lint_query_state_present(parts):
     return problems
 
 
+_CHART_FIT_TYPES = frozenset({
+    "clusteredBarChart", "barChart", "clusteredColumnChart", "columnChart",
+    "hundredPercentStackedBarChart", "hundredPercentStackedColumnChart",
+    "lineChart", "areaChart", "stackedAreaChart", "hundredPercentStackedAreaChart",
+    "lineClusteredColumnComboChart", "lineStackedColumnComboChart",
+    "scatterChart", "pieChart", "donutChart", "treemap", "funnel", "gauge",
+    "waterfallChart", "ribbonChart", "azureMap", "map", "filledMap", "shapeMap",
+})
+_MIN_CHART_HEIGHT_PX = 24.0
+_MIN_TABLE_PX_PER_COL = 32.0
+_MIN_TABLE_FIT_COLS = 4
+
+
+def _lint_layout_fit(parts):
+    """Validity/Fit R13 (#186): catch near-invisible orphan charts (< 24px tall) and unreadable
+    multi-column tables (< 32px per visible column on >= 4 visible columns, excluding hidden
+    conditional-formatting driver projections).
+    """
+    problems = []
+    for path in sorted(parts):
+        if not path.endswith("visual.json"):
+            continue
+        doc = _load_json(parts, path)
+        if not isinstance(doc, dict):
+            continue
+        vis = doc.get("visual")
+        pos = doc.get("position")
+        if not (isinstance(vis, dict) and isinstance(pos, dict)):
+            continue
+        vt = vis.get("visualType")
+        w = pos.get("width")
+        h = pos.get("height")
+        if vt in _CHART_FIT_TYPES and isinstance(h, (int, float)) and h < _MIN_CHART_HEIGHT_PX:
+            problems.append(
+                "%s: PBIR_CHART_HEIGHT_BELOW_FLOOR -- %r height %.2fpx < %.0fpx minimum "
+                "(chart renders as a near-invisible sliver)" % (path, vt, float(h), _MIN_CHART_HEIGHT_PX))
+        if vt in ("tableEx", "pivotTable") and isinstance(w, (int, float)) and w > 0:
+            qs = ((vis.get("query") or {}).get("queryState")) or {}
+            # Identify hidden zero-width / formatting-driver columns so they don't inflate visible count.
+            zero_width_refs = set()
+            for cw in ((vis.get("objects") or {}).get("columnWidth") or []):
+                if not isinstance(cw, dict):
+                    continue
+                val = (((cw.get("properties") or {}).get("value") or {}).get("expr") or {}).get("Literal", {}).get("Value")
+                meta = ((cw.get("selector") or {}).get("metadata"))
+                if meta and val is not None:
+                    try:
+                        if float(str(val).rstrip("DLdl")) <= 0:
+                            zero_width_refs.add(str(meta))
+                    except ValueError:
+                        pass
+            visible_cols = 0
+            for role, spec in qs.items():
+                if role in ("Tooltips",):
+                    continue
+                for proj in ((spec or {}).get("projections") or []):
+                    if not isinstance(proj, dict):
+                        continue
+                    qref = str(proj.get("queryRef") or "")
+                    nqr = str(proj.get("nativeQueryRef") or "")
+                    if qref in zero_width_refs:
+                        continue
+                    if "(Color)" in nqr or "(Colour)" in nqr or "ColorRule" in qref or "ColourRule" in qref:
+                        continue
+                    visible_cols += 1
+            if visible_cols >= _MIN_TABLE_FIT_COLS and (float(w) / visible_cols) < _MIN_TABLE_PX_PER_COL:
+                problems.append(
+                    "%s: PBIR_TABLE_WIDTH_BELOW_COLUMN_FLOOR -- %r width %.1fpx holds %d visible "
+                    "columns (%.1fpx/col < %.0fpx minimum)"
+                    % (path, vt, float(w), visible_cols, float(w) / visible_cols, _MIN_TABLE_PX_PER_COL))
+    return problems
+
+
 def lint_pbir_parts(parts, model_surface=None):
     """Return a list of PBIR validity violations for an emitted ``{path: content}`` parts dict.
 
@@ -1010,6 +1083,7 @@ def lint_pbir_parts(parts, model_surface=None):
             + _lint_dangling_select_refs(parts)
             + _lint_invisible_ink(parts)
             + _lint_fill_rules(parts)
+            + _lint_layout_fit(parts)
             + lint_visual_model_bindings(parts, model_surface))
 
 

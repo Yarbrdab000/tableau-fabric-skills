@@ -3814,11 +3814,16 @@ def _measure_value_member_ids(view, ds_default, used_instances=None):
         # list is the removed set -- reading it as the keep-list would surface the wrong measures.
         # A CHILDLESS level-members narrows nothing at all and is handled separately.
         manual, nonmanual, all_members = None, False, False
+        direct_members = []
         for child in _children_local(filt, "groupfilter"):
             fn = child.get("function")
             op = _attr_local(child, "op")
             if fn == "union" and op == "manual":
                 manual = child
+            elif fn == "member" and child.get("member"):
+                ds, fid = _split_token_attr(child.get("member"))
+                if fid:
+                    direct_members.append((ds or ds_default, fid))
             elif fn == "level-members" and not _children_local(child, "groupfilter"):
                 all_members = True
             elif fn in ("except", "level-members") or (fn == "union" and op != "manual"):
@@ -3827,6 +3832,8 @@ def _measure_value_member_ids(view, ds_default, used_instances=None):
             mem = members_of(manual)
             if mem:
                 return mem, "ok"
+        if direct_members and not nonmanual:
+            return direct_members, "ok"
         if nonmanual:
             return [], "exclude"
         if all_members:
@@ -3885,7 +3892,8 @@ def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_ca
 
 
 def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, status,
-                          dims_rows, dims_cols, worksheet, warnings):
+                          dims_rows, dims_cols, worksheet, warnings, *,
+                          has_model_binding=False):
     """Route a Measure Values worksheet to a native visual.
 
     Returns ``(visual_type, inject_shelf, note)`` where ``inject_shelf`` is the IR shelf the
@@ -3914,11 +3922,37 @@ def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, stat
         return VT_UNSUPPORTED, None, None
 
     if has_param_swap:
-        warnings.append(_warn(
-            "worksheet", worksheet,
-            "Measure Values members are parameter-driven swap calculations; a faithful "
-            "field-parameter rebuild is deferred (skipped)"))
-        return VT_UNSUPPORTED, None, None
+        if not has_model_binding:
+            warnings.append(_warn(
+                "worksheet", worksheet,
+                "Measure Values members are parameter-driven swap calculations; a faithful "
+                "field-parameter rebuild is deferred (skipped)"))
+            return VT_UNSUPPORTED, None, None
+        # Parameter-driven Measure Values swap (#171 Idiom B): with a migrated model in hand,
+        # route to the native chart/matrix matching mark + axis dimensions and project the swap
+        # measure(s) onto the value shelf so _crosscheck_report_refs expands any Field-Parameter-
+        # consumed swap into a native NAMEOF fieldParameters binding (or keeps a live SWITCH measure).
+        if values_on_text:
+            vt = VT_MATRIX if (dims_rows or dims_cols) else VT_CARD
+            shelf = "cols" if (dims_rows and not dims_cols) else "rows"
+        elif m == "line":
+            vt = VT_LINE
+            shelf = "rows" if values_at == "rows" else ("cols" if values_at == "cols" else "rows")
+        elif m == "area":
+            vt = VT_AREA
+            shelf = "rows" if values_at == "rows" else ("cols" if values_at == "cols" else "rows")
+        elif dims_cols and not dims_rows:
+            vt, shelf = VT_COLUMN, "rows"
+        elif dims_rows and not dims_cols:
+            vt, shelf = VT_BAR, "cols"
+        elif dims_rows and dims_cols:
+            vt = VT_COLUMN if values_at == "rows" else (VT_BAR if values_at == "cols" else VT_MATRIX)
+            shelf = "rows" if values_at == "rows" else "cols"
+        else:
+            vt, shelf = VT_CARD, "cols"
+        note = (f"Measure Values parameter-driven measure swap -> {len(members)} member(s); "
+                f"binds to model Field Parameter or live SWITCH measure")
+        return vt, shelf, note
 
     # Path-mark "bar hack": a Line mark with Measure Names on Path (often padded by a dummy
     # constant member) fakes vertical bars. Tier-1 stays MARK-FAITHFUL -- drop the literal
@@ -6340,7 +6374,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             used_instances=_placed_instance_ids(rows_text, cols_text, all_panes))
         visual_type, inject_shelf, fidelity_note = _route_measure_values(
             mark, locs, members, dummy_count, has_param_swap, mv_status,
-            dims_rows, dims_cols, name, warnings)
+            dims_rows, dims_cols, name, warnings,
+            has_model_binding=(measure_binding is not None or column_binding is not None))
         if visual_type != VT_UNSUPPORTED:
             if inject_shelf == "rows":
                 rows = rows + members
@@ -7513,7 +7548,7 @@ def _select_title_banner(candidates, ext_w, ext_h):
     return picks[0]
 
 
-def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
+def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT, ws_by_name=None):
     name = db.get("name")
     size_el = _first(db, "size")
     size = {"w": None, "h": None, "min_w": None, "min_h": None, "sizing_mode": None}
@@ -7848,10 +7883,30 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT):
             # scope; the emit path consumes it as a lookup rather than re-parsing the XML.
             "layout_plan": _build_layout_plan(
                 db, size, layout, device_zones,
-                density=len(zones) + len(filter_zones) + len(param_controls))}
+                density=len(zones) + len(filter_zones) + len(param_controls),
+                ws_by_name=ws_by_name)}
 
 
-def _build_layout_plan(db, size, layout, device_zones, density=0):
+def _worksheet_visible_col_count(ws):
+    """Count visible projected columns on a table/matrix worksheet for #186 width reservation."""
+    if not isinstance(ws, dict):
+        return 0
+    vt = ws.get("visual_type")
+    if vt not in (VT_TABLE, VT_MATRIX):
+        return 0
+    seen = set()
+    for shelf in ("rows", "cols", "values", "text"):
+        for f in (ws.get(shelf) or []):
+            if not isinstance(f, dict):
+                continue
+            cap = str(f.get("caption") or f.get("field_id") or "")
+            if "(Color)" in cap or "(Colour)" in cap:
+                continue
+            seen.add((f.get("entity"), f.get("property"), f.get("caption")))
+    return len(seen)
+
+
+def _build_layout_plan(db, size, layout, device_zones, density=0, ws_by_name=None):
     """Solve this dashboard's zone tree into a plan, or ``None`` (legacy engine / fail-closed).
 
     Solved against ``_dense_dash_page_dims(size, density)`` -- the exact page the emit path derives
@@ -7863,8 +7918,21 @@ def _build_layout_plan(db, size, layout, device_zones, density=0):
         return None
     try:
         page_w, page_h = _dash_page_dims(size)
+        min_for_leaf = None
+        if ws_by_name:
+            import layout_solve as _ls
+            def _ws_aware_min(node):
+                mw, mh = _ls.default_min_for_leaf(node)
+                if (node.get("leaf_kind") or "worksheet") == "worksheet":
+                    ws = ws_by_name.get(node.get("name"))
+                    cols = _worksheet_visible_col_count(ws)
+                    if cols >= 4:
+                        mw = max(mw, min(page_w * 0.85, cols * 48.0))
+                return (mw, mh)
+            min_for_leaf = _ws_aware_min
         plan = _layout_plan.build_plan(db, device_zones=device_zones,
-                                       page_w=page_w, page_h=page_h)
+                                       page_w=page_w, page_h=page_h,
+                                       min_for_leaf=min_for_leaf)
         return _scale_layout_plan(plan, _dense_dash_scale(size, density))
     except Exception:  # pragma: no cover - defensive; the solver is never allowed to break emit
         return None
@@ -8668,7 +8736,7 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
         db_elems.extend(_children_local(h, "dashboard"))
     dashboards = []
     for db in db_elems:
-        parsed = _parse_dashboard(db, worksheet_names, warnings, layout=layout)
+        parsed = _parse_dashboard(db, worksheet_names, warnings, layout=layout, ws_by_name=ws_by_name)
         for z in parsed["zones"]:
             target = ws_by_name.get(z["worksheet"])
             if (target and target["visual_type"] == VT_UNSUPPORTED
@@ -17398,6 +17466,7 @@ def _fp_seed_projection(entry):
     """
     table, col, label = entry["table"], entry["column"], entry["label"]
     if entry.get("is_measure"):
+        table = table or "_Measures"
         field = {"Measure": {"Expression": {"SourceRef": {"Entity": table}}, "Property": col}}
     else:
         field = {"Column": {"Expression": {"SourceRef": {"Entity": table}}, "Property": col}}

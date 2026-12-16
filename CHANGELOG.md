@@ -14,6 +14,9 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.448.0` -> `2.449.0`): Parameter-driven measure-swap Field Parameters (`#171`) & PBIR layout-fit guardrails (`#186`).**
+  Added `measure_aliases` to `parameters.field_locator_from_resolver` (supplied by `assemble_model` from Tableau internal calc IDs like `[Calculation_10]`) so parameter-driven measure swaps emit native `NAMEOF([Measure])` Field Parameter tables even when branches reference internal calc IDs; defaulted `table="_Measures"` on existing-measure Field Parameter entries and `twb_to_pbir._fp_seed_projection` to eliminate `"Entity": null` / `"queryRef": "None.<Measure>"` seed projections (0 errors under `powerbi-report-author validate`); extracted single-member `<groupfilter function='member'>` `:Measure Names` filters and routed `has_param_swap` worksheets to native visuals so `_crosscheck_report_refs` binds them to `fieldParameters`; added `pbir_lint._lint_layout_fit` (R13: chart height floor `< 24px` and `>= 4`-visible-column table width floor `< 32px/col`, excluding hidden color-driver/zero-width columns, 0 false positives across the 34-workbook corpus) plus visible-column-aware `min_for_leaf` reservations in `twb_to_pbir._build_layout_plan`.
+
 - **`tableau-migration` (skill `2.447.0` -> `2.448.0`): Member-list & condition Tableau Sets, PBIR set-filter binding, `.hyper` extract model-object/synthetic-ref parity, and `Bar` mark fallbacks (#185, #192).**
   Extended `tmdl_generate._parse_set_object` and `resolve_set_object` beyond Top-N sets to also
   translate **member-list sets** (`union`/`member`/`except` -> `EXACT`/`IN`/`NOT` boolean columns)

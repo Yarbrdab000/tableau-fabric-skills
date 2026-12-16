@@ -6526,8 +6526,15 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
                 if _tid and _tid not in calc_column_homes:
                     calc_column_homes[_tid] = (_home_t, _nm)
                 _cch_changed = True
+    measure_aliases = {}
+    for _mc in (calcs or []):
+        _mname = (_mc.get("name") or _mc.get("caption") or "").strip()
+        _min = (_mc.get("internal_name") or "").strip().strip("[]").strip()
+        if _mname and _min:
+            measure_aliases[_min.lower()] = _mname
     field_locator = field_locator_from_resolver(
-        resolve, measure_names=measure_names, calc_column_homes=calc_column_homes)
+        resolve, measure_names=measure_names, calc_column_homes=calc_column_homes,
+        measure_aliases=measure_aliases)
     # Island-scoped locator for field swaps -- the field-parameter peer of the ``resolve_for`` the
     # measure and calculated-column paths already use. In a CONSOLIDATED workbook a swap branch's
     # caption (e.g. ``Program Name``) is exposed by several island copies of the same physical table,
@@ -6545,7 +6552,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
             r = _raw_scoped_resolver(ds)
             _swap_locator_cache[ds] = (
                 field_locator_from_resolver(r, measure_names=measure_names,
-                                            calc_column_homes=calc_column_homes)
+                                            calc_column_homes=calc_column_homes,
+                                            measure_aliases=measure_aliases)
                 if r is not None else None)
         return _swap_locator_cache[ds]
 
