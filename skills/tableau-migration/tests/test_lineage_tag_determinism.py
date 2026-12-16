@@ -116,15 +116,21 @@ def test_the_group_bin_splice_restabilizes():
     """Pins the call at the site, not just the function's existence.
 
     ``enrich_table_tmdl`` runs after ``assemble_model`` has already stabilized, so without a second
-    pass the harvested column's host table churns on every build.
+    pass the harvested column's host table churns on every build. Re-pointed at
+    ``_splice_harvest_calc_columns`` after 2.448.0 extracted the shared splice helper for both the
+    live/M and local-Import (.hyper) paths.
     """
     import assemble_model as A
 
     src = inspect.getsource(A)
-    i = src.find("enrich_table_tmdl(harvest_parts[_path]")
-    assert i > 0, "the Group/Bin splice site moved; re-point this pin rather than deleting it"
-    assert "T.stabilize_lineage_tags(harvest_parts)" in src[i:i + 1500], (
-        "the Group/Bin splice no longer re-stabilizes; harvested calc columns will churn")
+    i = src.find("def _splice_harvest_calc_columns(")
+    assert i > 0, "the Group/Bin/Set splice helper moved; re-point this pin rather than deleting it"
+    body = src[i:i + 1800]
+    assert "T.enrich_table_tmdl(" in body, "splice helper no longer calls enrich_table_tmdl"
+    assert "T.stabilize_lineage_tags(parts)" in body, (
+        "the Group/Bin/Set splice no longer re-stabilizes; harvested calc columns will churn")
+    assert src.count("_splice_harvest_calc_columns(") >= 3, (
+        "expected helper def + call sites in both migrate_tds_to_semantic_model and assemble_local_import_model")
 
 
 def test_the_wrapper_measure_splice_restabilizes_via_the_module_it_actually_imports():

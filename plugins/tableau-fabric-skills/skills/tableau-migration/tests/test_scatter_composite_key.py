@@ -187,16 +187,19 @@ def test_bound_extract_scatter_requires_both_columns_on_its_materialized_table(
     table = (model / "definition" / "tables" / "Shipments.tmdl").read_text(encoding="utf-8-sig")
     [part] = report.glob("definition/pages/*/visuals/*/visual.json")
     visual = json.loads(part.read_bytes())["visual"]
-    assert visual["visualType"] == "scatterChart"
-    roles = visual["query"]["queryState"]
-    assert {"X", "Y"} <= roles.keys()
     if missing_model_column:
         assert "\tcolumn Segment\n" not in table
         assert key not in table
-        assert "Category" not in roles
-        assert any("DataViewMappingError_ScatterGroupingValues" in p
-                   for p in result["viz_lint"]["problems"])
+        # Since 2.447.0 (#173/#195), a scatterChart whose sole grouping column was dropped is
+        # demoted to a queryless placeholder textbox rather than shipped broken to Desktop.
+        assert visual["visualType"] == "textbox"
+        assert "query" not in visual
+        drops = result.get("pbip_ref_drops") or []
+        assert any(d.get("emptied") and d.get("severity") == "blocking" for d in drops)
     else:
+        assert visual["visualType"] == "scatterChart"
+        roles = visual["query"]["queryState"]
+        assert {"X", "Y"} <= roles.keys()
         assert f"column '{key}' =" in table
         assert "FORMAT('Shipments'[Shipment]" in table and "FORMAT('Shipments'[Segment]" in table
         [binding] = roles["Category"]["projections"]

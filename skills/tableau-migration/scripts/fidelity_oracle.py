@@ -1309,17 +1309,80 @@ def score_report(twb, pbir, engine_report=None, field_aliases=None, relationship
         non_slicers = [v for v in page["visuals"] if not v["is_slicer"]]
         pairs = _greedy_pair(dash_ws, non_slicers, zone_by_ws)
         vidx = {v["name"]: v for v in page["visuals"]}
+        paired_vnames = {vn for _wsn, vn, _sim in pairs}
+        unpaired_data = [
+            v for v in non_slicers
+            if v["name"] not in paired_vnames
+            and v.get("visual_type") not in ("textbox", "image", "shape", "actionButton")
+            and isinstance(v.get("position"), dict)
+        ]
+        used_split_siblings = set()
+        cw = page.get("width")
+        ch = page.get("height")
         for wsn, vn, _sim in pairs:
             ws = ws_by_name[wsn]
             v = vidx[vn]
             zone = zone_by_ws.get(wsn)
-            res = _score_pair(ws, v, zone, page.get("width"), page.get("height"),
+            scored_v = v
+            split_siblings = []
+            # Multi-tile split worksheets (#169 instrument fix): a single Tableau zone intentionally
+            # emitted as a Measure-Names horizontal strip or a KPI-card + sparkline vertical stack
+            # produces N PBIR visuals inside that zone; scoring only 1 tile against the full zone
+            # width/height fabricates 77-1040px ghost drift. Union any unmatched sibling tiles whose
+            # rects sit cleanly (>= 80% area) inside the paired Tableau zone.
+            zn = (zone or {}).get("nposition")
+            if zn and cw and ch and isinstance(v.get("position"), dict):
+                zx = zn["x"] * cw
+                zy = zn["y"] * ch
+                zw = zn["w"] * cw
+                zh = zn["h"] * ch
+                vp = v["position"]
+                vx1, vy1 = vp["x"], vp["y"]
+                vx2, vy2 = vx1 + vp["w"], vy1 + vp["h"]
+                for u in unpaired_data:
+                    if u["name"] in used_split_siblings:
+                        continue
+                    up = u["position"]
+                    if up["w"] <= 0 or up["h"] <= 0:
+                        continue
+                    ix = max(0.0, min(up["x"] + up["w"], zx + zw) - max(up["x"], zx))
+                    iy = max(0.0, min(up["y"] + up["h"], zy + zh) - max(up["y"], zy))
+                    area_in = (ix * iy) / (up["w"] * up["h"])
+                    horiz_in = ix / up["w"]
+                    same_row_band = (abs(up["y"] - vp["y"]) <= 8.0 and abs(up["h"] - vp["h"]) <= 8.0)
+                    same_type = u.get("visual_type") == v.get("visual_type")
+                    kpi_pair = (
+                        {u.get("visual_type"), v.get("visual_type")} & {"cardVisual", "card"}
+                        and abs(up["x"] - vp["x"]) <= 8.0
+                        and abs(up["w"] - vp["w"]) <= 8.0
+                    )
+                    if (same_type and (area_in >= 0.80 or (horiz_in >= 0.80 and same_row_band))) or (kpi_pair and area_in >= 0.80):
+                        split_siblings.append(u)
+                if split_siblings:
+                    for u in split_siblings:
+                        used_split_siblings.add(u["name"])
+                        up = u["position"]
+                        vx1 = min(vx1, up["x"])
+                        vy1 = min(vy1, up["y"])
+                        vx2 = max(vx2, up["x"] + up["w"])
+                        vy2 = max(vy2, up["y"] + up["h"])
+                    scored_v = dict(v)
+                    scored_v["position"] = {"x": vx1, "y": vy1, "w": vx2 - vx1, "h": vy2 - vy1}
+                    scored_v["nposition"] = {
+                        "x": vx1 / cw, "y": vy1 / ch,
+                        "w": (vx2 - vx1) / cw, "h": (vy2 - vy1) / ch,
+                    }
+            res = _score_pair(ws, scored_v, zone, cw, ch,
                               relationships=relationships)
+            if split_siblings and isinstance(res.get("placement"), dict):
+                res["placement"]["split_siblings"] = len(split_siblings)
             res["page"] = page["display"]
             res["dashboard"] = dash["name"]
             res["engine_intent"] = engine_intent.get(wsn)
             visual_results.append(res)
             matched_visuals.add((page["name"], vn))
+            for u in split_siblings:
+                matched_visuals.add((page["name"], u["name"]))
             placed_worksheets.add(wsn)
         # Slicers on this page -> advisory filter-fidelity records.
         for v in page["visuals"]:

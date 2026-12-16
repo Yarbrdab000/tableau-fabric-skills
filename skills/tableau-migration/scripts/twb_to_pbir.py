@@ -9764,8 +9764,13 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
         # collapsed drill hierarchy that plots one point per YEAR, each summing its months.
         cat = _collapse_date_part_axis(cat, warnings, ws["name"])
         if cat:
-            state["Category"] = {"projections": _role_projections(
-                cat, model_table, field_map, used_refs)}
+            cat_projs = _role_projections(cat, model_table, field_map, used_refs)
+            if len(cat_projs) >= 2:
+                # Expand multi-level discrete categories on line/area axes just like bar/column
+                # (#191) so Power BI opens at the full authored detail grain instead of level 1.
+                for cp in cat_projs:
+                    cp["active"] = True
+            state["Category"] = {"projections": cat_projs}
         if val:
             state["Y"] = {"projections": _role_projections(
                 val, model_table, field_map, used_refs)}
@@ -15013,6 +15018,12 @@ def _suppress_zoom_sliders(visual, vtype, continuous_axis=False, categorical_axi
     objs.setdefault("categoryAxis", [{"properties": {}}])
     ca = objs["categoryAxis"][0]["properties"]
     ca.setdefault("preferredCategoryWidth", {"expr": {"Literal": {"Value": "1D"}}})
+    cat_projs = (((visual.get("query") or {}).get("queryState") or {}).get("Category") or {}).get("projections") or []
+    if len(cat_projs) >= 2:
+        # Multi-level discrete categories expand via active: true (#191); turning off
+        # concatenateLabels renders Tableau-style two-tier nested headers on BOTH dashboard tiles
+        # and standalone worksheet pages.
+        ca.setdefault("concatenateLabels", _bool_literal(False))
     if categorical_axis_caption is not None:
         ca.setdefault("axisType", {"expr": {"Literal": {"Value": "'Categorical'"}}})
         cat = visual["query"]["queryState"]["Category"]["projections"][0]
@@ -19732,20 +19743,47 @@ def _reflow_worksheets_below_slicers(visuals, page_h, *, gap=8.0, tol=1.0):
         #
         # Both guards can only ever remove FALSE positives -- a surfaced slicer genuinely drawn on
         # top of a sheet overlaps on both axes and by much more than a graze.
-        if any(v["position"]["x"] < band_right - tol
-               and v["position"]["x"] + v["position"]["width"] > band_left + tol
-               and (min(v["position"]["y"] + v["position"]["height"], band_bottom)
-                    - max(v["position"]["y"], band_top)) > _REFLOW_MIN_OVERLAP * band_h
-               for v in content):
-            band = (band_top, band_bottom)
+        colliders = [
+            v for v in content
+            if v["position"]["x"] < band_right - tol
+            and v["position"]["x"] + v["position"]["width"] > band_left + tol
+            and (min(v["position"]["y"] + v["position"]["height"], band_bottom)
+                 - max(v["position"]["y"], band_top)) > _REFLOW_MIN_OVERLAP * band_h
+        ]
+        if colliders:
+            band = (band_top, band_bottom, band_left, band_right, colliders)
             break
     if band is None:
         return
-    band_top, band_bottom = band
-    # Move every sheet at or below the band start (content strictly ABOVE the band -- e.g. a header
-    # sheet -- stays put). Compress the [orig_top, page_h] span into [new_top, page_h].
+    band_top, band_bottom, band_left, band_right, colliders = band
+    # Scope horizontal reflow to the column(s) actually touched by the colliding band (#169):
+    # expand [eff_left, eff_right] across the band, its colliding content, and any caption header
+    # overlapping the band horizontally at that vertical strip (so a shared panel header like
+    # "Demographic Breakdown" keeps all of its sub-charts aligned together, while an unrelated
+    # side column like "Service Efficacy" sitting completely clear of the slicer stays put with
+    # zero invented dead vertical gap).
+    eff_left, eff_right = band_left, band_right
+    for v in colliders:
+        eff_left = min(eff_left, v["position"]["x"])
+        eff_right = max(eff_right, v["position"]["x"] + v["position"]["width"])
+    for v in visuals:
+        p = v.get("position") or {}
+        if p.get("z") != _Z_CAPTION:
+            continue
+        vx, vw = p.get("x", 0.0), p.get("width", 0.0)
+        vy, vh = p.get("y", 0.0), p.get("height", 0.0)
+        if (vx < eff_right - tol and vx + vw > eff_left + tol
+                and vy < band_bottom + gap + tol and vy + vh > band_top - tol):
+            eff_left = min(eff_left, vx)
+            eff_right = max(eff_right, vx + vw)
+    # Move every sheet in the affected horizontal extent at or below the band start (content
+    # strictly ABOVE the band -- or completely outside [eff_left, eff_right] -- stays put).
     movable = [v for v in content
-               if v["position"]["y"] + v["position"]["height"] > band_top + tol]
+               if v["position"]["y"] + v["position"]["height"] > band_top + tol
+               and v["position"]["x"] < eff_right - tol
+               and v["position"]["x"] + v["position"]["width"] > eff_left + tol]
+    if not movable:
+        return
     orig_top = min(v["position"]["y"] for v in movable)
     new_top = band_bottom + gap
     avail = page_h - new_top
