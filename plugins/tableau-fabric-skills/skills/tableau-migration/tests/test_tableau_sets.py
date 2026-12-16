@@ -206,3 +206,165 @@ def test_only_referenced_sets_are_collected():
                                 "formula='IF [Unused] THEN 1 ELSE 0 END'/></column></datasource>")
     names = [s["name"] for s in T.parse_model_objects(used)["sets"]]
     assert names == ["Unused"], names
+
+
+def test_member_list_and_condition_sets_translate_to_boolean_columns():
+    """#185: member-list (fixed & negated) and condition (row-level & aggregate) Tableau sets
+    emit faithful boolean calculated columns."""
+    member_xml = """
+    <group name='[East West Set]'>
+      <groupfilter function='union'>
+        <groupfilter function='member' level='[Customer Name]' member='&quot;Alice&quot;' />
+        <groupfilter function='member' level='[Customer Name]' member='&quot;Bob&quot;' />
+      </groupfilter>
+    </group>"""
+    s_m = T._parse_set_object(_group(member_xml))
+    assert s_m["kind"] == "member-list"
+    p_m, e_m = T.resolve_set_object(s_m, _resolve)
+    assert p_m is not None and p_m[0] == "Orders$"
+    assert "dataType: boolean" in p_m[1]
+    assert 'EXACT(\'Orders$\'[Customer_Name], "Alice") || EXACT(\'Orders$\'[Customer_Name], "Bob")' in p_m[1]
+    assert e_m["kind"] == "member-list" and e_m["member_count"] == 2
+
+    cond_row_xml = """
+    <group name='[Set 2]'>
+      <groupfilter function='filter' expression='[Customer Name] != &quot;NC&quot;'>
+        <groupfilter function='level-members' level='[Customer Name]' />
+      </groupfilter>
+    </group>"""
+    s_cr = T._parse_set_object(_group(cond_row_xml))
+    assert s_cr["kind"] == "condition"
+    p_cr, e_cr = T.resolve_set_object(s_cr, _resolve)
+    assert p_cr is not None and "dataType: boolean" in p_cr[1]
+    assert 'NOT(EXACT(\'Orders$\'[Customer_Name], "NC"))' in p_cr[1]
+    assert e_cr["kind"] == "condition"
+
+    cond_agg_xml = """
+    <group name='[High Sales Set]'>
+      <groupfilter function='filter' expression='SUM([Sales]) &gt; 400'>
+        <groupfilter function='level-members' level='[Customer Name]' />
+      </groupfilter>
+    </group>"""
+    p_ca, _ = T.resolve_set_object(T._parse_set_object(_group(cond_agg_xml)), _resolve)
+    assert p_ca is not None and "ALLEXCEPT('Orders$', 'Orders$'[Customer_Name])" in p_ca[1]
+    assert "SUM('Orders$'[Sales]) > 400" in p_ca[1]
+
+
+def test_resolved_set_filter_binds_in_pbir_and_bar_mark_fallback_works(tmp_path):
+    """#185 end-to-end: condition set filter binds as a real PBIR boolean filter (no dropped_set_filter
+    warning) and Bar mark with measure-only / color-dim routes cleanly to bar/column."""
+    import json
+    import migrate_estate as E
+    import twb_to_pbir as R
+
+    twb = """<?xml version='1.0' encoding='utf-8' ?>
+    <workbook version='18.1'>
+      <datasources>
+        <datasource caption='Aircraft' name='federated.a1' version='18.1'>
+          <connection class='federated'>
+            <named-connections><named-connection caption='db' name='sqlserver.1'>
+              <connection class='sqlserver' dbname='DB' server='srv' />
+            </named-connection></named-connections>
+            <relation connection='sqlserver.1' name='Installs' table='[dbo].[Installs]' type='table' />
+            <metadata-records>
+              <metadata-record class='column'><remote-name>TAIL</remote-name><local-name>[TAIL]</local-name><parent-name>[Installs]</parent-name><local-type>string</local-type></metadata-record>
+              <metadata-record class='column'><remote-name>TECHNOLOGY</remote-name><local-name>[TECHNOLOGY]</local-name><parent-name>[Installs]</parent-name><local-type>string</local-type></metadata-record>
+            </metadata-records>
+          </connection>
+          <group name='[Set 2]'>
+            <groupfilter function='filter' expression='[TECHNOLOGY] != &quot;NC&quot;'>
+              <groupfilter function='level-members' level='[TECHNOLOGY]' />
+            </groupfilter>
+          </group>
+        </datasource>
+      </datasources>
+      <worksheets>
+        <worksheet name='Availability Summary by Tail'>
+          <table>
+            <view>
+              <datasources><datasource caption='Aircraft' name='federated.a1' /></datasources>
+              <datasource-dependencies datasource='federated.a1'>
+                <column datatype='string' name='[TAIL]' role='dimension' type='nominal' />
+                <column datatype='string' name='[TECHNOLOGY]' role='dimension' type='nominal' />
+                <column-instance column='[TECHNOLOGY]' derivation='None' name='[none:TECHNOLOGY:nk]' pivot='key' type='nominal' />
+                <column-instance column='[TAIL]' derivation='CountD' name='[ctd:TAIL:qk]' pivot='key' type='quantitative' />
+              </datasource-dependencies>
+              <filter class='categorical' column='[federated.a1].[Set 2]'>
+                <groupfilter function='member' level='[Set 2]' member='true' />
+              </filter>
+            </view>
+            <panes><pane><mark class='Bar' /></pane></panes>
+            <rows>[federated.a1].[none:TECHNOLOGY:nk]</rows>
+            <cols>[federated.a1].[ctd:TAIL:qk]</cols>
+          </table>
+        </worksheet>
+      </worksheets>
+      <dashboards>
+        <dashboard name='Summary'>
+          <size maxheight='600' maxwidth='1000' minheight='600' minwidth='1000' />
+          <zones><zone h='100000' id='1' w='100000' x='0' y='0'>
+            <zone h='100000' id='2' name='Availability Summary by Tail' w='100000' x='0' y='0' />
+          </zone></zones>
+        </dashboard>
+      </dashboards>
+    </workbook>"""
+    in_d = tmp_path / "in"
+    out_d = tmp_path / "out"
+    in_d.mkdir()
+    (in_d / "SetFilterTest.twb").write_text(twb, encoding="utf-8")
+    rep = E.migrate_estate(E.LocalFilesSource(str(in_d)), str(out_d))
+    wb = rep["workbooks"][0]
+    assert not any("FILTER DROPPED" in w for w in (wb.get("pbip_warnings") or []))
+    vjs = list((out_d / "pbip").rglob("visual.json"))
+    assert len(vjs) == 1
+    doc = json.loads(vjs[0].read_text(encoding="utf-8-sig"))
+    flts = (doc.get("filterConfig") or {}).get("filters") or []
+    assert any(((f.get("field") or {}).get("Column") or {}).get("Property") == "Set 2" for f in flts)
+
+    # Bar mark with encoding dim (Color/Detail) + measure axis routes to VT_BAR / VT_COLUMN instead of VT_UNSUPPORTED
+    assert R._visual_type("bar", [], [], [], [{"kind": "value"}], [{"kind": "category"}], []) == R.VT_BAR
+    assert R._visual_type("bar", [], [], [{"kind": "value"}], [], [{"kind": "category"}], []) == R.VT_COLUMN
+
+
+def test_local_csv_import_harvests_sets_and_resolves_calc_refs_issue_192(tmp_path):
+    """#192: extract-backed local-CSV models also harvest Tableau Sets and expose synthetic_refs to calcs."""
+    import assemble_model as M
+    import connection_to_m as C
+
+    xml = """<?xml version='1.0' encoding='utf-8' ?>
+    <datasource caption='Orders' name='federated.o1' version='18.1'>
+      <connection class='federated'>
+        <named-connections><named-connection caption='db' name='sqlserver.1'>
+          <connection class='sqlserver' dbname='DB' server='srv' />
+        </named-connection></named-connections>
+        <relation connection='sqlserver.1' name='Orders' table='[Orders]' type='table' />
+        <metadata-records>
+          <metadata-record class='column'><remote-name>Customer</remote-name><local-name>[Customer]</local-name><parent-name>[Orders]</parent-name><local-type>string</local-type></metadata-record>
+          <metadata-record class='column'><remote-name>Sales</remote-name><local-name>[Sales]</local-name><parent-name>[Orders]</parent-name><local-type>real</local-type></metadata-record>
+        </metadata-records>
+      </connection>
+      <group name='[Top Cust]'>
+        <groupfilter count='2' end='top' function='end' units='records'>
+          <groupfilter direction='DESC' expression='SUM([Sales])' function='order'>
+            <groupfilter function='level-members' level='[Customer]' />
+          </groupfilter>
+        </groupfilter>
+      </group>
+      <column caption='Tier' datatype='string' name='[Calculation_1]' role='dimension' type='nominal'>
+        <calculation class='tableau' formula='IF [Top Cust] THEN &quot;VIP&quot; ELSE &quot;Std&quot; END' />
+      </column>
+    </datasource>"""
+    csv_p = tmp_path / "Orders.csv"
+    csv_p.write_text("Customer,Sales\nAlice,500\nBob,300\nCara,100\n", encoding="utf-8")
+    desc = C.parse_tds(xml)
+    out = M.assemble_local_import_model(
+        desc, model_name="SetLocal",
+        table_csv_paths={"Orders": str(csv_p)},
+        dim_calcs=[{"name": "Tier", "formula": 'IF [Top Cust] THEN "VIP" ELSE "Std" END', "role": "dimension"}],
+        source_xml=xml,
+    )
+    tmdl = out["parts"]["definition/tables/Orders.tmdl"]
+    assert "column 'Top Cust' =" in tmdl
+    assert "column Tier = IF('Orders'[Top Cust], \"VIP\", \"Std\")" in tmdl
+    assert out["report"]["openability_selfcheck"]["checks"]["no_duplicate_columns"] is True
+

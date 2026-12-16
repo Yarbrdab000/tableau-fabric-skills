@@ -1142,19 +1142,27 @@ def _parse_set_object(group):
     funcs = [gf.get("function") for gf in gfs]
     kind = None
     for fn, label in (("end", "top-n"), ("range", "range"),
-                      ("crossjoin", "crossjoin"), ("union", "member-list"),
-                      ("member", "member-list")):
+                      ("crossjoin", "crossjoin"), ("filter", "condition"),
+                      ("union", "member-list"), ("member", "member-list")):
         if fn in funcs:
             kind = label
             break
     detail = {}
     level = None
+    members = []
+    negated = "except" in funcs
     for gf in gfs:
         if gf.get("level") and level is None:
             level = gf.get("level")
+        if gf.get("function") == "member" and gf.get("member") is not None:
+            members.append(gf.get("member"))
         for attr in ("from", "to", "count", "units", "end", "direction", "expression"):
             if gf.get(attr) is not None and attr not in detail:
                 detail[attr] = gf.get(attr)
+    if members:
+        detail["members"] = members
+    if negated:
+        detail["negated"] = True
     return {
         "name": name,
         "caption": (group.get("caption") or "").strip() or name,
@@ -1215,9 +1223,10 @@ def resolve_set_object(s, resolve, parameters=None):
     name = s.get("name")
     if s.get("auto"):
         return None, {"name": name, "reason": "dashboard action/tooltip machinery, not an authored set"}
-    if s.get("kind") != "top-n":
+    kind = s.get("kind")
+    if kind not in ("top-n", "member-list", "condition"):
         return None, {"name": name,
-                      "reason": "only Top-N sets are translated so far (this is '%s')" % s.get("kind")}
+                      "reason": "only Top-N, member-list, and condition sets are translated so far (this is '%s')" % kind}
     level = s.get("level")
     if not level:
         return None, {"name": name, "reason": "the set names no dimension"}
@@ -1225,8 +1234,107 @@ def resolve_set_object(s, resolve, parameters=None):
     if not placed:
         return None, {"name": name, "reason": "could not resolve the set's dimension '%s'" % level}
     table, column = placed[0], placed[1]
-
+    col_type = placed[2] if len(placed) >= 3 else "string"
     d = s.get("detail") or {}
+    t, c = q(table), q(column)
+
+    if kind == "member-list":
+        raw_members = list(d.get("members") or [])
+        if not raw_members:
+            return None, {"name": name, "reason": "member-list set has no members"}
+        is_num = col_type in ("int64", "double", "decimal")
+        parsed_vals = []
+        for raw_m in raw_members:
+            txt = str(raw_m).strip()
+            if txt.lower() in ("%null%", "null"):
+                parsed_vals.append(None)
+                continue
+            if txt.startswith('"') and txt.endswith('"') and len(txt) >= 2:
+                txt = txt[1:-1].replace('\\"', '"')
+            if is_num:
+                try:
+                    float(txt)
+                    parsed_vals.append(txt)
+                except ValueError:
+                    return None, {"name": name, "reason": "non-numeric member %r for numeric column" % raw_m}
+            else:
+                parsed_vals.append(txt)
+        col_ref = "%s[%s]" % (t, c)
+        terms = []
+        has_null = any(v is None for v in parsed_vals)
+        non_null = [v for v in parsed_vals if v is not None]
+        if is_num and non_null:
+            terms.append("%s IN {%s}" % (col_ref, ", ".join(non_null)))
+        elif non_null:
+            for v in non_null:
+                terms.append('EXACT(%s, "%s")' % (col_ref, v.replace('"', '""')))
+        if has_null:
+            terms.append("ISBLANK(%s)" % col_ref)
+        if not terms:
+            return None, {"name": name, "reason": "member-list set has no usable members"}
+        expr = " || ".join(terms)
+        if d.get("negated"):
+            expr = "NOT(%s)" % expr
+        block = (
+            "\tcolumn %s = %s\n"
+            "\t\tdataType: boolean\n"
+            "\t\tlineageTag: %s\n"
+            "\t\tsummarizeBy: none\n"
+            "\t\tannotation TableauSet = %s\n"
+            "\t\tannotation TranslatedBy = deterministic\n"
+            % (q(name), expr, uuid.uuid4(),
+               "member-list (%d member%s%s)" % (
+                   len(parsed_vals), "s" if len(parsed_vals) != 1 else "",
+                   ", negated" if d.get("negated") else ""))
+        )
+        return (table, block), {
+            "name": name, "table": table, "column": column, "kind": "member-list",
+            "member_count": len(parsed_vals), "negated": bool(d.get("negated")),
+            "count_source": "member-list",
+        }
+
+    if kind == "condition":
+        expr_str = str(d.get("expression") or "").strip()
+        if not expr_str:
+            return None, {"name": name, "reason": "condition set carries no expression"}
+        try:
+            from . import calc_to_dax as _c2d
+        except ImportError:
+            import calc_to_dax as _c2d
+        # Normalize resolver to 3-tuple (table, column, tmdl_type) expected by calc_to_dax.
+        def _res3(cap, default_type="string"):
+            hit = resolve(cap)
+            if not hit:
+                return None
+            if len(hit) >= 3:
+                return (hit[0], hit[1], hit[2])
+            return (hit[0], hit[1], default_type)
+        # 1) Try row-level boolean condition (e.g. [TECHNOLOGY] != "NC")
+        cdax, _creason, ctabs, cdt = _c2d.translate_tableau_calc_to_column_dax_typed(
+            expr_str, lambda cap: _res3(cap, "string"), known_tables={table})
+        if cdax and cdt == "bool" and (not ctabs or ctabs == {table}):
+            dax_body = cdax
+        else:
+            # 2) Try aggregate boolean condition scoped to the set's dimension (e.g. SUM([Sales]) > 400)
+            mdax, _mreason, mtabs, mdt = _c2d.translate_tableau_calc_to_dax_typed(
+                expr_str, lambda cap: _res3(cap, "double"), known_tables={table})
+            if not (mdax and mdt == "bool" and (not mtabs or mtabs == {table})):
+                return None, {"name": name, "reason": "condition set expression could not be translated faithfully: %s" % expr_str}
+            dax_body = "CALCULATE(%s, ALLEXCEPT(%s, %s[%s]))" % (mdax, t, t, c)
+        block = (
+            "\tcolumn %s = %s\n"
+            "\t\tdataType: boolean\n"
+            "\t\tlineageTag: %s\n"
+            "\t\tsummarizeBy: none\n"
+            "\t\tannotation TableauSet = condition: %s\n"
+            "\t\tannotation TranslatedBy = deterministic\n"
+            % (q(name), dax_body, uuid.uuid4(), " ".join(expr_str.split()))
+        )
+        return (table, block), {
+            "name": name, "table": table, "column": column, "kind": "condition",
+            "expression": expr_str, "count_source": "condition",
+        }
+
     m = _SET_AGG_RE.match(str(d.get("expression") or ""))
     if not m:
         return None, {"name": name,
@@ -1408,8 +1516,9 @@ def parse_model_objects(tds_text):
         if not s or s["auto"]:
             continue
         token = "[%s]" % s["name"]
-        # The definition itself contains the name once; anything beyond that is a real usage.
-        if tds_text.count(token) <= 1:
+        # The definition itself contains the name once; anything beyond that is a real usage
+        # (including column-instance tokens like [io:Set 1:nk]).
+        if tds_text.count(token) <= 1 and (":%s:" % s["name"]) not in tds_text:
             continue
         sets.append(s)
 
@@ -1845,11 +1954,18 @@ def resolve_model_objects(parsed, resolve_field, *, calcs=None, data_tables=None
             # The count source is disclosed, never assumed: a Power BI calculated column is
             # evaluated at REFRESH, so a Tableau parameter driving N cannot stay interactive. The
             # emitted set is fixed at that parameter's current value, and a reader has to be told.
-            sets_report["emitted"].append(
-                {"name": entry["name"], "table": entry["table"], "on": entry["column"],
-                 "n": entry["n"], "end": entry["end"], "direction": entry["direction"],
-                 "count_source": entry["count_source"]})
-            if entry["count_source"].startswith("parameter"):
+            set_info = {"name": entry["name"], "table": entry["table"], "on": entry["column"],
+                        "kind": entry.get("kind") or "top-n",
+                        "count_source": entry.get("count_source") or ""}
+            if set_info["kind"] == "top-n":
+                set_info.update(n=entry["n"], end=entry["end"], direction=entry["direction"])
+            elif set_info["kind"] == "member-list":
+                set_info.update(member_count=entry.get("member_count", 0),
+                                negated=bool(entry.get("negated")))
+            elif set_info["kind"] == "condition":
+                set_info["expression"] = entry.get("expression", "")
+            sets_report["emitted"].append(set_info)
+            if str(entry.get("count_source") or "").startswith("parameter"):
                 sets_report["notes"].append(
                     {"name": entry["name"],
                      "note": "N is fixed at the parameter's CURRENT value (%d). A Power BI "

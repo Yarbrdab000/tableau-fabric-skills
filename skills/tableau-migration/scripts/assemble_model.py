@@ -7657,8 +7657,45 @@ def _materialize_physical_join_trees(descriptor, relations, matched, filt_rels, 
     return new_desc, new_relations, new_matched, new_rels, materialized
 
 
+def _splice_harvest_calc_columns(parts, harvest_calc_columns):
+    """Splice harvested Group/Bin/Set calc-column blocks onto their resolved TMDL tables without
+    creating duplicate column declarations (e.g. a harvested Bin sharing a display name with an
+    already-emitted ``dim_calcs`` calculated column). Re-stabilizes ``lineageTag`` GUIDs when
+    anything is spliced.
+    """
+    if not (parts and harvest_calc_columns):
+        return False
+    col_decl_re = re.compile(r"(?m)^\tcolumn\s+(?:'((?:[^']|'')*)'|([^\s=]+))")
+    spliced_any = False
+    for disp, blocks in harvest_calc_columns.items():
+        path = f"definition/tables/{disp}.tmdl"
+        tmdl = parts.get(path)
+        if not isinstance(tmdl, str):
+            continue
+        existing = {
+            (m.group(1) or m.group(2)).replace("''", "'").strip().casefold()
+            for m in col_decl_re.finditer(tmdl)
+        }
+        items = [blocks] if isinstance(blocks, str) else list(blocks or [])
+        kept = []
+        for blk in items:
+            m = col_decl_re.search(blk or "")
+            if m:
+                cname = (m.group(1) or m.group(2)).replace("''", "'").strip().casefold()
+                if cname in existing:
+                    continue
+                existing.add(cname)
+            kept.append(blk)
+        if kept:
+            parts[path] = T.enrich_table_tmdl(tmdl, calc_columns=kept)
+            spliced_any = True
+    if spliced_any:
+        T.stabilize_lineage_tags(parts)
+    return spliced_any
+
+
 def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calcs=None,
-                                dim_calcs=None, **kwargs):
+                                dim_calcs=None, source_xml=None, **kwargs):
     """Assemble a LOCAL Import semantic model whose tables read from on-disk CSV files.
 
     This is the proof-of-concept landing path: instead of land-to-Delta + DirectLake (which needs a
@@ -7760,9 +7797,55 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
         "flatfile_path": None, "flatfile_filename": None, "flatfile_directory": None,
     }
 
+    # Parity with migrate_tds_to_semantic_model (#192): harvest Tableau model objects (Hierarchies,
+    # Display Folders, RLS Roles, Groups, Bins, Sets, and synthetic_column_refs) on extract-backed
+    # (.hyper) local-CSV models AFTER physical-join materialisation so column resolution sees the
+    # final tables and calc columns can reference harvested Sets/Groups/Bins.
+    enrichment_report = None
+    harvest_calc_columns = {}
+    if (source_xml
+            and kwargs.get("hierarchies") is None
+            and kwargs.get("display_folders") is None
+            and kwargs.get("rls_roles") is None):
+        try:
+            parsed = T.parse_model_objects(source_xml)
+            resolve = build_m_field_resolver(local_desc)
+            resolve = T.make_case_insensitive_resolver(
+                resolve, _build_ci_field_index(local_desc, resolve))
+            data_tables = [_table_display(r) for r in local_desc.get("relations", [])
+                           if r.get("kind") in ("table", "custom_sql") and r.get("columns")]
+            resolved = T.resolve_model_objects(
+                parsed, resolve, calcs=calcs,
+                data_tables=data_tables, parameters=kwargs.get("parameters"))
+            kwargs["hierarchies"] = resolved["hierarchies"]
+            kwargs["display_folders"] = resolved["display_folders"]
+            kwargs["rls_roles"] = resolved["roles"]
+            harvest_calc_columns = resolved.get("calc_columns") or {}
+            harvest_synthetic_refs = resolved.get("synthetic_column_refs") or {}
+            if harvest_synthetic_refs:
+                existing_syn = dict(kwargs.get("synthetic_refs") or {})
+                for _sk, _sv in harvest_synthetic_refs.items():
+                    existing_syn.setdefault(_sk, _sv)
+                kwargs["synthetic_refs"] = existing_syn
+            enrichment_report = resolved["report"]
+        except Exception:
+            pass
+
     kwargs.setdefault("relationships", filt_rels)
     result = assemble_import_model(local_desc, model_name=model_name, calcs=calcs,
                                    dim_calcs=dim_calcs, **kwargs)
+    if harvest_calc_columns and isinstance(result, dict):
+        if _splice_harvest_calc_columns(result.get("parts"), harvest_calc_columns):
+            # Re-verify openability after splicing harvested columns so the self-check certifies
+            # the final emitted TMDL bytes.
+            try:
+                _expected = len(connection_parameter_suffixes(local_desc)) or 1
+            except Exception:
+                _expected = None
+            result["report"]["openability_selfcheck"] = check_model_openability(
+                result["parts"], expected_endpoints=_expected)
+    if enrichment_report is not None and isinstance(result, dict):
+        result.setdefault("report", {})["model_objects"] = enrichment_report
     result["report"]["local_import"] = {
         "data_source": "local-csv",
         "matched": matched,
@@ -8168,20 +8251,11 @@ def migrate_tds_to_semantic_model(tds_text, *, model_name, calcs=None, dim_calcs
                                    date_usage=date_usage,
                                    date_usage_by_island=date_usage_by_island,
                                    month_trunc_cols=month_trunc_cols)
-    # Splice harvested Group/Bin calc columns onto their resolved home tables -- the same additive
-    # pre-partition injection as dim_calcs (byte-for-byte unchanged when there are no groups/bins).
+    # Splice harvested Group/Bin/Set calc columns onto their resolved home tables without creating
+    # duplicate column declarations.
     harvest_parts = result.get("parts") if isinstance(result, dict) else None
     if harvest_parts and harvest_calc_columns:
-        for _disp, _block in harvest_calc_columns.items():
-            _path = f"definition/tables/{_disp}.tmdl"
-            if _path in harvest_parts:
-                harvest_parts[_path] = T.enrich_table_tmdl(harvest_parts[_path], calc_columns=_block)
-        # Re-stabilize: ``enrich_table_tmdl`` mints FRESH uuid4 lineageTags, and it runs AFTER the
-        # ``stabilize_lineage_tags`` pass inside the build above -- so a Group/Bin harvest gave its
-        # host table a different identity GUID on every build of identical input (#187: 24 of 268
-        # corpus model files). Re-derives from the object identity path, so it is deterministic and
-        # idempotent; measured per-model over the corpus, pass 2 differs from pass 1 on 0 of 268.
-        T.stabilize_lineage_tags(harvest_parts)
+        _splice_harvest_calc_columns(harvest_parts, harvest_calc_columns)
     # Q&A linguistic synonyms (OPT-IN, default off): field captions -> a cultureInfo part + a
     # ``ref cultureInfo`` on model.tmdl. Fully additive and byte-identical when off or when no
     # caption differs from its model column. Fail-closed -- a hiccup here must never break the build.
@@ -9189,7 +9263,8 @@ def migrate_datasource(source, *, model_name, write_to=None, as_pbip=False, data
         result = assemble_local_import_model(
             descriptor, model_name=model_name, calcs=calcs, dim_calcs=dim_calcs,
             table_csv_paths=table_csv_paths, approved_calc_dax=approved_calc_dax,
-            date_range=date_range, storage_decision=storage_decision, **kwargs)
+            date_range=date_range, storage_decision=storage_decision,
+            source_xml=tds_text, **kwargs)
     elif decision.get("mode") is None or decision.get("import_from_extract"):
         # Genuinely-undoable shape -> needs-storage-decision hand-off (no parts) rather than raising.
         # An extract-backed SaaS source (import_from_extract) whose .hyper did NOT materialize also

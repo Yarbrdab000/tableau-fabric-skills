@@ -4634,7 +4634,12 @@ def _parse_tmdl_columns(content):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(content)
         block = content[mm.start():end]
         hidden = bool(re.search(r"(?m)^[^\S\n]*isHidden\b", block))
-        tabformula = "annotation TableauFormula" in block
+        tabformula = (
+            "annotation TableauFormula" in block
+            or "annotation TableauSet" in block
+            or "annotation TableauGroup" in block
+            or "annotation TableauBin" in block
+        )
         value_src = bool(re.search(r"(?m)^[^\S\n]*sourceColumn:[^\S\n]*\[?Value", block))
         is_calc = (has_expr and tabformula) or (calc_partition and value_src and not hidden)
         if cname:

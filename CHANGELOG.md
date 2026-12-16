@@ -12,6 +12,22 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Added
+
+- **`tableau-migration` (skill `2.447.0` -> `2.448.0`): Member-list & condition Tableau Sets, PBIR set-filter binding, `.hyper` extract model-object/synthetic-ref parity, and `Bar` mark fallbacks (#185, #192).**
+  Extended `tmdl_generate._parse_set_object` and `resolve_set_object` beyond Top-N sets to also
+  translate **member-list sets** (`union`/`member`/`except` -> `EXACT`/`IN`/`NOT` boolean columns)
+  and **condition sets** (`filter` -> row-level boolean DAX or `ALLEXCEPT`-scoped aggregate boolean
+  DAX, e.g. `[TECHNOLOGY] != "NC"` or `SUM([Sales]) > 400`). Updated `migrate_estate._parse_tmdl_columns`
+  to include `annotation TableauSet`/`TableauGroup`/`TableauBin` columns in `column_binding`, and taught
+  `twb_to_pbir._parse_filters` to bind resolved Set boolean columns directly as live PBIR boolean
+  filters (instead of dropping them with `dropped_set_filter`, while keeping the loud warning for
+  still-unsupported `range` sets). Added safe `Bar` mark fallbacks in `twb_to_pbir._visual_type`
+  without widening `automatic`'s date-line rule (`#184`). Wired `T.parse_model_objects` +
+  `T.resolve_model_objects` + `synthetic_column_refs` into `assemble_model.assemble_local_import_model`
+  (with deduplicated `_splice_harvest_calc_columns`) so extract-backed `.hyper` workbooks achieve full
+  model-object and Set/Group/Bin calc-resolution parity (`#192`).
+
 ### Fixed
 
 - **`tableau-migration` (skill `2.446.0` -> `2.447.0`): Demote emptied visuals & ungrouped aggregated scatters to valid placeholder textboxes (no `PBIR_QUERY_STATE_MISSING` / `DataViewMappingError`), add offline R12 queryState lint, and pin Custom-SQL disambiguation (#195, #173, #166).**

@@ -2940,6 +2940,14 @@ def _visual_type(mark, dims_rows, dims_cols, meas_rows, meas_cols,
         # horizontal bars: category on rows (y), measure on cols (x)
         if dims_rows and meas_cols and not meas_rows:
             return VT_BAR
+        if m == "bar":
+            # Safe Bar-mark fallbacks (#185): when dimensions sit on encodings (Color/Detail) or
+            # both axes carry dims alongside a single measure axis, preserve Bar/Column orientation
+            # without touching automatic's date-line branch (#184).
+            if meas_rows and not meas_cols:
+                return VT_COLUMN
+            if meas_cols and not meas_rows:
+                return VT_BAR
         if m in ("automatic", ""):
             # measures on both axes + a dimension -> scatter
             if meas_rows and meas_cols and has_dim:
@@ -3302,7 +3310,7 @@ def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
                    worksheet, warnings, warn_special=True, internal_fields=None,
                    date_binding=None, table_calc_filters=None, table_calc_peers=0,
                    extra_filters=(), set_defs=None, measure_binding=None,
-                   non_null_measure_filters=None):
+                   non_null_measure_filters=None, column_binding=None):
     """Returns ``(filters, swap_controls)``. ``swap_controls`` carries any parameter-driven
     sheet-swap visibility controls detected on this worksheet (a categorical filter pinned to a
     pure parameter-passthrough calc). Recognising them structurally keeps them from being
@@ -3337,6 +3345,46 @@ def _parse_filters(ws, ds_default, base_cols, instances, index, ds_caption,
         # the message that matters.
         _sd = (set_defs or {}).get((ds or ds_default, (fid or "").strip().strip("[]")))
         if _sd is not None and not _sd.get("auto"):
+            # When the model emitted this Tableau Set as a boolean calculated column (Top-N,
+            # member-list, or condition set via resolve_set_object, #185), bind the filter to that
+            # boolean column instead of dropping it with an unfiltered-superset warning.
+            _set_col = None
+            _cb_cols = (column_binding or {}).get("columns") if isinstance(column_binding, dict) else None
+            if isinstance(_cb_cols, dict):
+                for _sk in (_sd.get("name"), _sd.get("caption")):
+                    if _sk and _sk.strip().lower() in _cb_cols:
+                        _set_col = _cb_cols[_sk.strip().lower()]
+                        break
+            if isinstance(_set_col, dict) and _set_col.get("table") and _set_col.get("column"):
+                _sel_raw = _parse_filter_selection(filt)
+                _want = "true"
+                if _sel_raw and _sel_raw.get("mode") == "include":
+                    _vals_l = {str(v).strip().lower() for v in (_sel_raw.get("values") or [])}
+                    if _vals_l == {"false"} or _vals_l == {"out"}:
+                        _want = "false"
+                filters.append({
+                    "field_id": fid,
+                    "caption": _sd.get("caption") or _sd.get("name"),
+                    "entity": _set_col["table"],
+                    "property": _set_col["column"],
+                    "binding": "column",
+                    "kind": "category",
+                    "aggregation": None,
+                    "derivation": "None",
+                    "datatype": "boolean",
+                    "role": "dimension",
+                    "is_calc": True,
+                    "datasource": ds_caption,
+                    "datasource_id": ds or ds_default,
+                    "column_bound": True,
+                    "filter_kind": "categorical",
+                    "filter_token": (ds, fid),
+                    "selection": {"mode": "include", "values": [_want]},
+                    "top_n": None,
+                    "range": None,
+                    "set_filter_bound": True,
+                })
+                continue
             warnings.append(_set_filter_warning(_sd, worksheet, ds or ds_default))
             continue
         # Thread ``date_binding`` so a discrete date PART filter on the active business date (e.g. a
@@ -6217,7 +6265,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                             extra_filters=_worksheet_shared_filters(ws, shared_filters),
                                             set_defs=set_defs,
                                             measure_binding=measure_binding,
-                                            non_null_measure_filters=_nn_measure_filters)
+                                            non_null_measure_filters=_nn_measure_filters,
+                                            column_binding=column_binding)
     sort = _parse_sort(view, ds_default, base_cols, instances, index,
                        ds_caption, name, warnings, internal_fields=internal_fields)
     column_sort = _parse_column_sort(view, cols, ds_default, base_cols, instances, index,
