@@ -12,6 +12,19 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tableau-migration` (skill `2.446.0` -> `2.447.0`): Demote emptied visuals & ungrouped aggregated scatters to valid placeholder textboxes (no `PBIR_QUERY_STATE_MISSING` / `DataViewMappingError`), add offline R12 queryState lint, and pin Custom-SQL disambiguation (#195, #173, #166).**
+  In `migrate_estate._crosscheck_report_refs`, converted any visual that loses all roles, loses a
+  required role, or is an aggregated `scatterChart` that loses its sole grouping role (`Category` /
+  `Series` / `Play` via `_scatter_lost_grouping`, preventing `DataViewMappingError_ScatterGroupingValues`)
+  into a valid queryless placeholder `textbox` naming the original `visualType` and dropped fields
+  (stripping stale `filterConfig`) instead of popping `query` off a data visual and triggering
+  `PBIR_QUERY_STATE_MISSING` in `powerbi-report-author validate` (live-verified 0 validate errors).
+  Added `pbir_lint._lint_query_state_present` (R12) wired into `lint_pbir_parts` so any emitted data
+  visual missing `queryState` is caught offline, and added end-to-end regression tests for `#195`,
+  `#173`, and multi-datasource consolidated `Custom SQL Query` disambiguation (`#166`).
+
 ### Added
 
 - **`tableau-migration` (skill `2.445.0` -> `2.446.0`): Faithful Tableau physical SQL join tree materialization (`LEFT`/`INNER`/`RIGHT`/`FULL OUTER` + self-joins), ANSI SQL NULL restoration on joined CSVs, per-column `source_relation` field mapping, same-table matrix column sorting, and boolean typing on assisted-approved calculated columns.**

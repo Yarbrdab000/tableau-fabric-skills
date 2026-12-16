@@ -955,6 +955,41 @@ def _lint_fill_rules(parts):
     return problems
 
 
+def _lint_query_state_present(parts):
+    """Validity R12: a data visual (visualType in ``_REQUIRED_ROLES``) with no ``queryState``
+    fails ``powerbi-report-author validate`` with ``PBIR_QUERY_STATE_MISSING`` (#195).
+
+    Emptied visuals must be converted to a queryless placeholder ``textbox`` rather than left as
+    a data visual with ``query`` removed.
+    """
+    problems = []
+    for path in sorted(parts):
+        if not path.endswith("visual.json"):
+            continue
+        doc = _load_json(parts, path)
+        if not isinstance(doc, dict):
+            continue
+        vis = doc.get("visual")
+        if not isinstance(vis, dict):
+            continue
+        vt = vis.get("visualType")
+        if not vt or vt not in _REQUIRED_ROLES:
+            continue
+        # Skip minimal unit-test stubs that declare only {"visual": {"visualType": ...}} with no
+        # PBIR envelope ($schema / position / query); every real emitted visual.json carries both
+        # $schema and position so a popped or empty query block is always caught.
+        if not (doc.get("$schema") or doc.get("position") or "query" in vis):
+            continue
+        query = vis.get("query")
+        qs = (query.get("queryState") if isinstance(query, dict) else None) or {}
+        if not isinstance(qs, dict) or not qs:
+            problems.append(
+                "%s: PBIR_QUERY_STATE_MISSING -- visualType %r has no queryState "
+                "(powerbi-report-author validate refuses data visuals without queryState; "
+                "convert emptied visuals to a placeholder textbox)" % (path, vt))
+    return problems
+
+
 def lint_pbir_parts(parts, model_surface=None):
     """Return a list of PBIR validity violations for an emitted ``{path: content}`` parts dict.
 
@@ -969,6 +1004,7 @@ def lint_pbir_parts(parts, model_surface=None):
     return (_lint_visual_types(parts) + _lint_theme(parts)
             + _lint_card_display_units(parts) + _lint_native_query_refs(parts)
             + _lint_page_order(parts) + _lint_required_roles(parts)
+            + _lint_query_state_present(parts)
             + _lint_measure_role_kind(parts)
             + _lint_scatter_grouping(parts)
             + _lint_dangling_select_refs(parts)

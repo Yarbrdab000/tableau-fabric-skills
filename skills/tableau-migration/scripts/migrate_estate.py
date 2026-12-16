@@ -1720,6 +1720,30 @@ def _entity_binding_mismatches(report_parts, model_parts):
     return out
 
 
+def _scatter_lost_grouping(vis, qs):
+    """True when ``vis`` is a ``scatterChart`` with aggregated X/Y and no grouping role (#173).
+
+    Power BI Desktop raises ``DataViewMappingError_ScatterGroupingValues`` on this shape even
+    though ``powerbi-report-author validate`` marks Category optional. Mirrors
+    ``pbir_lint._lint_scatter_grouping`` so the crosscheck never leaves a broken scatter behind
+    after dropping a dangling Category/Series column.
+    """
+    if (vis or {}).get("visualType") != "scatterChart" or not isinstance(qs, dict) or not qs:
+        return False
+    if any((qs.get(r) or {}).get("projections") or (qs.get(r) or {}).get("fieldParameters")
+           for r in ("Category", "Series", "Play")):
+        return False
+    for axis in ("X", "Y"):
+        projs = (qs.get(axis) or {}).get("projections") or []
+        if not projs:
+            return False
+        for proj in projs:
+            fld = (proj or {}).get("field")
+            if not isinstance(fld, dict) or not ({"Aggregation", "Measure"} & set(fld)):
+                return False
+    return True
+
+
 def _crosscheck_report_refs(report_parts, model_parts, swap_specs=None):
     """Reconcile viz projections against the emitted model: REBIND a measure the model remodeled as
     a field parameter, else DROP a reference the model did not emit.
@@ -1798,6 +1822,7 @@ def _crosscheck_report_refs(report_parts, model_parts, swap_specs=None):
         # THIS pass empties is ours to act on -- a visual that arrived incomplete for some other
         # reason is out of scope, and emptying it here would be an unrelated behaviour change.
         was_missing_required = _missing_required_role(vis, qs)
+        was_ungrouped_scatter = _scatter_lost_grouping(vis, qs)
         dropped, rebound = [], []
         dropped_refs = set()
         for role, spec in list(qs.items()):
@@ -1854,40 +1879,56 @@ def _crosscheck_report_refs(report_parts, model_parts, swap_specs=None):
             if not kept:
                 del qs[role]
         if dropped or rebound:
-            # A visual that lost EVERY role is emptied, as before. But losing only SOME roles can
-            # still leave structurally invalid PBIR: a clusteredColumnChart that keeps `Category`
-            # and loses `Y` fails `powerbi-report-author validate` with PBIR_ROLE_REQUIRED_MISSING
-            # and renders broken in Desktop (#143). Emptying it is lossier but always valid, which
-            # is the reporter's own second option and the only one available here -- the first
-            # ("bind the stub measure") cannot apply, because a reference only reaches this branch
-            # when the model did NOT emit that object, so there is nothing to bind to.
-            emptied = not qs or (was_missing_required is None
-                                 and _missing_required_role(vis, qs) is not None)
+            # A visual that lost EVERY role, lost a required role (#143), or is an aggregated
+            # scatterChart that lost its sole grouping role (#173, DataViewMappingError) must be
+            # demoted rather than shipped broken. Dropping ``query`` while keeping the original
+            # data ``visualType`` still fails ``powerbi-report-author validate`` with
+            # ``PBIR_QUERY_STATE_MISSING`` (#195), so convert the emptied visual cleanly into a
+            # queryless placeholder ``textbox`` naming the dropped fields (valid PBIR, 0 validate
+            # errors, and ``"query"`` absent).
+            emptied = (
+                not qs
+                or (was_missing_required is None and _missing_required_role(vis, qs) is not None)
+                or (not was_ungrouped_scatter and _scatter_lost_grouping(vis, qs))
+            )
+            orig_vt = vis.get("visualType") or "visual"
             if emptied:
-                vis.pop("query", None)
+                summary_refs = ", ".join(dropped[:4]) + (" (+more)" if len(dropped) > 4 else "")
+                j.pop("filterConfig", None)
+                j["visual"] = {
+                    "visualType": "textbox",
+                    "objects": {
+                        "general": [{
+                            "properties": {
+                                "paragraphs": [{
+                                    "textRuns": [{
+                                        "value": f"Unbound visual ({orig_vt}): dropped {summary_refs}",
+                                        "textStyle": {"fontSize": "10pt", "color": "#666666"},
+                                    }]
+                                }]
+                            }
+                        }]
+                    },
+                }
+                vis = j["visual"]
             # A formatting object scoped to a projection we just dropped is now a dangling
             # reference: its ``selector.metadata`` names a queryRef the visual no longer projects.
             # Conditional fills are the common case -- a measure whose calc did not translate keeps
             # its per-column backColor rule -- and the leftover rule points at a measure the model
             # does not contain. Pruned by EXACT queryRef match against what was removed, so no
             # object scoped to a surviving projection is ever touched.
-            if dropped_refs:
+            if dropped_refs and not emptied:
                 _strip_objects_for_refs(vis, dropped_refs)
             report_parts[path] = json.dumps(j, indent=2)
             if dropped:
-                # An EMPTIED visual renders BLANK in Power BI while the report still passes
-                # ``powerbi-report-author validate`` cleanly -- there is no structural signal
-                # anywhere downstream, so it is visible only by opening the report or by reading
-                # this field (#189). Carry the severity ON THE ENTRY, so a consumer reading only
-                # ``pbip_ref_drops`` can triage without cross-referencing the worklist, and so the
-                # judgement does not depend on matching the warning prose.
-                #
-                # ``high`` for a PARTIAL drop is the module's own band -- "a data / binding gap that
-                # changes what is shown" -- and is deliberately NOT blocking: the visual still
-                # renders, with fewer fields. Conflating the two would make the blocking set
-                # unusable for exactly the triage this severity exists for.
-                drops.append({"visual": j.get("name"), "dropped": dropped, "emptied": emptied,
-                              "severity": "blocking" if emptied else "high"})
+                # An EMPTIED visual renders as an unbound placeholder and is blocking (#189).
+                # Carry the severity ON THE ENTRY so consumers reading only ``pbip_ref_drops``
+                # can triage without cross-referencing the worklist.
+                drop_entry = {"visual": j.get("name"), "dropped": dropped, "emptied": emptied,
+                              "severity": "blocking" if emptied else "high"}
+                if emptied:
+                    drop_entry["original_visual_type"] = orig_vt
+                drops.append(drop_entry)
             if rebound:
                 rebinds.append({"visual": j.get("name"), "rebound": rebound})
     return report_parts, drops, rebinds
