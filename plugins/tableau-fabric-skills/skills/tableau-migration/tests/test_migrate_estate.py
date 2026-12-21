@@ -4542,22 +4542,25 @@ def test_bound_workbook_saves_parameter_selection_on_the_raw_column(tmp_path, al
 
 
 @pytest.mark.parametrize(
-    "second_alias, picker_column, saved_value",
-    [("B", "Metric choice Label", "A"), ("a", "Metric choice", "Alpha")],
-    ids=["distinct-aliases", "duplicate-aliases"],
+    "second_alias, picker_column, saved_value, dynamic",
+    [("B", "Metric choice Label", "A", False), ("a", "Metric choice", "Alpha", False),
+     (None, "Metric choice", "Alpha", True)],
+    ids=["distinct-aliases", "duplicate-aliases", "dynamic-source-field"],
 )
 def test_bound_workbook_saves_the_value_picker_selection(
-        tmp_path, second_alias, picker_column, saved_value):
+        tmp_path, second_alias, picker_column, saved_value, dynamic):
     from pathlib import Path
 
+    source_field = " source-field='[federated.abc].[Category]'" if dynamic else ""
+    members = "" if dynamic else f"""
+        <members><member value='&quot;Beta&quot;' alias='{second_alias}' />
+                 <member value='&quot;Alpha&quot;' alias='A' /></members>"""
     twb = SUPERSTORE_DASHBOARD_TWB.replace(
         "<datasources>", f"""<datasources>
     <datasource hasconnection='false' inline='true' name='Parameters'>
       <column caption='Metric choice' name='[MetricChoice]' datatype='string' role='measure'
-              type='nominal' param-domain-type='list' value='&quot;Alpha&quot;'>
-        <calculation class='tableau' formula='&quot;Alpha&quot;' />
-        <members><member value='&quot;Beta&quot;' alias='{second_alias}' />
-                 <member value='&quot;Alpha&quot;' alias='A' /></members>
+              type='nominal' param-domain-type='list' value='&quot;Alpha&quot;'{source_field}>
+        <calculation class='tableau' formula='&quot;Alpha&quot;' />{members}
       </column>
     </datasource>""", 1).replace(
         "</connection>\n    </datasource>", """</connection>
@@ -4585,8 +4588,11 @@ def test_bound_workbook_saves_the_value_picker_selection(
     assert condition["Expressions"][0]["Column"]["Property"] == picker_column
     assert condition["Values"] == [[{"Literal": {"Value": f"'{saved_value}'"}}]]
     tmdl = Path(entry["model_folder"]) / "definition" / "tables" / "Metric choice.tmdl"
-    assert """SELECTEDVALUE('Metric choice'[Metric choice], "Alpha")""" in tmdl.read_text(
-        encoding="utf-8-sig")
+    text = tmdl.read_text(encoding="utf-8-sig")
+    assert """SELECTEDVALUE('Metric choice'[Metric choice], "Alpha")""" in text
+    if dynamic:
+        assert "DISTINCT('Orders'[Category])" in text
+        assert "DATATABLE(" not in text
 
 
 def test_param_slicers_from_workbook_fail_closed_paths():

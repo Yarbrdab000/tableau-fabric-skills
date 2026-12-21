@@ -1596,9 +1596,12 @@ def emit_value_parameters(params, *, calcs, reserved_names=None, date_cols=None,
             consumed_params[-1]["input_style"] = input_style
         if date_cls:
             consumed_params[-1]["date_classification"] = dict(date_cls)
-        if datatype == "string" and p.get("aliases") and p.get("default") is not None:
+        if datatype == "string" and p.get("default") is not None:
             raw = _unescape_member(p["default"])
-            if raw in (p.get("members") or []):
+            # Tableau saves the selection but not the members of a source-field list. Carry
+            # that saved selection to PBIR or strict single-select can pick an unrelated first
+            # row. Keep the dynamic domain unchanged; never insert a synthetic choice.
+            if (src_target and raw) or (p.get("aliases") and raw in (p.get("members") or [])):
                 consumed_params[-1]["select"] = {
                     "column": picker_column, "value": string_labels.get(raw, raw)}
         ref = dax_ref(None, measure_name, measure=True)

@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.451.0` -> `2.452.0`): Preserve the saved selection for source-field text pickers.**
+  Dynamic Tableau lists save a selection without enumerating their choices. The model now passes
+  that selection to the rebuilt slicer instead of letting single-select pick another member.
+  The picker still reads its choices from the source column. This fixes the opening selection
+  on the Salesforce Sales Pipeline Opportunity Owner page.
+
 - **`tableau-migration` (skill `2.450.0` -> `2.451.0`): One picker for shared measure swaps and honest Measure Names diagnostics (#171).**
   When multiple calculations use a measure-only Tableau selector, each swap now reads the same
   `SELECTEDVALUE` picker instead of getting an independent Field Parameter table. Single supported
