@@ -1006,34 +1006,41 @@ def _build_field_index(root):
 
 
 # -- worksheet parsing ---------------------------------------------------------
-def _parse_dependencies(view):
-    """Read ``<datasource-dependencies>`` -> (base_cols, instances) keyed by (ds, id)."""
+def _field_declarations(parent, dsn):
     base_cols = {}
     instances = {}
+    for c in _children_local(parent, "column"):
+        cid = _strip_brackets(c.get("name") or "")
+        if not cid:
+            continue
+        calc_el = _first(c, "calculation")
+        base_cols[(dsn, cid)] = {
+            "caption": c.get("caption") or cid,
+            "role": (c.get("role") or "").lower(),
+            "datatype": (c.get("datatype") or "").lower(),
+            "is_calc": calc_el is not None,
+            "formula": calc_el.get("formula") if calc_el is not None else None,
+            "geo_role": c.get("semantic-role") or "",
+            "number_format": c.get("default-format"),
+        }
+    for ci in _children_local(parent, "column-instance"):
+        iid = _strip_brackets(ci.get("name") or "")
+        if not iid:
+            continue
+        instances[(dsn, iid)] = {
+            "column": _strip_brackets(ci.get("column") or ""),
+            "derivation": ci.get("derivation") or "None",
+        }
+    return base_cols, instances
+
+
+def _parse_dependencies(view):
+    """Read ``<datasource-dependencies>`` -> (base_cols, instances) keyed by (ds, id)."""
+    base_cols, instances = {}, {}
     for dep in _findall_local(view, "datasource-dependencies"):
-        dsn = dep.get("datasource")
-        for c in _children_local(dep, "column"):
-            cid = _strip_brackets(c.get("name") or "")
-            if not cid:
-                continue
-            calc_el = _first(c, "calculation")
-            base_cols[(dsn, cid)] = {
-                "caption": c.get("caption") or cid,
-                "role": (c.get("role") or "").lower(),
-                "datatype": (c.get("datatype") or "").lower(),
-                "is_calc": calc_el is not None,
-                "formula": calc_el.get("formula") if calc_el is not None else None,
-                "geo_role": c.get("semantic-role") or "",
-                "number_format": c.get("default-format"),
-            }
-        for ci in _children_local(dep, "column-instance"):
-            iid = _strip_brackets(ci.get("name") or "")
-            if not iid:
-                continue
-            instances[(dsn, iid)] = {
-                "column": _strip_brackets(ci.get("column") or ""),
-                "derivation": ci.get("derivation") or "None",
-            }
+        b, i = _field_declarations(dep, dep.get("datasource"))
+        base_cols.update(b)
+        instances.update(i)
     return base_cols, instances
 
 
@@ -3639,7 +3646,7 @@ def _is_dummy_constant(formula):
 
 
 def _is_param_swap(formula):
-    """True for a parameter-driven CASE/IF swap calc (a field-parameter pattern: deferred to M1.3)."""
+    """Detect a CASE/IF using a parameter; the model still has to confirm its binding."""
     return bool(formula) and bool(_PARAM_SWAP_RE.search(formula))
 
 
@@ -3852,32 +3859,95 @@ def _measure_value_member_ids(view, ds_default, used_instances=None):
     return [], "none"
 
 
+def _declared_measure_members(root, member_ids, base_cols, instances):
+    """Resolve missing explicit members from their own datasource, not from other workbook calcs."""
+    missing = {}
+    for ds, fid in member_ids:
+        base_id = (instances.get((ds, fid)) or {}).get("column", fid)
+        if (ds, base_id) not in base_cols:
+            missing.setdefault(ds, []).append(fid)
+    if not missing or root is None:
+        return base_cols, instances
+    base_cols, instances = dict(base_cols), dict(instances)
+    for holder in _children_local(root, "datasources"):
+        for source in _children_local(holder, "datasource"):
+            ds = source.get("name")
+            if ds not in missing:
+                continue
+            columns, declared_instances = _field_declarations(source, ds)
+            for fid in missing[ds]:
+                inst = instances.get((ds, fid)) or declared_instances.get((ds, fid))
+                base_key = (ds, inst["column"] if inst else fid)
+                if base_key in columns:
+                    base_cols.setdefault(base_key, columns[base_key])
+                    if inst:
+                        instances.setdefault((ds, fid), inst)
+    return base_cols, instances
+
+
+def _bound_measure_swap(field, ds, measure_binding):
+    binding = measure_binding or {}
+    if field.get("measure_rebound"):
+        conflicts = binding.get("value_picker_conflicts")
+        if not conflicts:
+            return True
+        refs = {r.strip().casefold() for r in re.findall(
+            r"\[Parameters\]\.\[([^\]]+)\]", field.get("formula") or "", re.I)}
+        return refs.isdisjoint(conflicts)
+    if field.get("binding") != "measure":
+        return False
+    for spec in binding.get("field_swaps", ()):
+        if spec.get("datasource") and spec["datasource"] not in (ds, field.get("datasource")):
+            continue
+        calc_id = _strip_brackets(spec.get("internal_name") or "")
+        if calc_id:
+            matches = calc_id.casefold() == (field.get("field_id") or "").casefold()
+        else:
+            matches = spec["calc_name"].casefold() == (field.get("caption") or "").casefold()
+        if matches:
+            field["property"] = spec["calc_name"]
+            return True
+    return False
+
+
 def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_caption,
                             worksheet, warnings, internal_fields=None,
                             measure_binding=None, row_count_binding=None, column_binding=None,
-                            date_binding=None, used_instances=None):
+                            date_binding=None, used_instances=None, workbook_root=None):
     """Resolve the ordered Measure Values members to value fields.
 
     Drops numeric-literal dummy spacers (the path-hack constant). Returns
     ``(members, dummy_count, has_param_swap, status)`` where ``status`` is the enumeration
-    status from :func:`_measure_value_member_ids`.
+    status from :func:`_measure_value_member_ids`, or ``unbound_selector`` when a placed
+    swap has no working model binding.
     """
     member_ids, status = _measure_value_member_ids(view, ds_default, used_instances)
+    if status == "ok":
+        base_cols, instances = _declared_measure_members(workbook_root, member_ids, base_cols, instances)
     members, dummy_count, has_param_swap = [], 0, False
+    model_consulted = measure_binding is not None or column_binding is not None
     for ds, fid in member_ids:
         inst = instances.get((ds, fid))
         base_id = inst["column"] if inst else fid
-        formula = (base_cols.get((ds, base_id)) or {}).get("formula")
+        base = base_cols.get((ds, base_id)) or {}
+        formula = base.get("formula")
         if _is_dummy_constant(formula):
             dummy_count += 1
             continue
-        if _is_param_swap(formula):
-            has_param_swap = True
+        is_swap = _is_param_swap(formula)
+        has_param_swap |= is_swap
         f = _resolve_field(ds, fid, base_cols, instances, index, ds_caption,
                            worksheet, warnings, internal_fields=internal_fields,
                            measure_binding=measure_binding,
                            row_count_binding=row_count_binding,
                            column_binding=column_binding, date_binding=date_binding)
+        if is_swap and model_consulted and not (
+                f and f["kind"] == "value" and _bound_measure_swap(f, ds, measure_binding)):
+            warnings.append(_warn(
+                "worksheet", worksheet,
+                f"parameter-driven measure selector '{base.get('caption') or base_id}' has no live "
+                "measure or field parameter controlled by its picker (worksheet not emitted)"))
+            status = "unbound_selector"
         if f and f["kind"] == "value":
             members.append(f)
     if status == "all":
@@ -3914,19 +3984,22 @@ def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, stat
             "cannot be derived faithfully from the workbook (skipped)"))
         return VT_UNSUPPORTED, None, None
 
+    if status == "unbound_selector":
+        return VT_UNSUPPORTED, None, None
+
     if not members:
+        detail = "no member list found" if status == "none" else "no listed member resolved to a value"
         warnings.append(_warn(
             "worksheet", worksheet,
-            "Measure Values shelf could not be enumerated to member measures "
-            "(no member list found; skipped)"))
+            f"Measure Values shelf could not be enumerated to member measures ({detail}; skipped)"))
         return VT_UNSUPPORTED, None, None
 
     if has_param_swap:
         if not has_model_binding:
             warnings.append(_warn(
                 "worksheet", worksheet,
-                "Measure Values members are parameter-driven swap calculations; a faithful "
-                "field-parameter rebuild is deferred (skipped)"))
+                "parameter-driven measure selector cannot be verified without a model binding "
+                "(worksheet not emitted)"))
             return VT_UNSUPPORTED, None, None
         # Parameter-driven Measure Values swap (#171 Idiom B): with a migrated model in hand,
         # route to the native chart/matrix matching mark + axis dimensions and project the swap
@@ -6371,7 +6444,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             # Measure Names level is unfiltered and the member set has to be recovered from the
             # view's own declarations -- it is what keeps a measure parked on Tooltip/Colour from
             # being mistaken for a displayed Measure Values column.
-            used_instances=_placed_instance_ids(rows_text, cols_text, all_panes))
+            used_instances=_placed_instance_ids(rows_text, cols_text, all_panes),
+            workbook_root=workbook_root)
         visual_type, inject_shelf, fidelity_note = _route_measure_values(
             mark, locs, members, dummy_count, has_param_swap, mv_status,
             dims_rows, dims_cols, name, warnings,
@@ -20083,7 +20157,9 @@ def migrate_twb_to_pbir(xml_text, *, dataset_name="Model", report_name="Report",
     is also accepted). When given, each workbook-local calc / quick-table-calc pill the model build
     translated is rebound to its named measure (deterministic, token-keyed; binds only for
     translated / assisted-approved measures) -- so a calc-driven value, a background colour-scale
-    driver, etc. references the real measure. Without it, those pills degrade-and-warn unchanged.
+    driver, etc. references the real measure. ``field_swaps`` in the wrapper lists native measure
+    swaps controlled by the report picker. Without a confirmed binding, a Measure Values selector
+    stays unbuilt rather than projecting a stub.
 
     ``column_binding`` (optional) carries the model build's calc-DIMENSION manifest -- a
     ``{"columns": {<calc name>: {"table", "column"}}}`` map (a flat ``{name: entry}`` is also

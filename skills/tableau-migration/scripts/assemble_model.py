@@ -6577,7 +6577,8 @@ def assemble_import_model(descriptor, *, model_name, calcs=None, dim_calcs=None,
         defaults_by_controller={k: p.get("default") for k, p in parameter_index.items()},
         types_by_controller={k: p.get("datatype") for k, p in parameter_index.items()},
         field_locator_for=_swap_locator_for,
-        use_scalar_aggregate=_has_non_sum_aggregation)
+        use_scalar_aggregate=_has_non_sum_aggregation,
+        parameters=parameters)
     consumed = fp["consumed"]
     consumed_lower = {c.lower() for c in consumed}
 

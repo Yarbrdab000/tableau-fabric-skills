@@ -4556,7 +4556,7 @@ def _single_calendar_date_binding(dr):
     return out
 
 
-def _measure_binding_from_model(res_report):
+def _measure_binding_from_model(res_report, param_binding=None):
     """Derive the report binder's ``measure_binding`` from the model build's calc->measure facts.
 
     Pure CONSUMER of the datasource-migration report (it never re-translates a calc): it shapes the
@@ -4577,29 +4577,59 @@ def _measure_binding_from_model(res_report):
          ``field_caption`` are keyed, so plain ``<column>`` calcs keep their existing caption-based
          ``_Measures`` binding untouched.
 
-    Returns ``None`` when the model produced no token-identified calc measure, so the report keeps its
-    standing field resolution (warn-never-wrong; byte-unchanged until a real binding exists).
+    ``field_swaps`` carries native measure swaps that the report picker actually controls.
+    ``value_picker_conflicts`` names scalar parameters whose picker was replaced by a fact slicer.
+    An existing model object is not proof of control: these picker tables are disconnected.
     """
     rr = res_report or {}
     index = rr.get("calc_bindings")
-    if isinstance(index, dict):
-        entries = {k: v for k, v in index.items() if k and isinstance(v, dict)}
-        if entries:
-            return {"measures": entries}
-    entries = {}
-    for row in rr.get("measures") or []:
-        if not isinstance(row, dict):
-            continue
-        name = row.get("measure")
-        src = row.get("source")
-        if not name or not isinstance(src, dict):
-            continue
-        entry = {"model_table": src.get("model_table") or "_Measures",
-                 "measure_name": name, "status": row.get("status")}
-        for key in (src.get("calc_instance_token"), src.get("calc_id"), src.get("field_caption")):
-            if key:
-                entries.setdefault(key, entry)
-    return {"measures": entries} if entries else None
+    entries = ({k: v for k, v in index.items() if k and isinstance(v, dict)}
+               if isinstance(index, dict) else {})
+    if not entries:
+        for row in rr.get("measures") or []:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("measure")
+            src = row.get("source")
+            if not name or not isinstance(src, dict):
+                continue
+            entry = {"model_table": src.get("model_table") or "_Measures",
+                     "measure_name": name, "status": row.get("status")}
+            for key in (src.get("calc_instance_token"), src.get("calc_id"), src.get("field_caption")):
+                if key:
+                    entries.setdefault(key, entry)
+
+    specs = [s for s in (rr.get("field_parameters") or {}).get("specs") or []
+             if s.get("role") == "measure" and s.get("entries")]
+    def key(name):
+        return (name or "").strip().strip("[]").strip().casefold()
+
+    pickers = {key(k): v for k, v in ((param_binding or {}).get("slicers") or {}).items()}
+    params = (rr.get("model_manifest") or {}).get("parameters") or []
+    ids_by_caption = {key(p.get("name")): key(p.get("internal_name"))
+                      for p in params}
+    out = {"measures": entries}
+    conflicts = set()
+    for p in params:
+        p_id, caption = key(p.get("internal_name")), key(p.get("name"))
+        actual = pickers.get(p_id)
+        expected = p.get("picker") or {}
+        if (p.get("kind") == "value" and actual and expected
+                and (actual.get("table"), actual.get("column")) != (expected.get("table"), expected.get("column"))):
+            conflicts.update(k for k in (p_id, caption) if k)
+    if conflicts:
+        out["value_picker_conflicts"] = sorted(conflicts)
+    if not specs:
+        return out if entries or conflicts else None
+
+    field_swaps = []
+    for spec in specs:
+        controller = key(spec.get("controller"))
+        picker = pickers.get(controller) or pickers.get(ids_by_caption.get(controller)) or {}
+        if (picker.get("table"), picker.get("column")) == (spec["table_name"], spec["display_col"]):
+            field_swaps.append(spec)
+    out["field_swaps"] = field_swaps
+    return out
 
 
 def _parse_tmdl_columns(content):
@@ -6720,7 +6750,6 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     # Either failure (or a model with no usable Date table / no calc measures / no row-count measure)
     # silently keeps the standing source-column / deferred binding.
     date_binding = _date_binding_from_model(res_report)
-    measure_binding = _measure_binding_from_model(res_report)
     row_count_binding = _row_count_binding_from_model(res_report)
     # Scope each flag measure's visual-level filter to the worksheets that placed the source calc
     # (additive enrichment of report["filter_bindings"]; no-op when there are no flags).
@@ -6754,6 +6783,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
             merged[_wk] = _wv
         param_binding["slicers"] = merged
         param_binding.setdefault("flags", {})
+    measure_binding = _measure_binding_from_model(res_report, param_binding=param_binding)
     field_model_table, field_map, _ambiguous_names = _field_map_from_model(res_report)
     # A DECLARED Tableau blend whose two sides landed as unrelated model tables. Reported here
     # because the model manifest (which says where each field landed) only exists once the model is

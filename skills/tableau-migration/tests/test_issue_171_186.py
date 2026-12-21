@@ -1,9 +1,13 @@
 """Regression tests for #171 (parameter-driven measure-swap Field Parameters) and #186 (layout fit)."""
 
+import copy
 import glob
 import json
 import os
 import sys
+import xml.etree.ElementTree as ET
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
@@ -75,13 +79,21 @@ _TWB_PARAM_MEASURE_SWAP = """<?xml version='1.0' encoding='utf-8' ?>
 """
 
 
-def test_171_measure_swap_field_parameter_and_visual_binding(tmp_path):
+@pytest.mark.parametrize("member_at_datasource", [False, True], ids=["worksheet-member", "datasource-member"])
+def test_171_measure_swap_field_parameter_and_visual_binding(tmp_path, member_at_datasource):
     """Parameter-driven Measure Values swap referencing internal calc IDs emits NAMEOF Field
     Parameter + bound chart with valid _Measures seed Entity (no null Entity / no ref drops)."""
     in_d = tmp_path / "in"
     out_d = tmp_path / "out"
     in_d.mkdir()
-    (in_d / "SwapMeasure.twb").write_text(_TWB_PARAM_MEASURE_SWAP, encoding="utf-8")
+    root = ET.fromstring(_TWB_PARAM_MEASURE_SWAP)
+    if member_at_datasource:
+        dep = root.find(".//worksheet/table/view/datasource-dependencies")
+        dep.remove(dep.find("column[@name='[Calculation_100]']"))
+        member = dep.find("column-instance[@column='[Calculation_100]']")
+        dep.remove(member)
+        root.find("./datasources/datasource[@name='federated.ord1']").append(member)
+    ET.ElementTree(root).write(in_d / "SwapMeasure.twb", encoding="utf-8")
 
     rep = E.migrate_estate(E.LocalFilesSource(str(in_d)), str(out_d))
     wb = rep["workbooks"][0]
@@ -93,6 +105,7 @@ def test_171_measure_swap_field_parameter_and_visual_binding(tmp_path):
     fp_tmdl = open(fp_files[0], encoding="utf-8").read()
     assert "NAMEOF([Total Sales])" in fp_tmdl
     assert "NAMEOF([Total Profit])" in fp_tmdl
+    assert all(f"sourceColumn: [Value{i}]" in fp_tmdl for i in (1, 2, 3))
 
     # Both slicer and Field-Parameter-bound chart emitted, with non-null Entity on seed projection.
     visuals = []
@@ -103,7 +116,10 @@ def test_171_measure_swap_field_parameter_and_visual_binding(tmp_path):
     assert "clusteredColumnChart" in by_type
 
     y_spec = by_type["clusteredColumnChart"]["visual"]["query"]["queryState"]["Y"]
-    assert y_spec.get("fieldParameters"), "Chart Y role must carry fieldParameters binding"
+    [binding] = y_spec["fieldParameters"]
+    assert binding["parameterExpr"]["Column"] == {
+        "Expression": {"SourceRef": {"Entity": "Selected Measure"}},
+        "Property": "Selected Measure"}
     seed = y_spec["projections"][0]
     assert seed["field"]["Measure"]["Expression"]["SourceRef"]["Entity"] == "_Measures"
     assert seed["queryRef"] == "_Measures.Total Sales"
@@ -119,6 +135,178 @@ def test_171_field_locator_resolves_internal_measure_aliases():
     assert loc("Calculation_11") == (None, "Total Profit", True)
     assert loc("Total Sales") == (None, "Total Sales", True)
     assert loc("Unknown") is None
+
+
+def _build_swap(xml, tmp_path, *, with_data=False):
+    source = tmp_path / "in"
+    source.mkdir()
+    if with_data:
+        csv = source / "Orders.csv"
+        csv.write_text("Region,Sales,Profit\nNorth,100,10\nNorth,20,3\n"
+                       "South,30,8\nSouth,170,2\n", encoding="utf-8")
+        connection = xml.find("./datasources/datasource[@name='federated.ord1']/connection")
+        entry = connection.find("named-connections/named-connection")
+        entry.set("name", "textscan.1")
+        connection_def = entry.find("connection")
+        connection_def.attrib.clear()
+        connection_def.attrib.update({"class": "textscan", "directory": str(source), "filename": csv.name})
+        connection.find("relation").attrib.update({"connection": "textscan.1", "table": "[Orders#csv]"})
+    ET.ElementTree(xml).write(source / "Swap.twb", encoding="utf-8")
+    out = tmp_path / "out"
+    [wb] = E.migrate_estate(E.LocalFilesSource(str(source)), str(out))["workbooks"]
+    assert wb["pbip_status"] == "built"
+    project = (out / wb["pbip_folder"]).parent
+    [report] = project.glob("*.Report")
+    [model] = project.glob("*.SemanticModel")
+    visuals = [json.loads(p.read_bytes())["visual"]
+               for p in report.glob("definition/pages/*/visuals/*/visual.json")]
+    tables = {p.stem: p.read_text(encoding="utf-8-sig")
+              for p in (model / "definition" / "tables").glob("*.tmdl")}
+    return wb, visuals, tables
+
+
+def _swap_calc(root, calc_id, formula):
+    columns = root.findall(f".//column[@name='[Calculation_{calc_id}]']/calculation")
+    assert columns
+    for column in columns:
+        column.set("formula", formula)
+
+
+def _replace_with_plain_picker(monkeypatch):
+    monkeypatch.setattr(E, "_param_slicers_from_workbook", lambda *_: {
+        "[Parameter 1]": {"table": "Orders", "column": "Region", "single_select": True},
+    })
+
+
+@pytest.mark.parametrize(("second_uses_existing_measures", "override_picker"),
+                         [(True, False), (False, False), (True, True)],
+                         ids=["two-swaps", "swap-and-dispatcher", "disconnected-scalar-picker"])
+def test_171_one_picker_controls_both_charts(tmp_path, monkeypatch, second_uses_existing_measures, override_picker):
+    root = ET.fromstring(_TWB_PARAM_MEASURE_SWAP)
+    root.find("./datasources/datasource[@name='Parameters']/column").set("value", '"Profit"')
+    ds = root.find("./datasources/datasource[@name='federated.ord1']")
+    for calc_id, caption, field in ((20, "Average Sales", "Sales"), (21, "Average Profit", "Profit")):
+        col = ET.SubElement(ds, "column", name=f"[Calculation_{calc_id}]", caption=caption,
+                            datatype="real", role="measure", type="quantitative")
+        ET.SubElement(col, "calculation", {"class": "tableau", "formula": f"AVG([{field}])"})
+
+    worksheet = copy.deepcopy(root.find("./worksheets/worksheet"))
+    worksheet.set("name", "Average Measure Swap Chart")
+    root.find("worksheets").append(worksheet)
+    dep = worksheet.find("table/view/datasource-dependencies")
+    source_calc = copy.deepcopy(ds.find("column[@name='[Calculation_100]']"))
+    source_calc.set("name", "[Calculation_200]")
+    source_calc.set("caption", "Selected Average")
+    sales, profit = ("[Calculation_20]", "[Calculation_21]") if second_uses_existing_measures else (
+        "AVG([Sales])", "AVG([Profit])")
+    source_calc.find("calculation").set(
+        "formula", f'CASE [Parameters].[Select Measure] WHEN "Sales" THEN {sales} '
+                   f'WHEN "Profit" THEN {profit} END')
+    ds.append(source_calc)
+    dep.remove(dep.find("column[@name='[Calculation_100]']"))
+    dep.append(copy.deepcopy(source_calc))
+    instance = dep.find("column-instance[@column='[Calculation_100]']")
+    instance.set("column", "[Calculation_200]")
+    instance.set("name", "[usr:Calculation_200:qk]")
+    worksheet.find("table/view/filter/groupfilter").set(
+        "member", '"[federated.ord1].[usr:Calculation_200:qk]"')
+    zones = root.find("./dashboards/dashboard/zones/zone")
+    zones.find("zone[@id='2']").set("w", "40000")
+    ET.SubElement(zones, "zone", id="4", name=worksheet.get("name"),
+                  w="40000", h="80000", x="40000", y="0")
+
+    if override_picker:
+        _replace_with_plain_picker(monkeypatch)
+    wb, visuals, tables = _build_swap(root, tmp_path, with_data=True)
+    assert not wb["pbip_ref_drops"]
+    assert not wb.get("visuals_projecting_stub_measures")
+    [slicer] = [v for v in visuals if v["visualType"] == "slicer"]
+    [picker] = slicer["query"]["queryState"]["Values"]["projections"]
+    assert """SELECTEDVALUE('Select Measure'[Select Measure], "Profit")""" in tables["Select Measure"]
+    assert not any("ParameterMetadata" in t for t in tables.values())
+    if override_picker:
+        assert picker["queryRef"] == "Orders.Region"
+        assert visuals == [slicer]
+        items = [i for i in wb["remediation_worklist"]["items"] if i["category"] == "measure_selector"]
+        assert len(items) == 2 and all(i["visual"] is None for i in items)
+        assert {i["worksheet"] for i in items} == {"Measure Swap Chart", "Average Measure Swap Chart"}
+        return
+    assert picker["queryRef"] == "Select Measure.Select Measure"
+    [selection] = slicer["objects"]["selection"]
+    assert selection["properties"]["strictSingleSelect"]["expr"]["Literal"]["Value"] == "true"
+    charts = [v for v in visuals if v["visualType"] == "clusteredColumnChart"]
+    assert len(charts) == 2
+    y = [v["query"]["queryState"]["Y"] for v in charts]
+    assert all(not spec.get("fieldParameters") for spec in y)
+    assert {p["queryRef"] for spec in y for p in spec["projections"]} == {
+        "_Measures.Selected Measure", "_Measures.Selected Average"}
+    expected = {
+        "Selected Measure": ("[Total Sales]", "[Total Profit]"),
+        "Selected Average": ("[Average Sales]", "[Average Profit]") if second_uses_existing_measures else (
+            "AVERAGE('Orders'[Sales])", "AVERAGE('Orders'[Profit])"),
+    }
+    for measure, (sales, profit) in expected.items():
+        [line] = [line.strip() for line in tables["_Measures"].splitlines()
+                  if line.strip().startswith(f"measure '{measure}' = ")]
+        assert line.split(" = ", 1)[1] == (
+            f'IF(EXACT([Select Measure Value], "Sales"), {sales}, '
+            f'IF(EXACT([Select Measure Value], "Profit"), {profit}))')
+    assert not wb["remediation_worklist"]["items"]
+
+
+def test_171_static_measure_names_does_not_infer_a_parameter_link(tmp_path):
+    root = ET.fromstring(_TWB_PARAM_MEASURE_SWAP)
+    ds = root.find("./datasources/datasource[@name='federated.ord1']")
+    view = root.find("./worksheets/worksheet/table/view")
+    view.remove(view.find("datasource-dependencies"))
+    for name in ("Sales", "Profit"):
+        ET.SubElement(ds, "column", name=f"[{name}]", datatype="real", role="measure")
+        ET.SubElement(ds, "column-instance", name=f"[sum:{name}:qk]", column=f"[{name}]", derivation="Sum")
+    flt = view.find("filter")
+    flt.set("column", "[:Measure Names]")
+    flt[:] = [ET.Element("groupfilter", function="member", member=f'"[federated.ord1].[sum:{n}:qk]"')
+              for n in ("Sales", "Profit")]
+    root.find("./worksheets/worksheet/table/cols").text = "[federated.ord1].[:Measure Names]"
+    _swap_calc(root, 100, 'CASE [Parameters].[Parameter 1] WHEN "Sales" THEN SUM([Sales]) '
+                          'WHEN "Profit" THEN SUM([Profit]) END')
+
+    wb, visuals, tables = _build_swap(root, tmp_path)
+    assert [v["visualType"] for v in visuals] == ["slicer"]
+    assert "measure 'Selected Measure' = IF(" in tables["_Measures"]
+    assert not any("ParameterMetadata" in t for t in tables.values())
+    items = [i for i in wb["remediation_worklist"]["items"] if i["worksheet"] == "Measure Swap Chart"]
+    [item] = items
+    assert item["visual"] is None
+    assert "small multiples" in item["reason"]
+    assert "Field Parameter" in item["remediation"] and "SELECTEDVALUE" in item["remediation"]
+
+
+def test_171_untranslated_member_is_not_emitted_as_a_working_selector(tmp_path):
+    root = ET.fromstring(_TWB_PARAM_MEASURE_SWAP)
+    _swap_calc(root, 100, 'CASE [Parameters].[Parameter 1] WHEN "Sales" THEN SUM([MissingSales]) '
+                          'WHEN "Profit" THEN SUM([MissingProfit]) END')
+
+    wb, visuals, tables = _build_swap(root, tmp_path)
+    assert [v["visualType"] for v in visuals] == ["slicer"]
+    assert "measure 'Selected Measure' = BLANK()" in tables["_Measures"]
+    [item] = [i for i in wb["remediation_worklist"]["items"] if i["category"] == "measure_selector"]
+    assert item["worksheet"] == "Measure Swap Chart" and item["visual"] is None
+    assert "Selected Measure" in item["reason"] and "worksheet not emitted" in item["reason"]
+    assert "SELECTEDVALUE" in item["remediation"]
+
+
+def test_171_native_field_parameter_requires_its_own_picker(tmp_path, monkeypatch):
+    root = ET.fromstring(_TWB_PARAM_MEASURE_SWAP)
+    # Exercise the report override for a parameter also used as a plain column filter:
+    # the model still emits the swap table, but the only reported picker no longer reads it.
+    _replace_with_plain_picker(monkeypatch)
+    wb, visuals, tables = _build_swap(root, tmp_path)
+    assert "ParameterMetadata" in tables["Selected Measure"]
+    [slicer] = visuals
+    [picker] = slicer["query"]["queryState"]["Values"]["projections"]
+    assert slicer["visualType"] == "slicer" and picker["queryRef"] == "Orders.Region"
+    [item] = [i for i in wb["remediation_worklist"]["items"] if i["category"] == "measure_selector"]
+    assert item["visual"] is None and "worksheet not emitted" in item["reason"]
 
 
 def test_186_lint_catches_tiny_orphan_chart_and_unreadable_narrow_table():

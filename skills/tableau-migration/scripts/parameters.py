@@ -176,11 +176,14 @@ def _param_keys(param):
     return keys
 
 
+def _parameter_reference_keys(formula):
+    return {m.strip().lower() for m in re.findall(r"\[Parameters\]\.\[([^\]]+)\]", formula)}
+
+
 def referenced_parameters(params, calcs):
     """The subset of ``params`` that any calc formula or reference-line annotation references."""
     formulas = " \n ".join((c.get("formula") or "") for c in (calcs or []))
-    refs = {m.strip().lower()
-            for m in re.findall(r"\[Parameters\]\.\[([^\]]+)\]", formulas)}
+    refs = _parameter_reference_keys(formulas)
     out = []
     for p in params:
         if p.get("referenced_in_annotations"):
@@ -1336,7 +1339,7 @@ def emit_field_parameter(display_name, swap, *, field_locator, used_names, label
 def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tables=None,
                           label_aliases_by_controller=None, field_locator_for=None,
                           defaults_by_controller=None, types_by_controller=None,
-                          use_scalar_aggregate=None):
+                          use_scalar_aggregate=None, parameters=None):
     """Detect every field-swap calc in ``calcs`` and emit a field-parameter table per swap.
 
     Returns ``{parts:[(filename, tmdl)], table_names:[...], consumed:set(names), warnings:[...]}``.
@@ -1361,6 +1364,9 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
 
     ``use_scalar_aggregate(calc, swap)`` identifies a measure swap whose raw branches must stay
     available to the caller's scalar aggregate translator instead of receiving synthesized SUMs.
+    A declared parameter shared by several calculations without a dimension swap also stays
+    scalar: one value picker drives all its measures instead of separate field-parameter tables
+    that only the first chart's slicer would control.
     """
     used = used_names if used_names is not None else set()
     if used_names is None and existing_tables:
@@ -1370,7 +1376,7 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
     defaults_by_controller = defaults_by_controller or {}
     types_by_controller = types_by_controller or {}
 
-    swaps, swap_names_lower = [], set()
+    swaps = []
     for c in (calcs or []):
         name = c.get("name") or c.get("caption")
         sw = detect_field_swap(c.get("formula") or "", role=(c.get("role") or "measure"))
@@ -1384,7 +1390,25 @@ def emit_field_parameters(calcs, *, field_locator, used_names=None, existing_tab
                 # Keep the original row expression for the authored aggregate iterator, not SUM.
                 continue
         swaps.append((name, sw, locator, c))
-        swap_names_lower.add(name.lower())
+    if swaps and parameters:
+        # Count distinct calc consumers, not references: a formula can use both the caption and
+        # internal ID of the same parameter. A field parameter cannot also drive a scalar reader.
+        used_by = {}
+        for i, c in enumerate(calcs):
+            for key in _parameter_reference_keys(c.get("formula") or ""):
+                used_by.setdefault(key, set()).add(i)
+        dimension_controllers = {sw["controller"].lower() for _, sw, _, _ in swaps
+                                 if sw["role"] != "measure"}
+        shared = set()
+        for param in parameters:
+            keys = _param_keys(param) - {""}
+            consumers = {i for key in keys for i in used_by.get(key, ())}
+            if keys.isdisjoint(dimension_controllers) and (
+                    len(consumers) + bool(param.get("referenced_in_annotations")) > 1):
+                shared.update(keys)
+        swaps = [(name, sw, loc, c) for name, sw, loc, c in swaps
+                 if sw["role"] != "measure" or sw["controller"].lower() not in shared]
+    swap_names_lower = {name.lower() for name, _, _, _ in swaps}
 
     warnings = []
     for c in (calcs or []):

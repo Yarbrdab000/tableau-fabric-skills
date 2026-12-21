@@ -54,6 +54,7 @@ _FACT_KEYS = (
 # Order matters -- more specific / higher-severity rules come first.
 _WARNING_RULES = (
     (("no visual emitted", "zone left empty", "no visual was emitted"), "unsupported_visual", "blocking"),
+    (("parameter-driven measure selector",), "measure_selector", "blocking"),
     (("nothing to rebuild", "empty worksheet"), "empty_worksheet", "blocking"),
     (("no usable field bindings",), "no_field_bindings", "blocking"),
     # A visual that lost EVERY binding renders BLANK, and the report still passes
@@ -106,6 +107,11 @@ _FACT_RULES = {
 }
 
 # One imperative remediation hint per category (what a fixer / agent should DO).
+_MEASURE_SELECTOR_REMEDIATION = (
+    "Confirm which calculation the worksheet actually plots and its parameter-to-measure mapping. "
+    "Bind a native Field Parameter to the value well and its slicer, or use one single-select "
+    "picker with SELECTEDVALUE and a branch measure for each affected chart. Verify each selection."
+)
 _REMEDIATION = {
     "unsupported_visual": "Rebuild this visual by hand -- its mark class / geometry is outside the "
                           "deterministic emitter's supported set.",
@@ -126,8 +132,10 @@ _REMEDIATION = {
                       "Advanced filter (condition, or a numeric/date range), or a TopN filter "
                       "(top/bottom N by a measure).",
     "aggregation": "Recreate the aggregation as a model measure and bind it to the value slot.",
-    "measure_shelf": "Reproduce the Measure Names/Values member set (or small multiples).",
-    "small_multiples": "Rebuild as small multiples -- one pane per measure.",
+    "measure_selector": _MEASURE_SELECTOR_REMEDIATION,
+    "measure_shelf": "Reproduce a fixed Measure Names/Values list as authored. If a parameter "
+                     f"drives the measure choice: {_MEASURE_SELECTOR_REMEDIATION}",
+    "small_multiples": "Rebuild as small multiples -- one pane per member.",
     "color_scale": "Apply the source continuous colour scale (palette, range, centre, reverse) to "
                    "the mark fill.",
     "categorical_color": "Apply the per-member colour map to the visual's data points.",
@@ -172,7 +180,10 @@ def _classify_fact(kind):
     return _FACT_RULES.get((kind or "").strip(), (_DEFAULT_CATEGORY, _DEFAULT_SEVERITY))
 
 
-def _remediation(category):
+def _remediation(category, reason=""):
+    if category == "small_multiples" and "measure names" in reason.lower():
+        return ("For a fixed Measure Names list, rebuild as small multiples, one pane per measure. "
+                f"If the view swaps one measure: {_MEASURE_SELECTOR_REMEDIATION}")
     return _REMEDIATION.get(category, _REMEDIATION[_DEFAULT_CATEGORY])
 
 
@@ -221,7 +232,7 @@ def _item(seq, severity, category, source, scope, rec, reason, facts=None):
         "page_display": rec.get("page_display") or rec.get("page"),
         "visual_type": rec.get("visual_type"),
         "reason": reason,
-        "remediation": _remediation(category),
+        "remediation": _remediation(category, reason),
     }
     if facts is not None:
         item["facts"] = facts
@@ -243,7 +254,7 @@ def _item_unattached(seq, severity, category, source, scope, name, reason):
         "page_display": name if scope == "dashboard" else None,
         "visual_type": None,
         "reason": reason,
-        "remediation": _remediation(category),
+        "remediation": _remediation(category, reason),
     }
 
 

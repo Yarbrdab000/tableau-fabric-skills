@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.450.0` -> `2.451.0`): One picker for shared measure swaps and honest Measure Names diagnostics (#171).**
+  When multiple calculations use a measure-only Tableau selector, each swap now reads the same
+  `SELECTEDVALUE` picker instead of getting an independent Field Parameter table. Single supported
+  swaps still use native Field Parameters. The report resolves explicitly listed members from their
+  datasource declarations when worksheet metadata omits them, and reports an unbound selector
+  without emitting a blank chart or inferring a connection from a static member list.
+
 - **`tableau-migration` (skill `2.449.0` -> `2.450.0`): Column-scoped slicer reflow & split-tile placement scoring (`#169`) + complete multi-field Category expansion (`#191`).**
   Scoped `twb_to_pbir._reflow_worksheets_below_slicers` horizontally to the affected column span (`[eff_left, eff_right]`) so a column-local mid-page slicer no longer shifts completely non-overlapping side columns downward (eliminating `0088 Assessments`'s `+62px` dead vertical shift on `Service Efficacy`; Sandeep's `1900x5000` sidebar repro measures `0.00px` drift); updated `fidelity_oracle.score_report` to union unmatched multi-tile split siblings (`horizontal Measure-Names strips` and `KPI card + sparkline vertical stacks`) inside their paired Tableau zone (`32/34` corpus workbooks now at `0` placement drift; `0088` Y median cut from `16.8px` to `8.2px`). Extended `#191` multi-field `Category` expansion (`"active": True` on every level, live-verified expanded in Power BI Desktop on `0088 Service Delivery Count`) to `lineChart` / `areaChart`, and moved `categoryAxis.concatenateLabels = false` into `_disable_zoom_sliders` so standalone worksheet pages (`0060`, `0065`, `0076`, `0085`) also render clean two-tier Tableau-style nested labels.
 
