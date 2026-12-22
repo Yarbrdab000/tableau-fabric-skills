@@ -5688,6 +5688,36 @@ def _axis_style(*rules):
     return "<style><style-rule element='axis'>" + "".join(rules) + "</style-rule></style>"
 
 
+@pytest.mark.parametrize("extra, range_type, minimum, expected", [
+    ("", "fixed", "-12.75", ("-12.75D", "33.5D")),
+    ("", "automatic", "-12.75", None),
+    ("", "fixed", "NaN", None),
+    ("<encoding attr='space' scope='cols' field='[federated.abc].[avg:Sales:qk]' "
+     "field-type='quantitative' range-type='fixed' min='0' max='5'/>", "fixed", "-12.75", None),
+])
+def test_scatter_fixed_axis_is_display_only(extra, range_type, minimum, expected):
+    ws = _worksheet(
+        "Scatter with range", "Circle", "[federated.abc].[sum:Profit:qk]",
+        "[federated.abc].[avg:Sales:qk]", deps_extra=_INST_AVG,
+        encodings="<encodings><lod column='[federated.abc].[none:Category:nk]'/></encodings>",
+        style=_axis_style(
+            "<format attr='title' scope='cols' field='[federated.abc].[avg:Sales:qk]' "
+            "value='Sales per mark'/>",
+            f"<encoding attr='space' scope='cols' field='[federated.abc].[avg:Sales:qk]' "
+            f"field-type='quantitative' range-type='{range_type}' min='{minimum}' max='33.5'/>",
+            "<encoding attr='space' scope='rows' field='[other].[sum:Profit:qk]' "
+            "field-type='quantitative' range-type='fixed' min='0' max='1'/>", extra))
+    [v] = _visual_parts(migrate_twb_to_pbir(_workbook(ws))["parts"]).values()
+    assert v["visual"]["visualType"] == "scatterChart"
+    axes = v["visual"]["objects"]
+    x = axes["categoryAxis"][0]["properties"]
+    assert x["titleText"]["expr"]["Literal"]["Value"] == "'Sales per mark'"
+    assert [x[k]["expr"]["Literal"]["Value"] for k in ("start", "end") if k in x] == list(expected or ())
+    assert "start" not in axes["valueAxis"][0]["properties"]
+    assert "filterConfig" not in v
+    assert _query_state(v)["X"]["projections"][0]["field"]["Aggregation"]["Function"] == 1
+
+
 def _axis_objects_of(res):
     return _only_visual(res)["visual"].get("objects") or {}
 
@@ -6314,6 +6344,73 @@ def test_measure_values_no_dimension_is_table():
     assert vis["visual"]["visualType"] == "tableEx"
     vrefs = [p["queryRef"] for p in _query_state(vis)["Values"]["projections"]]
     assert vrefs == ["Sum(Orders.Sales_Amount)", "Sum(Orders.Profit)"]
+
+
+@pytest.mark.parametrize("placed", [True, False])
+def test_text_measure_values_uses_only_the_placed_percent_of_total_pill(placed):
+    pct = "<column-instance column='[Profit]' derivation='Sum' name='[pcto:sum:Profit:qk]' " \
+          "pivot='key' type='quantitative'><table-calc type='PctTotal' ordering-type='Columns'/>" \
+          "</column-instance>"
+    sort = ("<sort class='computed' column='[federated.abc].[none:Category:nk]' "
+            "using='[federated.abc].[sum:Profit:qk]' direction='DESC'/>")
+    ws = _worksheet(
+        "Profit Share", "Text", "[federated.abc].[none:Category:nk]",
+        "[federated.abc].[:Measure Names]", deps_extra=_INST_AVG + pct,
+        encodings="<encodings><text column='[federated.abc].[Multiple Values]'/></encodings>",
+        filters=_mv_filter(["pcto:sum:Profit:qk" if placed else "sum:Profit:qk", "avg:Sales:qk"]) + sort,
+        style="<style><style-rule element='cell'><format attr='text-format' "
+              "field='[federated.abc].[pcto:sum:Profit:qk]' value='p0.0%'/></style-rule></style>")
+    aliases = ("<column name='[:Measure Names]'><aliases>"
+               "<alias key='&quot;[federated.abc].[pcto:sum:Profit:qk]&quot;' value='Profit Share'/>"
+               "<alias key='&quot;[federated.abc].[avg:Sales:qk]&quot;' value='Mean Sales'/>"
+               "</aliases></column>")
+    wb = _workbook(ws).replace("</datasource>", aliases + "</datasource>", 1)
+    result = migrate_twb_to_pbir(wb)
+    [v] = _visual_parts(result["parts"]).values()
+    values = _query_state(v)["Values"]["projections"]
+    assert values[-1]["displayName"] == "Mean Sales"
+    assert values[-1]["field"]["Aggregation"]["Function"] == 1
+    [sort_by] = _sort_definition(v)["sort"]
+    assert sort_by["direction"] == "Descending"
+    if placed:
+        base, percentage, _ = values
+        assert base["hidden"] and base["field"]["Aggregation"]["Function"] == 0
+        assert percentage["displayName"] == "Profit Share" and percentage["format"] == "0.0%"
+        assert percentage["field"]["NativeVisualCalculation"]["Expression"] == (
+            "DIVIDE([Sum of Profit], COLLAPSEALL([Sum of Profit], ROWS))")
+        assert sort_by["field"] == percentage["field"]
+        assert any("negative total" in w["reason"] for w in result["warnings"])
+    else:
+        assert len(values) == 2 and not values[0].get("hidden")
+        assert sort_by["field"] == values[0]["field"]
+
+
+def test_grid_fit_is_saved_per_dashboard_and_budgets_every_visible_column():
+    ws = _worksheet(
+        "Customer grid", "Text", "[federated.abc].[none:Category:nk]", "",
+        deps_extra=_INST_AVG,
+        encodings="<encodings><text column='[federated.abc].[avg:Sales:qk]'/></encodings>")
+    dashboards = "".join(f"""<dashboard name='{name}'><size maxwidth='260' maxheight='320'/>
+      <zones><zone id='1' name='Customer grid' x='0' y='0' w='100000' h='100000'/></zones>
+      </dashboard>""" for name in ("Fit", "Default"))
+    aliases = ("<column name='[:Measure Names]'><aliases>"
+               "<alias key='&quot;[federated.abc].[avg:Sales:qk]&quot;' value='Mean Sales'/>"
+               "</aliases></column>")
+    wb = _workbook(ws, dashboards).replace("</datasource>", aliases + "</datasource>", 1).replace(
+        "</workbook>", "<windows><window class='dashboard' name='Fit'><viewpoints>"
+        "<viewpoint name='Customer grid'><zoom type='entire-view'/></viewpoint>"
+        "</viewpoints></window></windows></workbook>")
+    parts = migrate_twb_to_pbir(wb)["parts"]
+    by_page = {json.loads(parts[p.split("/visuals/")[0] + "/page.json"])["displayName"]: v
+               for p, v in _visual_parts(parts).items()}
+    fitted = by_page["Fit"]
+    widths = fitted["visual"]["objects"]["columnWidth"]
+    assert [w["selector"]["metadata"] for w in widths] == [
+        p["queryRef"] for p in _query_state(fitted)["Values"]["projections"]]
+    assert sum(int(w["properties"]["value"]["expr"]["Literal"]["Value"][:-1])
+               for w in widths) <= fitted["position"]["width"] - 20
+    assert _query_state(fitted)["Values"]["projections"][1]["displayName"] == "Mean Sales"
+    assert "columnWidth" not in by_page["Default"]["visual"]["objects"]
 
 
 def test_measure_values_no_dimension_names_on_cols_is_card():

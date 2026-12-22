@@ -16,7 +16,7 @@ The wildcard selector is load-bearing and invisible to every automated check: wi
 still HONOURS the expression but evaluates it in ONE context and paints every cell the same colour,
 with a clean validation pass. It is asserted directly for that reason.
 """
-from twb_to_pbir import emit_pbir, parse_twb
+from twb_to_pbir import emit_pbir, migrate_twb_to_pbir, parse_twb
 
 from test_twb_to_pbir import _INST, _query_state, _visual_parts, _workbook, _worksheet
 
@@ -122,6 +122,75 @@ class TestTheBinding:
         assert not [w for w in ir["warnings"] if "discrete colour deferred" in w["reason"]]
 
 
+def test_stale_numeric_palette_cannot_replace_the_actual_text_colour_pill():
+    ws = _worksheet(
+        "Coloured numbers", "Text", "[federated.abc].[none:Region:nk]", "",
+        deps_extra=_INST + _LABEL_CALC,
+        encodings="<encodings><color column='[federated.abc].[usr:Calculation_sign:nk]'/>"
+                  "<text column='[federated.abc].[sum:Profit:qk]'/></encodings>",
+        style="<style><style-rule element='mark'><encoding attr='color' "
+              "field='[federated.abc].[sum:Profit:qk]' type='interpolated'/>"
+              "</style-rule></style>")
+    [v] = _visual_parts(migrate_twb_to_pbir(_workbook(ws))["parts"]).values()
+    [entry] = v["visual"]["objects"]["values"]
+    values = _query_state(v)["Values"]["projections"]
+    assert entry["selector"]["metadata"] == values[1]["queryRef"]
+    assert "backColor" not in entry["properties"]
+    rule = entry["properties"]["fontColor"]["solid"]["color"]["expr"]["Conditional"]
+    # The colour renderer ignores DefaultValue on table fonts, so ELSE must also be a Case.
+    assert rule["Cases"][-1]["Value"] == rule["DefaultValue"]
+    assert rule["Cases"][0]["Value"] != rule["DefaultValue"]
+
+
+def test_scatter_colour_uses_its_own_lod_rollup_and_keeps_the_authored_rule_key():
+    color_token = "[federated.abc].[usr:Calculation_sign:nk]"
+    color = _LABEL_CALC.replace("SUM([Profit])", "AVG([Calculation_ratio])")
+    lod = ("<column caption='Margin' datatype='real' name='[Calculation_ratio]' role='measure' "
+           "type='quantitative'><calculation class='tableau' "
+           "formula='{ FIXED [Category] : SUM([Profit]) }'/></column>"
+           "<column-instance column='[Calculation_ratio]' derivation='Sum' "
+           "name='[sum:Calculation_ratio:qk]' pivot='key' type='quantitative'/>")
+    ws = _worksheet(
+        "Margin marks", "Circle", "[federated.abc].[sum:Calculation_ratio:qk]",
+        "[federated.abc].[sum:Sales:qk]", deps_extra=_INST + color + lod,
+        encodings=f"<encodings><color column='{color_token}'/>"
+                  "<lod column='[federated.abc].[none:Region:nk]'/></encodings>",
+        style=f"<style><style-rule element='mark'><encoding attr='color' field='{color_token}'>"
+              "<map to='#ee4411'><bucket>\"negative\"</bucket></map>"
+              "<map to='#2233aa'><bucket>\"positive\"</bucket></map>"
+              "</encoding></style-rule></style>")
+    dashboard = f"""<dashboard name='Margin dashboard'><size maxwidth='800' maxheight='500'/>
+      <zones><zone id='1' name='Margin marks' x='0' y='0' w='100000' h='90000'/>
+      <zone id='2' name='Margin marks' type='color' param='{color_token}' show-title='false'
+        x='0' y='90000' w='100000' h='10000'/></zones></dashboard>"""
+    binding = {"Calculation_ratio": {"entity": "_Measures", "measure": "Margin",
+                                     "lod_rollups": {"Sum": "Margin (Sum)", "Avg": "Margin (Avg)"}}}
+    visuals = _visual_parts(migrate_twb_to_pbir(_workbook(ws, dashboard),
+                                                measure_binding=binding)["parts"]).values()
+    [chart] = [v for v in visuals if v["visual"]["visualType"] == "scatterChart"]
+    [legend] = [v for v in visuals if v["visual"]["visualType"] == "textbox"]
+    state = _query_state(chart)
+    assert set(state) == {"X", "Y", "Category", "Tooltips"}
+    [y] = state["Y"]["projections"]
+    [driver] = state["Tooltips"]["projections"]
+    assert y["field"]["Measure"]["Property"] == "Margin (Sum)"
+    assert driver["field"]["Measure"]["Property"] == "Margin (Avg)"
+    [fill] = chart["visual"]["objects"]["dataPoint"]
+    rule = fill["properties"]["fill"]["solid"]["color"]["expr"]["Conditional"]
+    assert rule["Cases"][0]["Condition"]["Comparison"]["Left"] == {
+        "SelectRef": {"ExpressionName": driver["queryRef"]}}
+    [box] = legend["visual"]["objects"]["general"]
+    runs = box["properties"]["paragraphs"][0]["textRuns"]
+    assert [(r["value"], r["textStyle"]["color"]) for r in runs] == [
+        ("\u25cf ", "#ee4411"), ("negative", "#333333"), ("      ", "#333333"),
+        ("\u25cf ", "#2233aa"), ("positive", "#333333")]
+    binding["Calculation_ratio"]["lod_rollups"].pop("Avg")
+    [without_driver] = _visual_parts(migrate_twb_to_pbir(
+        _workbook(ws, dashboard), measure_binding=binding)["parts"]).values()
+    assert without_driver["visual"]["visualType"] == "scatterChart"
+    assert "Tooltips" not in _query_state(without_driver)
+
+
 class TestTheDriverIsNotAColumn:
     def test_the_string_colour_driver_is_not_projected_as_a_value(self):
         # It is a STRING measure: left projected it renders a literal "negative"/"positive" column
@@ -188,13 +257,12 @@ class TestTheSameMechanismServesMarksAndBars:
             {"dataViewWildcard": {"matchingOption": 0}}]
 
     def test_cells_and_bars_agree_on_the_colours_they_paint(self):
-        # the same calc, the same members, the same palette -- only the CHANNEL differs
-        import json
         cell = _visual(_table_ir("Automatic"))["visual"]["objects"]["values"][0]
         bar = _visual(self._chart_ir("Bar"))["visual"]["objects"]["dataPoint"][0]
-        cell_expr = cell["properties"]["fontColor"]["solid"]["color"]["expr"]
-        bar_expr = bar["properties"]["fill"]["solid"]["color"]["expr"]
-        assert json.dumps(cell_expr, sort_keys=True) == json.dumps(bar_expr, sort_keys=True)
+        cell_rule = cell["properties"]["fontColor"]["solid"]["color"]["expr"]["Conditional"]
+        bar_rule = bar["properties"]["fill"]["solid"]["color"]["expr"]["Conditional"]
+        assert cell_rule["Cases"][:-1] == bar_rule["Cases"]
+        assert cell_rule["Cases"][-1]["Value"] == bar_rule["DefaultValue"] == cell_rule["DefaultValue"]
 
 
 # a BOOLEAN driver -- no string members, so the compiler declines and the colour TWIN still serves

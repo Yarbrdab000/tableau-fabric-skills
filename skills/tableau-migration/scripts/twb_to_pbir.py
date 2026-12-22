@@ -3567,7 +3567,7 @@ def _parse_column_sort(view, cols, ds_default, base_cols, instances, index, ds_c
 
 
 def _parse_sort(view, ds_default, base_cols, instances, index, ds_caption, worksheet, warnings,
-                internal_fields=None):
+                internal_fields=None, shelf_tokens=()):
     """Parse a worksheet ``<computed-sort>`` (sort a dimension by a measure) into an IR directive.
 
     Tableau serialises an axis sort as ``<computed-sort column='[dim]' direction='ASC|DESC'
@@ -3581,7 +3581,8 @@ def _parse_sort(view, ds_default, base_cols, instances, index, ds_caption, works
     direction='ASC|DESC' shelf='rows|cols' /></shelf-sorts>``, and reading only ``<computed-sort>``
     meant those sheets shipped in the model's own order: a ranked bar chart whose whole point is
     "biggest first" came back scrambled, with no warning, because nothing was missing -- only
-    unread. Both spellings are the same directive and are read the same way.
+    unread. Some older views write ``<sort class='computed'>`` with the same attributes; only
+    accept that spelling when it targets a dimension actually placed on the shelves.
     """
     for cs in _findall_local(view, "computed-sort"):
         using = _attr_local(cs, "using")
@@ -3598,6 +3599,17 @@ def _parse_sort(view, ds_default, base_cols, instances, index, ds_caption, works
             ds_default, base_cols, instances, index, ds_caption, worksheet, warnings,
             internal_fields)
         if parsed:
+            return parsed
+    for ss in _findall_local(view, "sort"):
+        ds, token = _split_token_attr(ss.get("column"))
+        placed = (ds or ds_default, token)
+        if ss.get("class") != "computed" or placed not in shelf_tokens:
+            continue
+        parsed = _sort_from_measure_token(
+            ss.get("using"), ss.get("direction"), ds_default, base_cols, instances, index,
+            ds_caption, worksheet, warnings, internal_fields)
+        if parsed:
+            parsed["legacy"] = True
             return parsed
     return None
 
@@ -3913,7 +3925,8 @@ def _bound_measure_swap(field, ds, measure_binding):
 def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_caption,
                             worksheet, warnings, internal_fields=None,
                             measure_binding=None, row_count_binding=None, column_binding=None,
-                            date_binding=None, used_instances=None, workbook_root=None):
+                            date_binding=None, used_instances=None, workbook_root=None,
+                            member_fields_out=None):
     """Resolve the ordered Measure Values members to value fields.
 
     Drops numeric-literal dummy spacers (the path-hack constant). Returns
@@ -3949,6 +3962,8 @@ def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_ca
                 "measure or field parameter controlled by its picker (worksheet not emitted)"))
             status = "unbound_selector"
         if f and f["kind"] == "value":
+            if member_fields_out is not None:
+                member_fields_out.append(((ds, fid), f))
             members.append(f)
     if status == "all":
         # An unfiltered Measure Names level carries NO authored order -- the member set was
@@ -3959,6 +3974,37 @@ def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_ca
         members.sort(key=lambda f: ((f.get("caption") or "").strip().casefold(),
                                     (f.get("caption") or "").strip()))
     return members, dummy_count, has_param_swap, status
+
+
+def _measure_name_aliases(root):
+    """Measure Names aliases are keyed by the datasource and exact aggregation/table-calc pill."""
+    out = {}
+    for holder in _children_local(root, "datasources"):
+        for ds in _children_local(holder, "datasource"):
+            for col in _children_local(ds, "column"):
+                if col.get("name") != "[:Measure Names]":
+                    continue
+                for alias in _findall_local(col, "alias"):
+                    alias_ds, token = _split_token_attr(alias.get("key"))
+                    if token and alias.get("value"):
+                        out[(alias_ds or ds.get("name"), token)] = alias.get("value")
+    return out
+
+
+def _text_member_formats(table, ds_default):
+    style = _first(table, "style")
+    out = {}
+    for rule in (_children_local(style, "style-rule") if style is not None else ()):
+        if rule.get("element") != "cell":
+            continue
+        for fmt in _children_local(rule, "format"):
+            if fmt.get("attr") != "text-format":
+                continue
+            ds, token = _split_token_attr(fmt.get("field"))
+            pattern = _tableau_number_format(fmt.get("value"))
+            if token and pattern:
+                out[(ds or ds_default, token)] = pattern
+    return out
 
 
 def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, status,
@@ -5036,6 +5082,49 @@ def _parse_axis_titles(table, dims_rows, dims_cols, meas_rows, meas_cols):
                 continue
             text = value.strip()
             out[axis] = {"text": text or None, "hide": not text}
+    return out
+
+
+def _scatter_axes(table, ds_default, rows_text, cols_text, x_fields, y_fields):
+    """Read authored numeric scatter-axis limits by shelf and exact pill, not by caption."""
+    out = {}
+    style = _first(table, "style")
+    rules = _children_local(style, "style-rule") if style is not None else []
+    for axis, scope, shelf, fields in (("categoryAxis", "cols", cols_text, x_fields),
+                                       ("valueAxis", "rows", rows_text, y_fields)):
+        match = _TOKEN_RE.fullmatch(shelf.strip())
+        ds, token = _split_token(match[0]) if match else (None, None)
+        if len(fields) != 1 or not token or fields[0].get("instance") != token:
+            continue
+        spec = {"text": fields[0]["caption"]} if fields[0].get("caption") else {}
+        bounds = set()
+        for rule in rules:
+            if rule.get("element") != "axis":
+                continue
+            for entry in rule:
+                src_ds, src_token = _split_token_attr(entry.get("field"))
+                if (entry.get("scope") != scope
+                        or (src_ds or ds_default, src_token) != (ds or ds_default, token)):
+                    continue
+                if _local(entry.tag) == "format" and entry.get("attr") == "title":
+                    text = entry.get("value")
+                    if text is not None:
+                        spec.update(text=text.strip(), hide=not text.strip())
+                if (_local(entry.tag) == "encoding" and entry.get("attr") == "space"
+                        and entry.get("field-type") == "quantitative"):
+                    bounds.add((entry.get("min"), entry.get("max"))
+                               if entry.get("range-type") == "fixed" else (None, None))
+        if len(bounds) == 1:
+            low, high = next(iter(bounds))
+            try:
+                start, end = float(low), float(high)
+            except (TypeError, ValueError):
+                pass
+            else:
+                if math.isfinite(start) and math.isfinite(end) and start < end:
+                    spec.update(start=start, end=end)
+        if spec:
+            out[axis] = spec
     return out
 
 
@@ -6235,7 +6324,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                      row_count_binding=None, measure_binding=None, column_binding=None,
                      measure_palette=None, ds_color_palettes=None, workbook_root=None,
                      shared_filters=None, set_defs=None, parameter_values_by_id=None,
-                     const_placeholder_params=None):
+                     const_placeholder_params=None, measure_aliases=None):
     name = ws.get("name")
     table = _first(ws, "table")
     if table is None:
@@ -6374,8 +6463,14 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
                                             measure_binding=measure_binding,
                                             non_null_measure_filters=_nn_measure_filters,
                                             column_binding=column_binding)
-    sort = _parse_sort(view, ds_default, base_cols, instances, index,
-                       ds_caption, name, warnings, internal_fields=internal_fields)
+    dimension_instances = {f.get("instance") for f in rows + cols if f["kind"] == "category"}
+    shelf_sort_tokens = {(ds or ds_default, token)
+                         for ds, token in (_split_token(m[0]) for m in _TOKEN_RE.finditer(
+                             rows_text + " " + cols_text))
+                         if token in dimension_instances}
+    sort = _parse_sort(view, ds_default, base_cols, instances, index, ds_caption,
+                       name, warnings, internal_fields=internal_fields,
+                       shelf_tokens=shelf_sort_tokens)
     column_sort = _parse_column_sort(view, cols, ds_default, base_cols, instances, index,
                                      ds_caption, name, internal_fields=internal_fields)
 
@@ -6430,6 +6525,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         # the value well and route by mark + where the (implicit) Measure Names pill sits. The
         # member value fields join the IR shelves so the existing emitter binds them unchanged.
         locs = _mv_shelf_locations(rows_text, cols_text, pane)
+        member_fields = []
         members, dummy_count, has_param_swap, mv_status = _resolve_measure_values(
             view, ds_default, base_cols, instances, index, ds_caption, name, warnings,
             internal_fields=internal_fields,
@@ -6445,12 +6541,23 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             # view's own declarations -- it is what keeps a measure parked on Tooltip/Colour from
             # being mistaken for a displayed Measure Values column.
             used_instances=_placed_instance_ids(rows_text, cols_text, all_panes),
-            workbook_root=workbook_root)
+            workbook_root=workbook_root,
+            member_fields_out=member_fields if locs["values"] in ("text", "label") else None)
         visual_type, inject_shelf, fidelity_note = _route_measure_values(
             mark, locs, members, dummy_count, has_param_swap, mv_status,
             dims_rows, dims_cols, name, warnings,
             has_model_binding=(measure_binding is not None or column_binding is not None))
         if visual_type != VT_UNSUPPORTED:
+            if member_fields and visual_type in (VT_TABLE, VT_MATRIX):
+                formats = _text_member_formats(table, ds_default)
+                for key, f in member_fields:
+                    f["measure_value_on_text"] = True
+                    if display_name := (measure_aliases or {}).get(key):
+                        f["display_name"] = display_name
+                    if number_format := formats.get(key):
+                        prop = ("table_calc_format" if _instance_is_table_calc(f.get("instance"))
+                                else "number_format")
+                        f[prop] = number_format
             if inject_shelf == "rows":
                 rows = rows + members
             else:
@@ -7078,6 +7185,10 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     # <table><style> cascade, so a dashboard slicer reproduces the authored face + grey plate
     # rather than Power BI's oversized default. Resolves to the documented 9pt size when silent.
     _tbl_style = _first(table, "style") if table is not None else None
+    label_field = encodings.get("label") or {}
+    if visual_type in (VT_TABLE, VT_MATRIX) and label_field.get("kind") == "value":
+        if alias := (measure_aliases or {}).get(label_field.get("label_token")):
+            label_field["grid_display_name"] = alias
     filter_hdr_style = _resolve_element_font(_tbl_style, "quick-filter-title")
     filter_itm_style = _resolve_element_font(_tbl_style, "quick-filter")
     filter_plate_fill = _resolve_element_fill(_tbl_style, "quick-filter")
@@ -7121,6 +7232,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         if _members_drawn_as_labels(table, dims_rows, dims_cols):
             axis_titles = dict(axis_titles or {})
             axis_titles.setdefault("categoryAxis", {"hide": True})
+    elif visual_type == VT_SCATTER and not raw_scatter:
+        axis_titles = _scatter_axes(table, ds_default, rows_text, cols_text, meas_cols, meas_rows)
 
     # Continuous colour scale on a worksheet's mark colour encoding. On a table / matrix it becomes a
     # cell heat scale (a PBIR ``backColor`` FillRule via ``_conditional_format``); on a cartesian
@@ -7132,13 +7245,19 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     if visual_type in (VT_MATRIX, VT_TABLE, VT_COLUMN, VT_BAR, VT_LINE,
                        VT_AREA, VT_SCATTER, VT_COMBO, VT_TREEMAP):
         color_gradient = _parse_color_gradient(table)
+        _color_enc_g = encodings.get("color")
+        # Tableau keeps styling for removed Colour pills. An inactive numeric gradient must not
+        # take precedence over a distinct discrete calculation that is actually on Colour.
+        if color_gradient and (_color_enc_g or {}).get("discrete_measure"):
+            _, gradient_instance = _split_token_attr(color_gradient.get("field_token"))
+            if gradient_instance and gradient_instance != _color_enc_g.get("instance"):
+                color_gradient = None
         if color_gradient is None:
             # No explicit ``<color-palette>`` in the worksheet FORMAT style, but a continuous MEASURE
             # sits on the Color shelf (an "Automatic" palette). Synthesise Tableau's automatic default
             # continuous ramp so the colour channel is reconstructed and DISCLOSED rather than silently
             # dropped -- feeding the identical emit paths (chart ``dataPoint.fill`` / matrix
             # ``backColor``, incl. the Visual-Calculation-driven heat scale) as an explicit palette.
-            _color_enc_g = encodings.get("color")
             if (_color_enc_g and _color_enc_g.get("kind") == "value"
                     and _color_enc_g.get("binding") in ("aggregation", "measure")
                     and not _color_enc_g.get("discrete_measure")):
@@ -7159,6 +7278,8 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     # defers rather than colouring the wrong mark.
     mark_colors = _parse_mark_colors(
         table, ds_color_palettes, _pane_color_columns(all_panes))
+    color_rollups = _colour_rule_rollups(
+        pane, encodings.get("color"), ds_default, base_cols, ds_caption, measure_binding, name)
 
     # Data labels (Tableau "Show Mark Labels"): the worksheet's mark-labels-show toggle. Parsed here
     # (additive IR key) and turned into a PBIR ``visual.objects.labels`` show/hide at emit time --
@@ -7255,6 +7376,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "color_gradients": color_gradients,
         "mv_color_scales": mv_color_scales,
         "mark_colors": mark_colors,
+        **({"color_rollups": color_rollups} if color_rollups else {}),
         "measure_colors": measure_colors,
         "card_label_colors": card_label_colors,
         "custom_label_meta": custom_label_meta,
@@ -7890,6 +8012,8 @@ def _parse_dashboard(db, worksheet_names, warnings, layout=LAYOUT_DEFAULT, ws_by
         # (a present zone = the legend is shown at that side; an absent one = the author hid it).
         if ztype == "color" and None not in (x, y, w, h) and w > 0 and h > 0:
             legend_zones.append({"worksheet": zname, "zone_id": zone.get("id"),
+                                 "field_token": zone.get("param"),
+                                 "show_title": _zone_shows_title(zone),
                                  "x": x, "y": y, "w": w, "h": h})
             continue
         # worksheet zones carry no decoration type (legends/filters/titles do)
@@ -8755,6 +8879,7 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     index, ds_caption, internal_fields = _build_field_index(root)
     warnings = []
     measure_palette = _parse_measure_color_palette(root)
+    measure_aliases = _measure_name_aliases(root)
     ds_color_palettes = _datasource_mark_color_palettes(root)
 
     ws_holder = _children_local(root, "worksheets")
@@ -8790,7 +8915,8 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
                                   workbook_root=root,
                                   shared_filters=shared_filters, set_defs=set_defs,
                                   parameter_values_by_id=parameter_values_by_id,
-                                  const_placeholder_params=const_placeholder_params)
+                                  const_placeholder_params=const_placeholder_params,
+                                  measure_aliases=measure_aliases)
         if parsed:
             worksheets.append(parsed)
     worksheet_names = {w["name"] for w in worksheets}
@@ -8809,8 +8935,13 @@ def parse_twb(xml_text, *, date_binding=None, row_count_binding=None, measure_bi
     for h in db_holder:
         db_elems.extend(_children_local(h, "dashboard"))
     dashboards = []
+    view_fits = _dashboard_view_fits(root)
     for db in db_elems:
         parsed = _parse_dashboard(db, worksheet_names, warnings, layout=layout, ws_by_name=ws_by_name)
+        fits = {ws: mode for (dashboard, ws), mode in view_fits.items()
+                if dashboard == parsed["name"] and mode in ("fit-width", "entire-view")}
+        if fits:
+            parsed["view_fits"] = fits
         for z in parsed["zones"]:
             target = ws_by_name.get(z["worksheet"])
             if (target and target["visual_type"] == VT_UNSUPPORTED
@@ -9281,6 +9412,8 @@ def _role_projections(fields, model_table, field_map, used_refs, pairs_out=None)
         if not (_p or "").strip().strip("\"'").strip():
             continue
         proj = _projection(f, model_table, field_map, used_refs)
+        if f.get("display_name") and not _instance_is_table_calc(f.get("instance")):
+            proj["displayName"] = f["display_name"]
         # The authored format rides on the projection (PBIR ``RoleProjection.format``, the same key
         # the Visual Calculation path already uses). Applied to VALUE-kind fields only: a measure's
         # format is unambiguous, whereas a date/category axis format is Tableau's own token dialect.
@@ -11143,7 +11276,7 @@ def _row_header_sort(ws):
     return {"field": rows[0], "direction": "Ascending"}
 
 
-def _sort_definition(ws, state, model_table, field_map):
+def _sort_definition(ws, state, model_table, field_map, *, vc_fact=None, warnings=None):
     """Build a PBIR ``sortDefinition`` from a worksheet's ``<computed-sort>``.
 
     Power BI puts the sort on ``visual.query.sortDefinition`` (a sibling of ``queryState``) as an
@@ -11163,7 +11296,29 @@ def _sort_definition(ws, state, model_table, field_map):
     sort = ws.get("sort") or _row_header_sort(ws)
     if not sort:
         return None
+    if (sort.get("legacy") and ws.get("visual_type") not in _SORT_TOOLTIP_VTYPES
+            and ws.get("visual_type") not in (VT_TABLE, VT_MATRIX)):
+        return None
     expr, qref, nref = _field_expression(sort["field"], model_table, field_map)
+    if (vc_fact and vc_fact.get("family") == FAMILY_PERCENT_OF_TOTAL
+            and vc_fact.get("measure_value_on_text") and vc_fact.get("axis") == "ROWS"
+            and set(state) == {"Rows", "Values"} and len(state["Rows"]["projections"]) == 1):
+        values = state["Values"]["projections"]
+        hidden_base = any(p.get("field") == expr and p.get("hidden") for p in values)
+        if hidden_base:
+            percent_ref = vc_fact["visual_calcs"][-1]["queryRef"]
+            visible_calc = next((p for p in values
+                                 if p["queryRef"] == percent_ref and not p.get("hidden")), None)
+            if visible_calc is not None:
+                # Desktop ignores sorts by hidden fields. The shown share sorts identically in
+                # the positive-total case; never silently promise this for every filter state.
+                expr, qref, nref = (visible_calc["field"], percent_ref, visible_calc["nativeQueryRef"])
+                reason = ("Power BI ignores the sort on the hidden base measure; sorting by the "
+                          "visible share matches Tableau for a positive total, reverses for a "
+                          "negative total, and ties when the share denominator is zero")
+                vc_fact["sort_approximation"] = reason
+                if warnings is not None:
+                    warnings.append(_warn("worksheet", ws["name"], reason))
     if not _bind_sort_field(state, expr, qref, nref, ws.get("visual_type")):
         # On visuals without a Tooltips well (e.g. tableEx), Tableau's <computed-sort> may sort
         # by MAX(col) while Values projects SUM(col) on the same column (identical at 1-row grain).
@@ -11238,6 +11393,9 @@ def _axis_objects(axis_titles, axis_hidden=None):
             # eating a fifth of the plot width. An axis the author hid has no title either.
             props["showAxisTitle"] = {"expr": {"Literal": {"Value": "false"}}}
         if spec:
+            for edge in ("start", "end"):
+                if edge in spec:
+                    props[edge] = {"expr": {"Literal": {"Value": f"{spec[edge]}D"}}}
             if spec.get("hide"):
                 props["showAxisTitle"] = {"expr": {"Literal": {"Value": "false"}}}
             elif spec.get("text"):
@@ -11386,14 +11544,27 @@ def _matrix_discrete_measure_colour(ws, state, model_table, field_map, warnings,
     # RUNG 1 first: a native Rules conditional format, which adds nothing to the model at all.
     rule = _discrete_colour_rule(ws, color, model_table, field_map, param_values)
     if rule is not None:
+        targets = [p for p in values if not p.get("hidden") and "Column" not in p["field"]]
+        if not targets:
+            return None, None
+        conditional = rule["Conditional"]
+        rule_cases = len(conditional["Cases"])
+        if prop == "fontColor":
+            # Desktop ignores DefaultValue on table font rules; a final true Case retains ELSE,
+            # including for blank inputs, without inventing a numeric bound for the driver.
+            one = {"Literal": {"Value": "1D"}}
+            conditional["Cases"].append({
+                "Condition": {"Comparison": {"ComparisonKind": 0, "Left": one, "Right": one}},
+                "Value": conditional["DefaultValue"],
+            })
         return ([{"properties": {prop: {"solid": {"color": {"expr": rule}}}},
                   "selector": {"data": [{"dataViewWildcard": {"matchingOption": 1}}],
-                               "metadata": p["queryRef"]}} for p in values],
+                               "metadata": p["queryRef"]}} for p in targets],
                 {"kind": "cell_discrete_measure_colour", "channel": prop,
                  "mark": ws.get("mark_class"), "style": "rules",
                  "source_measure": color.get("caption"),
-                 "cases": len(rule["Conditional"]["Cases"]),
-                 "targets": [p["queryRef"] for p in values], "status": "emitted"})
+                 "cases": rule_cases,
+                 "targets": [p["queryRef"] for p in targets], "status": "emitted"})
     if _discrete_colour_twin_unavailable(color):
         return None, _discrete_unbound_defer(ws, color, "cell_discrete_measure_colour", warnings)
     if not values:
@@ -11867,6 +12038,20 @@ def _apply_visual_calcs(ws, state, vc_index, model_table, field_map, warnings):
         # The base measure the calc runs over is the displayed value pill (label / text / colour).
         base_field = (ws["encodings"].get("label") or ws["encodings"].get("text")
                       or ws["encodings"].get("color"))
+    measure_values_pct = False
+    if ws.get("visual_type") in (VT_TABLE, VT_MATRIX):
+        # A quick calc in Measure Values is a displayed measure, not the unrelated Colour pill.
+        # Match the exact placed instance; other calculations declared in the view may be unused.
+        pct_instances = {u.instance for u in usages if getattr(u, "calc_type", None) == "PctTotal"}
+        placed = [f for f in (ws.get("rows") or []) + (ws.get("cols") or [])
+                  if f.get("measure_value_on_text") and f.get("instance") in pct_instances]
+        if len(placed) == 1:
+            base_field, role, measure_values_pct = placed[0], "value", True
+        elif placed:
+            warnings.append(_warn("worksheet", ws["name"],
+                                  "multiple Measure Values percent-of-total pills require review; "
+                                  "their raw measures remain visible"))
+            return None, None
 
     # A TABLE CALC BELONGS TO ITS OWN PILL. ``usages`` is every table-calc instance the worksheet
     # DECLARES, which is not the same as every one it PLOTS -- Tableau keeps a pill parked on Detail
@@ -11941,6 +12126,14 @@ def _apply_visual_calcs(ws, state, vc_index, model_table, field_map, warnings):
     base_proj = next((p for p in values if p.get("queryRef") == base_qref), None)
     if base_proj is None:
         return None, None
+    if measure_values_pct and any(
+            f is not base_field and f.get("measure_value_on_text")
+            and _field_expression(f, model_table, field_map)[1] == base_qref
+            for f in (ws.get("rows") or []) + (ws.get("cols") or [])):
+        warnings.append(_warn("worksheet", ws["name"],
+                              "percent-of-total shares a projection with another Measure Values "
+                              "pill; the raw measure remains visible"))
+        return None, None
 
     # A rank / percentile partitions by the outermost level on its axis (the pane boundary). Resolve
     # it from THIS visual's own outer axis projection so the partition is matrix-true: a chart's single
@@ -11989,7 +12182,10 @@ def _apply_visual_calcs(ws, state, vc_index, model_table, field_map, warnings):
             # (PBIR ``RoleProjection.format`` -- "format string scoped to the visual"), so the shown
             # ratio renders as a percentage. A hidden colour-driver shows nothing, so it stays
             # unformatted (matching the hand-built oracle, whose hidden calc carries no format).
-            proj["format"] = vc.number_format
+            proj["format"] = (base_field.get("table_calc_format") or vc.number_format
+                              if measure_values_pct else vc.number_format)
+        if measure_values_pct and not vc.hidden and base_field.get("display_name"):
+            proj["displayName"] = base_field["display_name"]
         vc_projections.append((proj, vc))
 
     # Plain table / chart: hide the base measure (the calc is the shown value). Conditionally-formatted
@@ -11998,7 +12194,8 @@ def _apply_visual_calcs(ws, state, vc_index, model_table, field_map, warnings):
         base_proj["hidden"] = True
     else:
         base_proj.pop("hidden", None)
-    state[value_key]["projections"] = values + [p for p, _ in vc_projections]
+    insert_at = values.index(base_proj) + 1 if measure_values_pct else len(values)
+    state[value_key]["projections"] = values[:insert_at] + [p for p, _ in vc_projections] + values[insert_at:]
 
     # A chart percent-of-total that collapses to a partition subtotal (COLLAPSE, not COLLAPSEALL)
     # needs the addressed dimension innermost on the Category axis; re-nest it from the same resolver.
@@ -12051,6 +12248,8 @@ def _apply_visual_calcs(ws, state, vc_index, model_table, field_map, warnings):
              "is_inner": vc.is_inner, "queryRef": p["queryRef"], "format": p.get("format")}
             for p, vc in vc_projections],
     }
+    if measure_values_pct:
+        vc_fact["measure_value_on_text"] = True
     if role == "color":
         vc_fact["backColor"] = {"driver": outer_proj["queryRef"], "target": base_qref,
                                 "emitted": value_objects is not None}
@@ -13231,7 +13430,42 @@ def _colour_param_values(param_binding):
     return out
 
 
-def _colour_rule_resolver(ws, model_table, field_map, param_values=None):
+def _colour_rule_rollups(pane, color, ds_default, base_cols, ds_caption, measure_binding, worksheet):
+    """Resolve aggregate operands over a calculated field in the colour pill's own datasource."""
+    if _CR is None or not measure_binding or not color or not color.get("discrete_measure"):
+        return {}
+    spec = _CR.analyse_colour_calc(color.get("formula"))
+    if not spec.supported or not spec.closed_domain or spec.scope == _CR.SCOPE_VIEW:
+        return {}
+    encodings = _first(pane, "encodings") if pane is not None else None
+    color_el = _first(encodings, "color") if encodings is not None else None
+    ds, token = _split_token_attr(color_el.get("column")) if color_el is not None else (None, None)
+    if token != color.get("instance"):
+        return {}
+    ds = ds or ds_default
+    island = ds_caption.get(ds)
+    out = {}
+    for field_id in {t[1] for branch in spec.branches for t in (branch.predicate or ()) if t[0] == "field"}:
+        base = base_cols.get((ds, field_id)) or {}
+        if not base.get("is_calc"):
+            continue
+        caption = base.get("caption")
+        bound = _lookup_measure_binding(measure_binding, None, field_id, caption, worksheet, island)
+        if not bound:
+            continue
+        rollups = {}
+        for agg in _AGG_FUNC:
+            measure = _lookup_shelf_aggregate(
+                measure_binding, None, field_id, caption, worksheet, island, agg)
+            if measure:
+                rollups[agg] = {"Measure": {"Expression": {"SourceRef": {"Entity": bound[0]}},
+                                            "Property": measure}}
+        if rollups:
+            out[field_id] = rollups
+    return out
+
+
+def _colour_rule_resolver(ws, model_table, field_map, param_values=None, project_rollup=None):
     """Build ``resolve(tokens) -> PBIR expression`` for the rung-1 lowering.
 
     Recognises the three leaf shapes a colour predicate is built from -- ``AGG([Field])``, a bare
@@ -13284,7 +13518,12 @@ def _colour_rule_resolver(ws, model_table, field_map, param_values=None):
             agg = str(toks[0][1]).capitalize()
             if agg not in _AGG_FUNC:
                 return None
-            expr, _q, _n = _field_expression(_synth(toks[2][1], agg), model_table, field_map)
+            field_id = toks[2][1]
+            rollups = (ws.get("color_rollups") or {}).get(field_id)
+            if rollups is not None:
+                expr = rollups.get(agg)
+                return project_rollup(expr) if expr and project_rollup else expr
+            expr, _q, _n = _field_expression(_synth(field_id, agg), model_table, field_map)
             return expr
         return None
 
@@ -13323,7 +13562,7 @@ def _colour_member_palette(ws, members):
     return out
 
 
-def _discrete_colour_rule(ws, color, model_table, field_map, param_values=None):
+def _discrete_colour_rule(ws, color, model_table, field_map, param_values=None, project_rollup=None):
     """Compile the colour driver's calc into a PBIR ``Conditional`` (rung 1), or ``None``.
 
     Rung 1 is preferred over every other mechanism because it adds NOTHING to the model: the Tableau
@@ -13339,7 +13578,35 @@ def _discrete_colour_rule(ws, color, model_table, field_map, param_values=None):
         return None
     return _CR.lower_to_conditional(
         spec, _colour_member_palette(ws, spec.members),
-        _colour_rule_resolver(ws, model_table, field_map, param_values))
+        _colour_rule_resolver(ws, model_table, field_map, param_values, project_rollup))
+
+
+def _scatter_discrete_colour_rule(ws, color, state, model_table, field_map, param_values):
+    """Project model-confirmed rollup drivers in Tooltips without splitting the mark grain."""
+    projections = _state_projections(state)
+    additions = []
+
+    def _project(expr):
+        bound = next((p for p in projections + additions if p.get("field") == expr), None)
+        if bound is None:
+            m = expr["Measure"]
+            prop = m["Property"]
+            entity = m["Expression"]["SourceRef"]["Entity"]
+            ref, name, i = f"{entity}.{prop}", prop, 1
+            refs = {p.get("queryRef") for p in projections + additions}
+            names = {p.get("nativeQueryRef") for p in projections + additions}
+            while ref in refs or name in names:
+                i += 1
+                ref, name = f"{entity}.{prop} {i}", f"{prop} {i}"
+            bound = {"field": expr, "queryRef": ref, "nativeQueryRef": name}
+            additions.append(bound)
+        return {"SelectRef": {"ExpressionName": bound["queryRef"]}}
+
+    rule = _discrete_colour_rule(ws, color, model_table, field_map, param_values, _project)
+    if rule is not None and additions:
+        role = state.get("Tooltips") or {}
+        state["Tooltips"] = dict(role, projections=list(role.get("projections") or []) + additions)
+    return rule
 
 
 # The hidden Visual Calculation that carries a view-scoped colour, and its queryRef. Named rather
@@ -13544,7 +13811,9 @@ def _chart_discrete_measure_fill(ws, state, vtype, model_table, field_map, warni
                      "query_ref": qref, "status": "emitted"})
         return None, _discrete_view_scoped_defer(ws, color, "chart_discrete_measure_fill", warnings)
     # RUNG 1 first: a native Rules conditional format on the mark fill -- no model objects.
-    rule = _discrete_colour_rule(ws, color, model_table, field_map, param_values)
+    rule = (_scatter_discrete_colour_rule(ws, color, state, model_table, field_map, param_values)
+            if vtype == VT_SCATTER and ws.get("color_rollups")
+            else _discrete_colour_rule(ws, color, model_table, field_map, param_values))
     if rule is not None:
         return ([{"properties": {"fill": {"solid": {"color": {"expr": rule}}}},
                   "selector": {"data": [{"dataViewWildcard": {"matchingOption": 0}}]}}],
@@ -14910,6 +15179,80 @@ def _apply_grow_to_fit(visual, pbir_vtype):
              .setdefault("properties", {}))
     props.setdefault("columnAdjustment", {"expr": {"Literal": {"Value": "'growToFit'"}}})
     props.setdefault("autoSizeColumnWidth", {"expr": {"Literal": {"Value": "true"}}})
+
+
+def _dashboard_view_fits(root):
+    """Key saved dashboard view fitting by both dashboard and worksheet."""
+    out = {}
+    for holder in _children_local(root, "windows"):
+        for win in _children_local(holder, "window"):
+            if win.get("class") != "dashboard":
+                continue
+            for vp in _findall_local(win, "viewpoint"):
+                zoom = _first(vp, "zoom")
+                if vp.get("name") and zoom is not None:
+                    out[(win.get("name"), vp.get("name"))] = zoom.get("type")
+    return out
+
+
+def _fit_authored_grid(container, ws, state, fit, model_table, field_map):
+    """Budget widths for a fitted flat grid, not for an open-ended matrix Columns pivot."""
+    visual = container["visual"]
+    vtype = visual["visualType"]
+    if fit not in ("fit-width", "entire-view") or vtype not in ("tableEx", "pivotTable"):
+        return
+    if set(state) - {"Rows", "Values"} or (vtype == "pivotTable" and
+            len((state.get("Rows") or {}).get("projections", [])) != 1):
+        return
+    projections = [p for p in _state_projections(state) if not p.get("hidden")]
+    width = math.floor(container["position"]["width"]) - 20
+    if len(projections) < 2 or width < 48 * len(projections):
+        return
+    fields = (ws.get("rows") or []) + (ws.get("cols") or [])
+    encodings = ws.get("encodings") or {}
+    fields += [encodings[k] for k in ("label", "text") if encodings.get(k)]
+    by_ref = {_field_expression(f, model_table, field_map)[1]: f for f in fields}
+    field_specs = [by_ref.get(p["queryRef"]) or {} for p in projections]
+    captions = [p.get("displayName") or f.get("grid_display_name") or f.get("caption")
+                or p.get("nativeQueryRef") for p, f in zip(projections, field_specs)]
+    weights = [
+        (1.6 if f.get("datatype") == "string" else 1.0)
+        + min(len(cap or ""), 22) / 50
+        for f, cap in zip(field_specs, captions)
+    ]
+    baselines = [48] * len(projections)
+    if vtype == "pivotTable":
+        row_width = max(48, int(width * 0.43))
+        baselines[0] = min(row_width, width - sum(baselines[1:]))
+    spare = width - sum(baselines)
+    total_weight = sum(weights)
+    objects = visual["objects"]
+    headers = objects["columnHeaders"][0]["properties"]
+    headers.update(columnAdjustment={"expr": {"Literal": {"Value": "'fixedWidth'"}}},
+                   autoSizeColumnWidth=_bool_literal(False), customColumnWidth=_bool_literal(True),
+                   wordWrap=_bool_literal(True))
+    objects["columnWidth"] = []
+    for p, cap, weight, base in zip(projections, captions, weights, baselines):
+        if cap and captions.count(cap) == 1:
+            p.setdefault("displayName", cap)
+        pixels = base + math.floor(spare * weight / total_weight)
+        objects["columnWidth"].append({
+            "properties": {"value": {"expr": {"Literal": {"Value": f"{pixels}D"}}}},
+            "selector": {"metadata": p["queryRef"]},
+        })
+    # Apply body settings globally, not on whichever conditional-format selector came first.
+    values = objects.setdefault("values", [])
+    global_values = next((o for o in values if not o.get("selector")), None)
+    if global_values is None:
+        global_values = {"properties": {}}
+        values.append(global_values)
+    global_values["properties"].setdefault("wordWrap", _bool_literal(False))
+    if vtype == "pivotTable":
+        rows = objects.setdefault("rowHeaders", [{"properties": {}}])
+        rows[0]["properties"].setdefault("wordWrap", _bool_literal(False))
+    if fit == "entire-view":
+        grid = objects.setdefault("grid", [{"properties": {}}])
+        grid[0]["properties"].setdefault("rowPadding", {"expr": {"Literal": {"Value": "1D"}}})
 
 
 def _lollipop_objects(ws):
@@ -16858,13 +17201,17 @@ def _title_zone_textbox_visual(name, position, tz):
     PBIR ``textbox`` visual preserving per-run colour, size, and bold hierarchy."""
     paragraphs = []
     max_pt = 12.0
+    para_widths, para_sizes = [], []
     for para in (tz.get("paragraphs") or []):
         runs = []
+        width, size = 0, 0
         for r in para:
             txt = _scrub_sentinels(r.get("text") or "")
             if not txt:
                 continue
             pt = float(r.get("font_size") or 12.0)
+            width += len(txt) * pt * 0.66
+            size = max(size, pt)
             if pt > max_pt:
                 max_pt = pt
             style = {"fontSize": f"{pt:g}pt", "color": r.get("color") or "#333333"}
@@ -16873,6 +17220,8 @@ def _title_zone_textbox_visual(name, position, tz):
             runs.append({"value": txt, "textStyle": style})
         if runs:
             paragraphs.append({"textRuns": runs, "horizontalTextAlignment": "left"})
+            para_widths.append(width)
+            para_sizes.append(size)
     fill = tz.get("fill")
     if fill:
         background = {"properties": {
@@ -16893,7 +17242,24 @@ def _title_zone_textbox_visual(name, position, tz):
         },
         "drillFilterOtherVisuals": True,
     }
-    _fit_textbox_padding(visual, position, max_pt)
+    if len(paragraphs) > 1:
+        width = max(1, position["width"] - 2 * _TEXTBOX_DEFAULT_PAD)
+        height = position["height"]
+        needed = sum(max(1, math.ceil(w / width)) * _textbox_text_height(s)
+                     for w, s in zip(para_widths, para_sizes))
+        if needed + 6 > height:
+            for i, para in enumerate(paragraphs[1:], 1):
+                if (len(para["textRuns"]) == 1 and para_widths[i] > width
+                        and 9 <= para_sizes[i] * width / para_widths[i] < para_sizes[i]):
+                    # Preserve the heading and use the smallest necessary reduction on the
+                    # description rather than letting it wrap into an invisible line.
+                    pt = math.floor(para_sizes[i] * width / para_widths[i] * 2) / 2
+                    para["textRuns"][0]["textStyle"]["fontSize"] = f"{pt:g}pt"
+                    needed -= (math.ceil(para_widths[i] / width) * _textbox_text_height(para_sizes[i])
+                               - _textbox_text_height(pt))
+        _fit_textbox_padding(visual, position, text_height=needed)
+    else:
+        _fit_textbox_padding(visual, position, max_pt)
     return {"$schema": SCHEMA_VISUAL, "name": name, "position": position, "visual": visual}
 
 
@@ -17056,7 +17422,7 @@ def _text_object_textbox_visual(name, position, tob):
     return {"$schema": SCHEMA_VISUAL, "name": name, "position": position, "visual": visual}
 
 
-def _fit_textbox_padding(visual, position, font_pt=None):
+def _fit_textbox_padding(visual, position, font_pt=None, *, text_height=None):
     """Shrink OUR OWN padding so the author's caption height still renders its text.
 
     Power BI reserves 8px above and below a textbox's text by default, so a box's USABLE height is
@@ -17086,7 +17452,7 @@ def _fit_textbox_padding(visual, position, font_pt=None):
         return
     if height <= 0:
         return
-    need = _textbox_text_height(font_pt)
+    need = text_height if text_height is not None else _textbox_text_height(font_pt)
     spare = height - need
     if spare >= 2 * _TEXTBOX_DEFAULT_PAD:
         return                      # the default already fits -- emit nothing (never-regress)
@@ -17143,18 +17509,55 @@ def _legend_only_textbox_visual(ws, zone, ref_w, ref_h, name, tab=0):
     if len(items) < 2:
         return None
     x, y, w, h = _scale_zone(zone, ref_w, ref_h, min_w=_TEXTBOX_MIN_W, min_h=_TEXTBOX_MIN_H)
+    return _swatch_legend_visual(name, _position(x, y, w, h, tab=tab), items)
+
+
+def _rule_colour_legend(ws, zone, ref_w, ref_h, name, tab, state, rule):
+    """Keep an authored, titleless rule legend without adding a categorical Series."""
+    color = (ws.get("encodings") or {}).get("color") or {}
+    palette = ws.get("mark_colors") or {}
+    ds, token = _split_token_attr(zone.get("field_token"))
+    palette_ds, palette_token = _split_token_attr(palette.get("field_token"))
+    ds_default = ws.get("datasource_name")
+    if (_CR is None or zone.get("show_title") or not token or token != color.get("instance")
+            or (ds or ds_default, token) != (palette_ds or ds_default, palette_token)):
+        return None
+    spec = _CR.analyse_colour_calc(color.get("formula"))
+    members = palette.get("members") or []
+    declared = {m["value"]: m["color"] for m in members}
+    if not spec.supported or not spec.closed_domain or not 2 <= len(spec.members) <= 6:
+        return None
+    if not all(member in declared for member in spec.members):
+        return None
+    # Only advertise bands that can actually evaluate on the plot. A rules expression over an
+    # unprojected operand can validate but render the default fill, leaving a misleading key.
+    projections = _state_projections(state)
+    for case in rule["Conditional"]["Cases"]:
+        cmp = case["Condition"].get("Comparison") or {}
+        ref = (cmp.get("Left") or {}).get("SelectRef", {}).get("ExpressionName")
+        if ("Literal" not in (cmp.get("Right") or {}) or not any(
+                (ref and p.get("queryRef") == ref) or p.get("field") == cmp.get("Left")
+                for p in projections)):
+            return None
+    items = [(member, declared[member]) for member in spec.members]
+    x, y, w, h = _scale_zone(zone, ref_w, ref_h, min_w=1, min_h=1)
+    if h < _textbox_text_height(11) or w < sum(8 * len(m) + 32 for m, _ in items):
+        return None
+    return _swatch_legend_visual(name, _position(x, y, w, h, tab=tab), items, alignment="left")
+
+
+def _swatch_legend_visual(name, pos, items, alignment="center"):
     runs = []
     for idx, (member, hex_col) in enumerate(items):
         if idx > 0:
             runs.append({"value": "      ", "textStyle": {"fontSize": "10pt", "color": "#333333"}})
         runs.append({"value": "\u25cf ", "textStyle": {"fontSize": "11pt", "color": hex_col}})
         runs.append({"value": member, "textStyle": {"fontSize": "10pt", "color": "#333333"}})
-    pos = _position(x, y, w, h, tab=tab)
     visual = {
         "visualType": "textbox",
         "objects": {
             "general": [{"properties": {"paragraphs": [
-                {"textRuns": runs, "horizontalTextAlignment": "center"}
+                {"textRuns": runs, "horizontalTextAlignment": alignment}
             ]}}]
         },
         "visualContainerObjects": {
@@ -18275,6 +18678,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                    _lead, len(_band["members"]), len(_band["members"]))))
         card_ws = []
         ws_visual_names = {}
+        rule_legend_zones = set()
+        fitted_grids = []
         for i, zone in enumerate(zones):
             ws = ws_by_name.get(zone["worksheet"])
             if not ws:
@@ -18610,7 +19015,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                     # Drop the sparkline's caption AND say so explicitly: leaving the title object
                     # off would let Power BI auto-generate a field-name one under the card.
                     spark_title, show_title = None, False
-            sort_def = _sort_definition(ws, state, model_table, field_map)
+            sort_def = _sort_definition(
+                ws, state, model_table, field_map, vc_fact=vc_fact, warnings=warnings)
             _dash_axis_titles = dict(ws.get("axis_titles") or {})
             _dash_axis_hidden = list(ws.get("axis_hidden") or [])
             _dash_extra = None
@@ -18689,6 +19095,22 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 header_label_card=bool(ws.get("header_label_card")),
                 vertical_kpi=_vertical_kpi,
                 hero_kpi_refs=_hero_kpi_refs))
+            if fit := (db.get("view_fits") or {}).get(ws["name"]):
+                fitted_grids.append((visuals[-1], ws, state, fit))
+            if (vtype == "scatterChart" and cont_objects and data_point_objects is cont_objects
+                    and (cont_fact or {}).get("style") == "rules"):
+                for j, lz in enumerate(db.get("legend_zones") or ()):
+                    if j in rule_legend_zones or lz["worksheet"] != ws["name"]:
+                        continue
+                    rule = cont_objects[0]["properties"]["fill"]["solid"]["color"]["expr"]
+                    legend = _rule_colour_legend(
+                        ws, lz, ref_w, ref_h, _sanitize(f"v-{page_name}-rule-legend-{j}"), i,
+                        state, rule)
+                    if legend:
+                        visuals.append(legend)
+                        rule_legend_zones.add(j)
+                        lg_fact = {"kind": "legend", "status": "static_rule_key",
+                                   "interactive": False}
             ws_visual_names.setdefault(ws["name"], []).append(vname)
             _append_dynamic_title_bindings(
                 dynamic_title_bindings, ws, page_name, vname,
@@ -18891,6 +19313,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
         _grown_h = _deoverlap_captions(visuals, _page_w(), _page_h())
         if _grown_h and _grown_h > _page_h():
             _PAGE_H_OVERRIDE = _whole_px(_grown_h)
+        for grid, ws, state, fit in fitted_grids:
+            _fit_authored_grid(grid, ws, state, fit, model_table, field_map)
         vis_interactions = _dashboard_slicer_interactions(
             slicer_scopes, card_ws, ws_visual_names)
         dashboard_swap_pairs.extend(_collect_dashboard_swap_pairs(
@@ -19019,7 +19443,8 @@ def emit_pbir(ir, *, dataset_name="Model", report_name="Report", region_binding=
                 records.extend(card_recs)
                 pos = _position(40, 40 + card_h, 880, max(1, 620 - card_h))
                 spark_title, show_title = None, False
-        sort_def = _sort_definition(ws, state, model_table, field_map)
+        sort_def = _sort_definition(
+            ws, state, model_table, field_map, vc_fact=vc_fact, warnings=warnings)
         main = _visual_json(
             vname, vtype, pos, state,
             sort_def,

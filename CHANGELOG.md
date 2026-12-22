@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.453.0` -> `2.454.0`): Restore Shipping's authored report presentation (#173).**
+  Fixed scatter axes no longer expand to outliers or filter any source rows. Preserve the placed
+  percent-of-total, metric labels and formats, and legacy computed sorts. Fit visible columns to
+  authored grid panes, restore the KPI colour bands at their own aggregation, and draw the authored
+  colour keys without splitting the marks. The report discloses where matrix sorting uses the
+  visible share instead of the hidden raw measure.
+
 - **`tableau-migration` (skill `2.452.0` -> `2.453.0`): Restore Shipping's Profitability scatter and report final binding losses (#173).**
   Import converts extract text to real numbers only for an unambiguous Tableau-declared quantitative
   real field whose populated values all parse as finite, invariant numbers. Blanks stay null, and

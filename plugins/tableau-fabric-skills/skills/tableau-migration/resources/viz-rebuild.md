@@ -171,11 +171,16 @@ from the raw values.
   `Series`, a `size` measure → `Size`. A plain, single-pane `Circle` with one raw numeric
   `None`/`:qk` column on each axis from the same table and no marks encodings binds both
   columns directly, without `Category` or a model key. Duplicate coordinate pairs share a
-  position. The visual excludes blank coordinates but keeps numeric zero. A dashboard's
-  fixed axis range still applies; interactive filters stay on the slicer path. Power BI can
-  sample dense plots; compare point coverage with Tableau
+  position. The visual excludes blank coordinates but keeps numeric zero. On aggregated
+  scatterplots, a fixed quantitative range on the exact X or Y pill is emitted as that axis's
+  display bounds, never a data filter. Conflicting or invalid bounds keep Power BI's automatic
+  range. Power BI can sample dense plots; compare point coverage with Tableau
   instead of treating the model's distinct-pair count as the rendered count. The fallback for
   authored aggregates with no grouping dimension is unchanged.
+  A threshold rule over a FIXED calc uses the model's rollup for the rule's own aggregation
+  (carried in Tooltips if needed), not whichever rollup drives the axis. An authored compact,
+  titleless legend for a closed rule becomes a static colour key: it doesn't filter the chart
+  or add a series that could split its marks.
 - **Card / KPI** (`cardVisual` for a single value, `multiRowCard` for several): a measure on the marks
   shelf (rows/cols) or on the `label`/`size` encoding with no dimension. A bare big-number KPI
   tile (e.g. `SUM(Sales)` on the Text encoding) is detected this way. The modern single-value
@@ -528,6 +533,15 @@ paints nothing) — the base cell for a colour-role table, the calc cell for a v
 stacked secondary calc (e.g. YTD → Year-over-Year growth) emits as a two-pass chain with the inner
 calc always hidden. `report.json` / `summary.md` gain an additive `visual_calculations` routing
 rollup (emitted / review, by role and calc family).
+
+**Measure Values in a fitted grid.** A single percent-of-total pill placed on Text through
+Measure Values keeps its member position, Measure Names alias and worksheet number format.
+An independent Colour predicate remains a colour rule rather than being mistaken for the value
+transform. On a single-row-level matrix, Power BI ignores a sort by that hidden raw measure;
+the visible share supplies the opening rank. It orders like the raw measure for positive totals
+and can differ after filters yield a nonpositive total. That trade-off is reported. A dashboard's
+saved **Fit Width** or **Entire View** sets widths for visible columns in flat grids that have
+room for them; grids without that saved setting retain Grow to fit.
 
 **Number format.** A *visible* percent-family calc (Percent of Total, Percent Difference,
 Year-over-Year, YTD Growth, Compound Growth, Percentile) also carries a Power BI `format` string
