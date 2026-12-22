@@ -79,6 +79,9 @@ scraped from stdout. It is additive — the `measures` rows are unchanged.
 
 - Connector, server/database, mode (Import / DirectQuery), and whether a native query was preserved.
 - `manual_followups`: credentials to enter, gateway to set up, custom SQL to review for folding.
+- `report.workbooks[].extract_numeric_text`: extract columns declared as quantitative real measures
+  but stored as text. `recovered` lists columns imported as numbers after checking every populated
+  value; `unresolved` lists columns kept as text because that check could not prove the cast safe.
 
 ### 5. Reconciliation
 
@@ -172,7 +175,8 @@ an openable, self-contained `.pbip`. The keys are **additive** (existing `name`,
   completed and the worksheet's recorded visual parts were readable with no matching findings.
   `lint_failed` includes exact visual-part diagnostics in `lint_problems`; `summary.md` names the
   affected worksheets. `emitted` alone does not claim lint coverage. Neither status nor lint evidence
-  is a Desktop render check.
+  is a Desktop render check. If a data visual is replaced by a diagnostic textbox, the worklist
+  reports the final `visual_type: textbox`, the original type, and `binding_status: placeholder`.
 - **`pbip_status`** — `"built"` when an openable workbook project was written, `"skipped"` when it could
   not be bound faithfully (the key is absent when `pbip=False`).
 - **`pbip_folder`** — `pbip/<Workbook>/<Workbook>.pbip` when built, else `null`.
@@ -186,12 +190,15 @@ an openable, self-contained `.pbip`. The keys are **additive** (existing `name`,
 - **`pbip_ref_drops[]`** — the seam's field-reference cross-check: one row per visual that referenced a
   measure/column the rebuilt model did not emit (an optimistic `_Measures[caption]` bind that dangles),
   as `{visual, dropped:[...], emptied}`. The offending projections are removed (warn-never-wrong: dropped
-  rather than mis-bound) and a visual that loses every projection is `emptied` to a placeholder zone;
+  rather than mis-bound) and a visual that loses a required binding is `emptied` to a placeholder zone;
   each drop also adds a matching `pbip_warnings` line. Empty (`[]`) when every reference resolves.
   For a multi-detail scatter over a single materialized extract table, the model can use the
   datasource caption even though the worksheet names the physical extract item. The scatter's
   composite grouping key follows that rename only when the same model table owns every component.
   Missing components still surface through the normal dropped-reference and scatter lint warnings.
+- **`pbip_formatting_ref_drops[]`** — optional styling properties removed because their expressions
+  referenced a model field that does not exist. The worklist identifies the affected visual and
+  styling property. Data projections and filters are not changed by this cleanup.
 - **`date_rebind`** — present only when the report's date axes were rebound to the model's marked **Date**
   table (time intelligence runs through the calendar instead of the fact's raw date column):
   `{date_table, active_keys:[…]}`. The binder consumes the model build's date facts and rebinds ONLY the

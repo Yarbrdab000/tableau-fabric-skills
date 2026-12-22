@@ -529,6 +529,23 @@ def test_local_csv_aliased_column_remapped_not_dropped(tmp_path):
     assert cr["dropped"] == []
 
 
+@pytest.mark.parametrize("bad_value", ["1,25", "1e309", "1e-500", "pending"])
+def test_extract_real_declaration_does_not_override_invalid_numeric_text(tmp_path, bad_value):
+    xml = PENDING_TDS.replace(
+        "<local-type>integer</local-type>", "<local-type>string</local-type>").replace(
+        "</datasource>", """<column name='[PendingJobs]' role='measure'
+                                   type='quantitative' datatype='real' /></datasource>""")
+    path = _write_csv(str(tmp_path / "snap.csv"), ["Region", "PendingJobs", "SnapshotDate"],
+                      [["007", "12.5", "2024-01-01"]] * 300 + [["009", bad_value, "2024-01-02"]])
+    model = A.migrate_datasource(xml, model_name="Snapshot", local_data={"PendingJobSnapshot": path})
+    part = _table_part(model)
+    assert "\tcolumn PendingJobs\n\t\tdataType: string" in part
+    assert "Number.FromText" not in part
+    [unresolved] = model["report"]["local_import"]["column_reconcile"]["numeric_text"]["unresolved"]
+    assert unresolved["source_column"] == "PendingJobs"
+    assert "could not verify" in unresolved["reason"]
+
+
 # -- openability self-check is wired into the build and agrees the model is open ----------------
 def test_openability_selfcheck_present_and_ok_on_local_build(tmp_path):
     csv_path = _write_csv(str(tmp_path / "snap.csv"),

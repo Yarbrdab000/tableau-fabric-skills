@@ -2436,10 +2436,13 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
         # of the sum, or max age instead of average age). Wrap with the captured shelf aggregation
         # so ``SUMX/AVERAGEX(SUMMARIZE(...), CALCULATE(...))`` matches Tableau at every grain.
         agg_provenance = None
+        lod_rollups = {}
+        outer_agg = (calc_outer_aggs or {}).get((name or "").strip().lower()) \
+            or (calc_outer_aggs or {}).get(_calc_id_key(calc))
         if dax and calc_outer_aggs and _is_bare_dimensioned_fixed_lod(formula):
-            _fagg = calc_outer_aggs.get((name or "").strip().lower()) \
-                or calc_outer_aggs.get(_calc_id_key(calc))
-            if _fagg in ("SUM", "AVG", "MIN", "MAX"):
+            choices = (outer_agg if isinstance(outer_agg, tuple)
+                       else (outer_agg,) if outer_agg in ("SUM", "AVG", "MIN", "MAX") else ())
+            for _fagg in choices:
                 _fdax, _freason, _, _ = translate_tableau_calc_to_dax_typed(
                     f"{_fagg}(\n{formula}\n)", _arc(calc),
                     param_resolver=param_resolver, measure_refs=measure_refs,
@@ -2448,16 +2451,18 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
                     conformed_hubs=conformed_hubs,
                     inline_calcs=inline_calcs, nullable_columns=nullable_columns)
                 if _fdax:
-                    dax, reason, agg_provenance = _fdax, "ok", _fagg
+                    if len(choices) == 1:
+                        dax, reason, agg_provenance = _fdax, "ok", _fagg
+                    else:
+                        lod_rollups[_fagg.capitalize()] = _fdax
         # Parameter-driven ROW-LEVEL calc consumed under one outer aggregation (e.g.
         # MAX(DATEDIFF([Date Parameter], [Order Date]))). Measure mode (above) correctly stubs its
         # bare row-level column, and the row-level pre-router refused it (a parameter has no static
         # calc-column form), so rescue it here as an AGGX measure with the pill's aggregation --
         # slicer-reactive by construction. Fail-closed: only when the pill aggregation was captured
         # AND the body translates column-mode-with-param to one fact table (else byte-identical stub).
-        if not dax and calc_outer_aggs:
-            _agg = calc_outer_aggs.get((name or "").strip().lower()) \
-                or calc_outer_aggs.get(_calc_id_key(calc))
+        if not dax and isinstance(outer_agg, str):
+            _agg = outer_agg
             if _agg:
                 if reason == "bare INCLUDE LOD requires an enclosing aggregation" and _agg in ("SUM", "AVG", "MIN", "MAX"):
                     _idax, _ireason, _, _ = translate_tableau_calc_to_dax_typed(
@@ -2595,6 +2600,14 @@ def _measures_part(calcs, resolve, consumed=None, param_resolver=None, *,
             else:
                 _gen_measure(name, formula, dax,
                                                           format_string=_fmt(name))
+            if lod_rollups:
+                # SUM and AVG of the same FIXED grain are different columns in the report.
+                row["lod_rollups"] = {
+                    agg: _gen_measure(f"{name} ({agg})", formula, expr,
+                                      translated_by=f"deterministic ({agg} over FIXED LOD)",
+                                      format_string=_fmt(name))
+                    for agg, expr in lod_rollups.items()
+                }
             report.append(row)
             continue
 
@@ -2773,6 +2786,8 @@ def _calc_bindings_index(measure_report):
         # derivation onto the one scalar measure. Absent on every ordinary calc.
         if isinstance(row.get("row_aggregates"), dict) and row["row_aggregates"]:
             entry["row_aggregates"] = dict(row["row_aggregates"])
+        if row.get("lod_rollups"):
+            entry["lod_rollups"] = dict(row["lod_rollups"])
         if caption:
             bindings.setdefault(caption, entry)
         token = src.get("calc_instance_token")
@@ -7199,7 +7214,43 @@ def _match_csv_path(relation, csv_index, *, single_default=None):
     return single_default
 
 
-def _reconcile_local_csv_columns(relations, matched):
+_INVARIANT_REAL = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+
+def _prove_numeric_csv_columns(path, candidates):
+    """Verify all populated cells, not a sample; blanks stay null in the Import partition."""
+    import csv
+    import math
+
+    pending = set(candidates)
+    seen = set()
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            headers = reader.fieldnames or []
+            pending = {name for name in candidates if headers.count(name) == 1}
+            for row in reader:
+                if None in row:
+                    return set()
+                for col in tuple(pending):
+                    raw = row[col]
+                    if raw == "":
+                        continue
+                    if raw is not None and _INVARIANT_REAL.fullmatch(raw):
+                        value = float(raw)
+                        underflow = value == 0 and re.search(r"[1-9]", raw.lower().partition("e")[0])
+                        if math.isfinite(value) and not underflow:
+                            seen.add(col)
+                            continue
+                    pending.remove(col)
+                if not pending:
+                    break
+    except (OSError, UnicodeError, csv.Error):
+        return set()
+    return pending & seen
+
+
+def _reconcile_local_csv_columns(relations, matched, *, is_extract=False):
     """Prune each local-CSV relation's columns to the columns its file physically contains.
 
     A local-CSV Import model is dead-on-arrival when a relation declares columns the materialized CSV
@@ -7231,7 +7282,7 @@ def _reconcile_local_csv_columns(relations, matched):
         remapped = (reconcile_flatfile_headers(recon_desc) or {}).get("remaps", [])
         relations = recon_desc.get("relations", relations)
 
-    dropped, deduped, out = [], [], []
+    dropped, deduped, recovered, unresolved, out = [], [], [], [], []
     for rel in relations:
         path = rel.get("flatfile_path")
         cols = rel.get("columns") or []
@@ -7244,6 +7295,9 @@ def _reconcile_local_csv_columns(relations, matched):
             continue
         header_set = set(headers)
         disp = _table_display(rel)
+        candidates = {c["remote_name"] for c in cols
+                      if is_extract and c.get("tableau_quantitative_real") and c.get("remote_name") in header_set}
+        confirmed = _prove_numeric_csv_columns(path, candidates) if candidates else set()
         kept, claimed = [], set()
         for col in cols:
             rn = col.get("remote_name")
@@ -7257,9 +7311,19 @@ def _reconcile_local_csv_columns(relations, matched):
                 deduped.append({"table": disp, "source_column": rn})
                 continue
             claimed.add(rn)
+            if rn in candidates:
+                record = {"table": disp, "source_column": rn}
+                if rn in confirmed:
+                    col = {**col, "tmdl_type": "double", "recovered_numeric_text": True}
+                    recovered.append(record)
+                else:
+                    unresolved.append({**record, "reason": "could not verify nonblank invariant numbers"})
             kept.append(col)
-        out.append({**rel, "columns": kept} if len(kept) != len(cols) else rel)
-    return out, {"dropped": dropped, "deduped": deduped, "remapped": remapped}
+        out.append({**rel, "columns": kept} if len(kept) != len(cols) or confirmed else rel)
+    summary = {"dropped": dropped, "deduped": deduped, "remapped": remapped}
+    if recovered or unresolved:
+        summary["numeric_text"] = {"recovered": recovered, "unresolved": unresolved}
+    return out, summary
 
 
 _MAX_MATERIALIZED_JOIN_ROWS = 250_000
@@ -7778,7 +7842,8 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
 
     # Prune each relation's columns to what its CSV physically holds (drop phantoms, dedupe twins,
     # alias-remap) so the emitted TMDL + Csv.Document type-transform never reference a missing header.
-    new_relations, column_reconcile = _reconcile_local_csv_columns(new_relations, matched)
+    new_relations, column_reconcile = _reconcile_local_csv_columns(
+        new_relations, matched, is_extract=descriptor.get("is_extract", False))
 
     # Materialize Tableau physical SQL join trees (<relation type='join'>) that have measured fanout,
     # FULL/RIGHT joins, row-filtering INNER joins, or self-joins into single joined CSV tables so
@@ -8229,7 +8294,7 @@ def migrate_tds_to_semantic_model(tds_text, *, model_name, calcs=None, dim_calcs
     # a caller may pass a map explicitly. Guarded -- a parse hiccup never breaks the build.
     if calc_outer_aggs is None:
         try:
-            calc_outer_aggs = extract_calc_outer_aggs(tds_text)
+            calc_outer_aggs = extract_calc_outer_aggs(tds_text, include_mixed=True)
         except Exception:
             calc_outer_aggs = {}
     # Relations the workbook implicitly ROW-COUNTS via an object-id COUNT pill ("Count of Orders").
@@ -9255,7 +9320,7 @@ def migrate_datasource(source, *, model_name, write_to=None, as_pbip=False, data
                 pass
         if "calc_outer_aggs" not in kwargs:
             try:
-                kwargs["calc_outer_aggs"] = extract_calc_outer_aggs(tds_text)
+                kwargs["calc_outer_aggs"] = extract_calc_outer_aggs(tds_text, include_mixed=True)
             except Exception:
                 pass
         # Same reasoning as ``table_calc_usages`` above: this branch bypasses

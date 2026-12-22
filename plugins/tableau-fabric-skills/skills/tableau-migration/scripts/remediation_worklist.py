@@ -68,6 +68,8 @@ _WARNING_RULES = (
     # exists for. The authoritative signal is `pbip_ref_drops[].severity`, which is set structurally
     # at the drop site; this rule is how that fact reaches the worklist, whose only input is prose.
     (("(visual emptied)",), "emptied_visual", "blocking"),
+    (("reference(s) the model did not emit",), "field_binding", "high"),
+    (("removed formatting with missing model fields",), "formatting_binding", "medium"),
     # A DROPPED FILTER is its own category, deliberately separate from ``filter`` and from
     # ``field_binding`` (#185). Those describe a control that is missing or bound loosely; this one
     # describes a visual that RENDERS COMPLETE over more rows than the source. It is ``high`` rather
@@ -117,12 +119,13 @@ _REMEDIATION = {
                           "deterministic emitter's supported set.",
     "empty_worksheet": "No source fields on any shelf; confirm the worksheet is intentionally empty.",
     "no_field_bindings": "Provide field bindings so the table can be rebuilt with real columns.",
-    "emptied_visual": "This visual renders BLANK -- every field binding was dropped because the "
-                      "model did not emit those objects, and the report still validates clean, so "
-                      "nothing else will tell you. Translate the underlying calc(s) (or bind the "
-                      "fields to real model columns) and re-run, or delete the visual deliberately.",
+    "emptied_visual": "The original visual would render BLANK without required bindings. The "
+                      "diagnostic textbox validates clean but is not the chart. Translate the "
+                      "underlying calc(s) or bind the missing fields to real model objects and re-run.",
     "field_binding": "Bind the field to the matching model table/column; verify the caption maps to "
                      "a real column name.",
+    "formatting_binding": "Restore the optional formatting after its driver resolves to a real model "
+                          "field at the authored grain. The chart data binding was not changed by this removal.",
     "parameter_control": "Rebuild the Tableau parameter as a single-select slicer once its target "
                          "column/measure is identified.",
     "filter": "Reproduce the Tableau filter as a visual/page filter or slicer selection.",
@@ -267,9 +270,10 @@ def build_worklist(warnings, candidate_records):
     visual_records = [r for r in records if _is_visual_record(r)]
     warns = list(warnings or [])
 
-    by_ws = {}
+    by_ws, by_visual = {}, {}
     for rec in visual_records:
         by_ws.setdefault(rec.get("worksheet"), []).append(rec)
+        by_visual.setdefault(rec["visual"], []).append(rec)
 
     items = []
     # Track the categories already recorded PER visual so an advisory never double-counts a gap a
@@ -288,7 +292,8 @@ def build_worklist(warnings, candidate_records):
         scope = (w.get("scope") or "").strip()
         name = w.get("name")
         category, severity = _classify_warning(reason)
-        matched = by_ws.get(name) if scope == "worksheet" else None
+        vid = w.get("visual")
+        matched = by_visual.get(vid) if vid else by_ws.get(name) if scope == "worksheet" else None
         if matched:
             for rec in matched:
                 items.append(_item(seq, severity, category, "warning", scope, rec, reason))
@@ -344,6 +349,7 @@ def build_worklist(warnings, candidate_records):
             "confidence": rec.get("confidence"),
             "status": "needs_attention" if ids else "ok",
             "item_ids": ids,
+            **({key: rec[key] for key in ("binding_status", "original_visual_type") if key in rec}),
         })
 
     by_severity = {}

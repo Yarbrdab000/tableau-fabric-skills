@@ -26,13 +26,16 @@ make the blocking set useless for exactly the triage the severity exists for.
 SCOPE: our 34-workbook corpus produces ZERO ``pbip_ref_drops`` entries, so every assertion here is
 against fixtures and the reporter's estate evidence. Stated rather than implied.
 """
+import json
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
 import migrate_estate as M  # noqa: E402
+import pbir_lint as PL  # noqa: E402
 import remediation_worklist as RW  # noqa: E402
+from reference_gate import build_model_surface  # noqa: E402
 
 EMPTIED = ("visual 'v-page-Sales01' dropped 3 reference(s) the model did not emit: "
            "a, b, c (visual emptied)")
@@ -159,6 +162,40 @@ def test_losing_a_REQUIRED_role_still_empties_and_therefore_blocks():
     assert len(drops) == 1, drops
     assert drops[0]["emptied"] is True
     assert drops[0]["severity"] == "blocking"
+
+
+def test_missing_formatting_operand_does_not_remove_the_data_or_other_formatting():
+    path = "definition/pages/p/visuals/v/visual.json"
+    query = {"queryState": {"Values": {"projections": [_proj("Sales", "Amount", "Column")]}}}
+    amount = _proj("Sales", "Amount", "Column")["field"]
+    missing = _proj("Sales", "Unbuilt calculation", "Column")["field"]
+    parts = {path: json.dumps({"name": "v", "visual": {
+        "visualType": "tableEx", "query": query,
+        "objects": {"values": [{"properties": {"fontColor": {"expr": missing},
+                                              "backColor": {"expr": amount}}}]},
+    }})}
+    model = build_model_surface(tmdl_parts=MODEL)
+    [original_problem] = PL.lint_visual_model_bindings(parts, model)
+    assert "Unbuilt calculation" in original_problem
+
+    [change] = M._strip_unbound_visual_formatting(parts, model)
+    visual = json.loads(parts[path])["visual"]
+    assert visual["query"] == query
+    assert visual["objects"]["values"] == [{"properties": {"backColor": {"expr": amount}}}]
+    assert PL.lint_visual_model_bindings(parts, model) == []
+    assert change["visual"] == "v"
+    assert change["properties"] == [{"property": "values.fontColor",
+                                     "references": ["column 'Sales'[Unbuilt calculation]"]}]
+
+    # A worksheet can produce several charts; a formatting loss belongs only to its own slot.
+    result = {"ir": {"worksheets": [{"name": "Sales", "visual_type": "table"}]},
+              "candidate_records": [{"visual": v, "worksheet": "Sales", "page": "p",
+                                     "visual_type": "tableEx"} for v in ("v", "other")]}
+    entry = {}
+    M._record_final_binding_warnings(entry, result, [], [change])
+    [item] = entry["remediation_worklist"]["items"]
+    assert (item["visual"], item["category"], item["severity"]) == ("v", "formatting_binding", "medium")
+    assert entry["viz_fidelity"][0]["status"] == "warned"
 
 
 def test_severity_is_derived_from_emptied_not_guessed():

@@ -196,6 +196,15 @@ def test_bound_extract_scatter_requires_both_columns_on_its_materialized_table(
         assert "query" not in visual
         drops = result.get("pbip_ref_drops") or []
         assert any(d.get("emptied") and d.get("severity") == "blocking" for d in drops)
+        wl = result["remediation_worklist"]
+        [record] = wl["visuals"]
+        assert record["visual_type"] == "textbox"
+        assert record["binding_status"] == "placeholder"
+        assert record["original_visual_type"] == "scatterChart"
+        [blocked] = [item for item in wl["items"] if item["severity"] == "blocking"]
+        assert blocked["visual"] == record["visual"] and blocked["category"] == "emptied_visual"
+        [row] = [row for row in result["viz_fidelity"] if row["worksheet"] == "Delay vs Cost"]
+        assert row["tier"] == "empty" and row["binding_status"] == "placeholder"
     else:
         assert visual["visualType"] == "scatterChart"
         roles = visual["query"]["queryState"]
@@ -207,3 +216,78 @@ def test_bound_extract_scatter_requires_both_columns_on_its_materialized_table(
             "Expression": {"SourceRef": {"Entity": "Shipments"}}, "Property": key}
         assert not result.get("pbip_ref_drops")
         assert not result.get("viz_lint")
+
+
+def test_extract_scatter_uses_the_lod_rollup_authored_on_each_shelf(tmp_path, monkeypatch):
+    fields = [("Parcel", "string", "string", "dimension", "nominal"),
+              ("Market", "string", "string", "dimension", "nominal"),
+              ("Net", "real", "real", "measure", "quantitative"),
+              ("Charge", "string", "real", "measure", "quantitative")]
+    declarations = "".join(
+        f"<column name='[{n}]' datatype='{d}' role='{r}' type='{t}' />"
+        for n, _p, d, r, t in fields)
+    metric = """<column name='[Calculation_271]' caption='Margin rate' datatype='real' role='measure'
+                       type='quantitative'>
+      <calculation class='tableau' formula='{FIXED [Parcel]: SUM([Net]) / SUM([Charge])}' />
+    </column>"""
+    meta = "".join(
+        f"<metadata-record class='column'><remote-name>{n}</remote-name><local-name>[{n}]</local-name>"
+        f"<parent-name>[Extract]</parent-name><local-type>{p}</local-type></metadata-record>"
+        for n, p, *_ in fields)
+
+    def worksheet(name, mark, code, agg, cols, lod=""):
+        dims = ("<column-instance name='[none:Parcel:nk]' column='[Parcel]' derivation='None' />"
+                "<column-instance name='[none:Market:nk]' column='[Market]' derivation='None' />"
+                "<column-instance name='[sum:Net:qk]' column='[Net]' derivation='Sum' />")
+        return f"""<worksheet name='{name}'><table><view>
+          <datasource-dependencies datasource='sample'>{declarations}{metric}{dims}
+            <column-instance name='[{code}:Calculation_271:qk]' column='[Calculation_271]' derivation='{agg}' />
+          </datasource-dependencies></view>
+          <panes><pane><mark class='{mark}' /><encodings>{lod}</encodings></pane></panes>
+          <rows>[sample].[{code}:Calculation_271:qk]</rows><cols>[sample].[{cols}]</cols>
+        </table></worksheet>"""
+
+    piecelod = "<lod column='[sample].[none:Parcel:nk]' />"
+    workbook = f"""<workbook version='18.1'><datasources><datasource name='sample' caption='Consignments'>
+      <connection class='excel' filename='Input.xlsx'>
+        <relation name='Sheet$' table='[Sheet$]' type='table' />
+      </connection>
+      <extract enabled='true'><connection class='hyper' dbname='Data/Consignments.hyper'>
+        <relation name='Extract' table='[Extract].[Extract]' type='table' />
+        <metadata-records>{meta}</metadata-records>
+      </connection></extract>{declarations}{metric}</datasource></datasources>
+      <worksheets>
+        {worksheet('By parcel', 'Circle', 'sum', 'Sum', 'sum:Net:qk', piecelod)}
+        {worksheet('By market', 'Bar', 'avg', 'Avg', 'none:Market:nk')}
+      </worksheets></workbook>"""
+    csv = tmp_path / "Extract.csv"
+    csv.write_text("Parcel,Market,Net,Charge\nA,West,9,10.5\nA,West,1,1.5\n"
+                   "B,West,2,6.0\nC,East,0,\n", encoding="utf-8")
+    migrate = E.migrate_datasource
+    monkeypatch.setattr(E, "migrate_datasource", lambda source, **kw: migrate(
+        source, **{**kw, "local_data": {"Extract": str(csv)}}))
+    out = tmp_path / "out"
+    result = E.migrate_workbook(workbook, name="Parcel check", write_to=str(out))
+    assert result["pbip_status"] == "built" and not result["pbip_ref_drops"]
+    assert not result.get("viz_dangling_bindings")
+    [record] = result["extract_numeric_text"]["recovered"]
+    assert record["source_column"] == "Charge"
+    project = (out / result["pbip_folder"]).parent
+    [model] = project.glob("*.SemanticModel")
+    [report] = project.glob("*.Report")
+    docs = [json.loads(p.read_bytes())["visual"]
+            for p in report.glob("definition/pages/*/visuals/*/visual.json")]
+    [scatter] = [v for v in docs if v["visualType"] == "scatterChart"]
+    [column] = [v for v in docs if v["visualType"] == "clusteredColumnChart"]
+    query = scatter["query"]["queryState"]
+    assert set(query) == {"X", "Y", "Category"}
+    assert query["Category"]["projections"][0]["field"]["Column"]["Property"] == "Parcel"
+    assert query["Y"]["projections"][0]["queryRef"] == "_Measures.Margin rate (Sum)"
+    assert column["query"]["queryState"]["Y"]["projections"][0]["queryRef"] == "_Measures.Margin rate (Avg)"
+    tables = model / "definition" / "tables"
+    measures = (tables / "_Measures.tmdl").read_text(encoding="utf-8-sig")
+    assert "measure 'Margin rate (Sum)' = SUMX(SUMMARIZE(" in measures
+    assert "measure 'Margin rate (Avg)' = AVERAGEX(SUMMARIZE(" in measures
+    source = (tables / "Consignments.tmdl").read_text(encoding="utf-8-sig")
+    assert "\tcolumn Charge\n\t\tdataType: double" in source
+    assert 'else Number.FromText(_, "en-US")' in source

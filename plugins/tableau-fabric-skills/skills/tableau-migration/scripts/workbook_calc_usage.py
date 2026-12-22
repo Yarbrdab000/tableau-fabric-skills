@@ -549,7 +549,7 @@ _TABLEAU_AGG_CANON = {
 }
 
 
-def extract_calc_outer_aggs(xml_text: str) -> Dict[str, str]:
+def extract_calc_outer_aggs(xml_text: str, *, include_mixed=False) -> Dict[str, str | tuple[str, ...]]:
     """``{calc_id_lower: AGG}`` for every calc consumed through ONE consistent outer aggregation.
 
     Scans the workbook for pill tokens ``[<agg>:Calculation_<id>:<suffix>]`` and records the
@@ -560,6 +560,9 @@ def extract_calc_outer_aggs(xml_text: str) -> Dict[str, str]:
         keeps its stub rather than guessing which aggregation to iterate);
       * a non-aggregating derivation (``none``/``md``/date truncations) or an unsupported aggregation
         (``ctd`` COUNTD / ``attr``) is not counted, so a calc only ever used those ways is omitted.
+
+    With ``include_mixed``, retain the sorted aggregations of a mixed calc so a caller that can
+    implement each pill separately can do so without assigning a single default.
 
     The bare ``Calculation_<id>`` (lowercased, no brackets) is the same key the model build reports a
     measure under, so a caller joins it to a calc via ``internal_name``. Returns ``{}`` for a workbook
@@ -578,7 +581,8 @@ def extract_calc_outer_aggs(xml_text: str) -> Dict[str, str]:
             if not agg:
                 continue
             seen.setdefault(m.group(2).strip().lower(), set()).add(agg)
-    return {cid: next(iter(aggs)) for cid, aggs in seen.items() if len(aggs) == 1}
+    return {cid: next(iter(aggs)) if len(aggs) == 1 else tuple(sorted(aggs))
+            for cid, aggs in seen.items() if len(aggs) == 1 or include_mixed}
 
 
 def main(argv=None):

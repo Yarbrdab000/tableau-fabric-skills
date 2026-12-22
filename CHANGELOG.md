@@ -14,6 +14,13 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.452.0` -> `2.453.0`): Restore Shipping's Profitability scatter and report final binding losses (#173).**
+  Import converts extract text to real numbers only for an unambiguous Tableau-declared quantitative
+  real field whose populated values all parse as finite, invariant numbers. Blanks stay null, and
+  invalid text stays text. Mixed SUM and AVG usages of a dimensioned FIXED calculation keep their
+  own shelf rollups. The shipped report removes optional formatting with missing model operands
+  and records those removals and any unbound chart placeholders in the worklist.
+
 - **`tableau-migration` (skill `2.451.0` -> `2.452.0`): Preserve the saved selection for source-field text pickers.**
   Dynamic Tableau lists save a selection without enumerating their choices. The model now passes
   that selection to the rebuilt slicer instead of letting single-select pick another member.

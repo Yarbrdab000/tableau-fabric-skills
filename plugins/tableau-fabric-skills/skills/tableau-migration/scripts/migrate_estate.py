@@ -1641,6 +1641,55 @@ def _strip_objects_for_refs(visual, dropped_refs):
     return removed
 
 
+def _strip_unbound_visual_formatting(report_parts, model_surface):
+    """Remove only optional formatting properties that evaluate a missing model field."""
+    from pbir_lint import _load_json, missing_model_refs
+
+    changes = []
+    for path in sorted(report_parts):
+        if not path.endswith("/visual.json"):
+            continue
+        doc = _load_json(report_parts, path)
+        if not isinstance(doc, dict):
+            continue
+        vis = doc.get("visual") or {}
+        removed = {}
+        for slot in ("objects", "visualContainerObjects"):
+            objects = vis.get(slot)
+            if not isinstance(objects, dict):
+                continue
+            for kind, items in list(objects.items()):
+                if not isinstance(items, list):
+                    continue
+                kept = []
+                for item in items:
+                    props = item.get("properties") if isinstance(item, dict) else None
+                    if not isinstance(props, dict):
+                        kept.append(item)
+                        continue
+                    lost = False
+                    for prop, node in list(props.items()):
+                        missing = list(missing_model_refs(node, model_surface))
+                        if missing:
+                            removed.setdefault(f"{kind}.{prop}", set()).update(
+                                f"{ref_kind.lower()} {entity!r}[{field}]" for ref_kind, entity, field in missing)
+                            del props[prop]
+                            lost = True
+                    if props or not lost:
+                        kept.append(item)
+                if kept:
+                    objects[kind] = kept
+                else:
+                    del objects[kind]
+            if not objects:
+                vis.pop(slot, None)
+        if removed:
+            report_parts[path] = json.dumps(doc, indent=2)
+            changes.append({"visual": doc.get("name"), "path": path, "properties": [
+                {"property": prop, "references": sorted(refs)} for prop, refs in removed.items()]})
+    return changes
+
+
 def _entity_binding_mismatches(report_parts, model_parts):
     """Bindings whose COLUMN does not live on the ENTITY they name (#166 Case A).
 
@@ -1924,7 +1973,7 @@ def _crosscheck_report_refs(report_parts, model_parts, swap_specs=None):
                 # An EMPTIED visual renders as an unbound placeholder and is blocking (#189).
                 # Carry the severity ON THE ENTRY so consumers reading only ``pbip_ref_drops``
                 # can triage without cross-referencing the worklist.
-                drop_entry = {"visual": j.get("name"), "dropped": dropped, "emptied": emptied,
+                drop_entry = {"visual": j.get("name"), "dropped": dropped, "emptied": emptied, "path": path,
                               "severity": "blocking" if emptied else "high"}
                 if emptied:
                     drop_entry["original_visual_type"] = orig_vt
@@ -1932,6 +1981,55 @@ def _crosscheck_report_refs(report_parts, model_parts, swap_specs=None):
             if rebound:
                 rebinds.append({"visual": j.get("name"), "rebound": rebound})
     return report_parts, drops, rebinds
+
+
+def _record_final_binding_warnings(entry, result, ref_drops, formatting_drops):
+    """Carry final model-bound outcomes into the per-visual and per-worksheet handoffs."""
+    if not ref_drops and not formatting_drops:
+        return
+    from remediation_worklist import build_worklist
+
+    records = [dict(r) for r in result.get("candidate_records") or [] if isinstance(r, dict)]
+    by_id = {r["visual"]: r for r in records if r.get("visual")}
+    notes = []
+
+    def note(drop, reason):
+        vid = drop.get("visual")
+        rec = by_id.get(vid)
+        if rec is None and vid:
+            path = drop.get("path", "").split("/")
+            rec = {"visual": vid, "page": path[2] if len(path) >= 6 else None}
+            records.append(rec)
+            by_id[vid] = rec
+        if rec is not None and drop.get("emptied"):
+            rec["original_visual_type"] = drop["original_visual_type"]
+            rec["visual_type"] = "textbox"
+            rec["binding_status"] = "placeholder"
+        notes.append({"scope": "worksheet", "name": (rec or {}).get("worksheet"),
+                      "visual": vid, "reason": reason})
+
+    for drop in ref_drops:
+        tail = " (visual emptied)" if drop["emptied"] else ""
+        what = "Replaced the chart with an unbound textbox; dropped " if drop["emptied"] else "Dropped "
+        note(drop, f"{what}model reference(s) the model did not emit: "
+                   f"{', '.join(drop['dropped'])}{tail}")
+    for drop in formatting_drops:
+        details = "; ".join(f"{p['property']} ({', '.join(p['references'])})" for p in drop["properties"])
+        note(drop, f"Removed formatting with missing model fields: {details}")
+
+    warnings = notes + list(result.get("warnings") or [])
+    updated = {**result, "warnings": warnings, "candidate_records": records}
+    entry["viz_fidelity"] = _viz_fidelity(updated)
+    placeholders = {r.get("worksheet") for r in records if r.get("binding_status") == "placeholder"}
+    still_built = {r.get("worksheet") for r in records
+                   if r.get("visual") and r.get("binding_status") != "placeholder"}
+    for row in entry["viz_fidelity"]:
+        ws = row.get("worksheet")
+        if ws and ws in placeholders:
+            row["binding_status"] = "partial" if ws in still_built else "placeholder"
+            if ws not in still_built:
+                row["tier"] = "empty"
+    entry["remediation_worklist"] = build_worklist(warnings, records)
 
 
 _WRAP_AGG_DAX = {
@@ -6643,6 +6741,9 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
         entry["flatfile_data"] = {"landed": bool(_ffd.get("landed")),
                                    "kind": _ffd.get("kind"), "reason": _ffd.get("reason"),
                                    "hyper_present": _ffd.get("hyper_present")}
+    numeric_text = ((res_report.get("local_import") or {}).get("column_reconcile") or {}).get("numeric_text")
+    if numeric_text:
+        entry["extract_numeric_text"] = numeric_text
     if _ffd and not _ffd.get("landed"):
         _why = {
             "hyperapi_unavailable": "the workbook bundles a .hyper extract but the optional "
@@ -7027,14 +7128,19 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
     # the manifest covers data tables, so it does not know the generated Date table's calculated
     # columns or the parameter tables, and flags every valid reference to them (measured: 48 false
     # positives on one workbook). Fail-safe: any problem here leaves the run exactly as it was.
+    formatting_drops = []
     try:
         import pbir_lint as _pbir_lint
         import reference_gate as _ref_gate
-        _dangling = _pbir_lint.lint_visual_model_bindings(
-            report_parts or {},
-            _ref_gate.build_model_surface(tmdl_parts=(res or {}).get("parts") or {}))
-    except Exception:
+        model_surface = _ref_gate.build_model_surface(tmdl_parts=(res or {}).get("parts") or {})
+        formatting_drops = _strip_unbound_visual_formatting(report_parts or {}, model_surface)
+        _dangling = _pbir_lint.lint_visual_model_bindings(report_parts or {}, model_surface)
+    except Exception as exc:
+        warns.append(_PBIP_WARN + f"PBIR model binding check did not complete ({type(exc).__name__})")
         _dangling = []
+    if formatting_drops:
+        entry["pbip_formatting_ref_drops"] = formatting_drops
+    _record_final_binding_warnings(entry, final_viz, ref_drops, formatting_drops)
     if _dangling:
         entry["viz_dangling_bindings"] = {"count": len(_dangling), "problems": _dangling[:20]}
         warns.append(_PBIP_WARN + f"{len(_dangling)} visual field reference(s) name a model object "

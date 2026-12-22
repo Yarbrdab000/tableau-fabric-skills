@@ -420,6 +420,26 @@ def _iter_model_refs(node):
                 yield hit
 
 
+def missing_model_refs(node, model_surface):
+    """Yield distinct typed PBIR references absent from the model."""
+    tables = model_surface.get("tables") or {}
+    if not tables:
+        return
+    columns = model_surface.get("columns") or {}
+    measure_by_table = model_surface.get("measure_by_table") or {}
+    measures = model_surface.get("measures") or {}
+    for kind, entity, prop in dict.fromkeys(_iter_model_refs(node)):
+        ent_l, prop_l = entity.lower(), prop.lower()
+        if ent_l not in tables:
+            yield kind, entity, prop
+        elif kind == "Measure":
+            # A measure is model-global even when the report qualifies it by a table.
+            if prop_l not in measure_by_table.get(ent_l, {}) and prop_l not in measures:
+                yield kind, entity, prop
+        elif prop_l not in columns.get(ent_l, {}):
+            yield kind, entity, prop
+
+
 def lint_visual_model_bindings(parts, model_surface):
     """Every ``'Table'[Column]`` / ``[Measure]`` a VISUAL names must exist in the model.
 
@@ -444,9 +464,6 @@ def lint_visual_model_bindings(parts, model_surface):
     tables = model_surface.get("tables") or {}
     if not tables:
         return problems
-    columns = model_surface.get("columns") or {}
-    measure_by_table = model_surface.get("measure_by_table") or {}
-    measures = model_surface.get("measures") or {}
     for path, content in sorted((parts or {}).items()):
         if not path.endswith("visual.json") or not isinstance(content, str):
             continue
@@ -454,26 +471,12 @@ def lint_visual_model_bindings(parts, model_surface):
             doc = json.loads(content)
         except (ValueError, TypeError):
             continue          # a malformed part is another check's problem, never this one's
-        seen = set()
-        for kind, entity, prop in _iter_model_refs(doc):
-            key = (kind, entity, prop)
-            if key in seen:
-                continue
-            seen.add(key)
-            ent_l, prop_l = entity.lower(), prop.lower()
-            if ent_l not in tables:
+        for kind, entity, prop in missing_model_refs(doc, model_surface):
+            if entity.lower() not in tables:
                 problems.append(
                     "PBIR_VISUAL_REF_TABLE_MISSING: %s references table %r, which the model does "
                     "not contain (%s %r)" % (path, entity, kind.lower(), prop))
-                continue
-            if kind == "Measure":
-                # A measure is model-global in DAX, so a qualified reference resolves if the model
-                # holds that measure anywhere -- checking only the named table would flag a
-                # correctly-working reference.
-                ok = prop_l in measure_by_table.get(ent_l, {}) or prop_l in measures
             else:
-                ok = prop_l in columns.get(ent_l, {})
-            if not ok:
                 problems.append(
                     "PBIR_VISUAL_REF_MISSING: %s binds %s %r on table %r, which the model does not "
                     "contain -- the visual renders EMPTY and validation reports no error"

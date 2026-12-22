@@ -980,6 +980,7 @@ def _columns_by_parent(datasource, root=None):
     ws_fmt_by_physical = _worksheet_text_formats_by_physical(root, datasource) if root is not None else {}
     geo_by_physical = _geo_categories_by_physical(datasource)
     integer_dims = _integer_dimensions_by_physical(datasource)
+    real_measures = _real_measures_by_physical(datasource)
     for rec in _findall_local(datasource, "metadata-record"):
         if (rec.get("class") or "").lower() != "column":
             continue
@@ -1017,6 +1018,9 @@ def _columns_by_parent(datasource, root=None):
                 pass
         fmt = fmt_by_physical.get((parent, model_name)) or ws_fmt_by_physical.get((parent, model_name))
         identity = (_strip_oid_hash(parent), model_name)
+        if tmdl_type == "string" and identity in real_measures:
+            # Keep the physical type until the local extract proves the cast is safe.
+            col["tableau_quantitative_real"] = True
         if tmdl_type == "int64" and identity in integer_dims:
             col["summarize_by"] = "none"
             fmt = fmt or integer_dims[identity] or "0"
@@ -1095,6 +1099,29 @@ def _integer_dimensions_by_physical(datasource):
     # A physical column shared with another role cannot inherit just one declaration's defaults.
     return {ident: next(iter(formats)) if len(formats) == 1 else None
             for ident, formats in dimensions.items() if ident not in other_roles}
+
+
+def _real_measures_by_physical(datasource):
+    """Unambiguous physical fields Tableau declares to be continuous real-valued measures."""
+    bridge = _lid_to_physical(datasource)
+    metadata = _metadata_identity_index(datasource)
+    declared, vetoed = set(), set()
+    for col in _children_local(datasource, "column"):
+        if _children_local(col, "calculation"):
+            continue
+        lid = _strip_brackets((col.get("name") or "").strip())
+        ids = bridge.get(lid)
+        if ids is None and lid in metadata:
+            parent, name = metadata[lid]
+            ids = {(_strip_oid_hash(parent), name)}
+        if not ids:
+            continue
+        if (len(ids) == 1 and col.get("role") == "measure" and col.get("type") == "quantitative"
+                and tableau_type_to_tmdl(col.get("datatype")) == "double"):
+            declared.update(ids)
+        else:
+            vetoed.update(ids)
+    return declared - vetoed
 
 
 def _hidden_physical_columns(datasource):
@@ -4294,12 +4321,19 @@ def emit_flatfile_source(relation, conn, cls):
     # once the binding is declared in TMDL, and it would break query folding on DirectQuery-capable
     # sources exactly as it does for Value.NativeQuery (post-rename names referenced against the
     # pre-rename subquery).
-    type_pairs = []
+    type_pairs, recovered = [], []
     for c in cols:
         remote = c.get("remote_name") or c["model_name"]
+        if connector == "Csv.Document" and c.get("recovered_numeric_text"):
+            recovered.append(f'{{"{escape_m_string(remote)}", each if _ = null or _ = "" then null '
+                             f'else Number.FromText(_, "{INVARIANT_CSV_CULTURE}"), type nullable number}}')
+            continue
         mt = _M_TYPE.get(c["tmdl_type"])
         if mt:
             type_pairs.append(f'{{"{escape_m_string(remote)}", {mt}}}')
+    if recovered:
+        steps.append(f"NumericText = Table.TransformColumns({prev}, {{{', '.join(recovered)}}})")
+        prev = "NumericText"
     if type_pairs:
         # CULTURE. Without a third argument, Table.TransformColumnTypes parses with the AMBIENT
         # locale -- of whichever machine refreshes the model -- so a dot-decimal source silently
