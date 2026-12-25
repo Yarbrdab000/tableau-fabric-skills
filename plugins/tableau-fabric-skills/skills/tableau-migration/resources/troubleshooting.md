@@ -88,7 +88,8 @@ Deeper: [security-governance.md](security-governance.md) (**⚠️ Agent-driven 
 |---|---|---|
 | "datasource/workbook not found" on a live pull | Name mismatch, or it's on a different site/project | Use the **exact** published name; confirm `--server`/`--site`. Sign-in first (see **§2**) — a "not found" often masks an auth/site problem. |
 | A pulled **workbook** rebuilds to an **empty** report | The workbook connects to a **published** datasource; only a `sqlproxy` stub travels with it | The STEP 1.5 scan names that datasource **before** building — fetch it by name **into scope** and re-scan so it migrates first, then the report binds to it. |
-| Not sure whether it's embedded or published | — | Let the **STEP 1.5 scan** classify it (you never inspect XML). It tells you embedded vs published; a published one just needs its data in scope. |
+| Not sure whether it's embedded or published | — | Read `scan.json` → `workbooks[].published_dependencies`. The scan checks every published dependency, including secondary ones in an otherwise embedded workbook. A renamed export can still match by its Tableau caption or internal name. |
+| The scan says a published datasource is ambiguous | More than one staged export matches its name | Check the candidate paths in `scan.json` and keep only the export from the intended Tableau project in the input folder. Re-scan; the build does not choose a winner. |
 | An estate size/complexity estimate says the big workbooks are trivial (0 calcs) | It was sized from the Metadata API's `embeddedDatasources`. A **published**-backed workbook keeps its calcs in the *datasource* — only a `sqlproxy` stub travels with it, so the hardest workbooks score as the easiest | Run **`estate_survey.py`** (STEP 0.5) before sizing. It resolves the `sqlproxy` edges from REST, flags every `complexity_understated` workbook, and emits a `fetch_order` that puts each datasource ahead of the workbooks needing it. |
 | An estate dependency graph shows **no** dependencies at all | Dependencies were joined on the connection's `datasource.id`. That id is **not** the published datasource's site LUID, so the join matches nothing — and "nothing" reads as "no dependencies" rather than as an error | Join **by name** (`estate_survey.py` does). Because names can repeat across projects, a duplicate is reported `ambiguous` and never guessed — pick the project yourself. |
 | Reference images (D7 / STEP 1.6) didn't appear, or a route failed | By design this **never** blocks a build — it always exits `0` and records the gap | Read `.\out\reference_images\manifest.json`: `summary.acquired` vs `summary.declared`, plus `missing` and `warnings`. The migration itself is unaffected. Re-run with a different `--mode`, or accept the gap. **Never gate STEP 2 on it.** |
@@ -97,6 +98,10 @@ Deeper: [security-governance.md](security-governance.md) (**⚠️ Agent-driven 
 | Reference images don't line up with the report pages | Something is pairing by **filename** | Pair on `manifest["images"][n]["dashboard"]` (the exact Tableau name) against the page's `displayName`. This script, the REST path and the PBIR emitter all sanitize names differently, and none can be derived from another. |
 
 Deeper: [connection-binding.md](connection-binding.md); the STEP 1.5 scan in `SKILL.md`.
+
+The scan exits nonzero and writes `status: "blocked"` with actionable `issues` for empty input,
+unreadable exports, or missing or ambiguous published dependencies. `status: "ready"` means intake
+passed, not that the eventual model will build, open, or refresh.
 
 ---
 

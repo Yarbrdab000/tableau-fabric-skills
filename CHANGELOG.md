@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.454.0` -> `2.455.0`): Make published-datasource intake fail closed.**
+  Scan every published dependency, including secondary sources in mixed workbooks, and resolve
+  renamed exports using the same Tableau aliases as the build. Empty, unreadable, missing, and
+  ambiguous inputs produce actionable diagnostics instead of a green scan. A direct build also
+  refuses to rebind a published workbook to an ambiguous export, even if only one match built.
+
 - **`tableau-migration` (skill `2.453.0` -> `2.454.0`): Restore Shipping's authored report presentation (#173).**
   Fixed scatter axes no longer expand to outliers or filter any source rows. Preserve the placed
   percent-of-total, metric labels and formats, and legacy computed sorts. Fit visible columns to

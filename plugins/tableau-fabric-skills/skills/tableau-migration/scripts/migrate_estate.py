@@ -46,6 +46,7 @@ import os
 import re
 import shutil
 import xml.etree.ElementTree as ET
+import zipfile
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 
@@ -924,25 +925,30 @@ def _resolve_viz_stage(injected, layout=None):
     return None
 
 
-def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, ds_catalog=None,
+def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, ds_claims=None,
                             approved_calc_dax=None, storage_decisions=None, physical_name=None):
     """Drive the full per-datasource pipeline. Returns a report detail dict (never raises).
 
-    When ``ds_catalog`` is given, a successfully migrated datasource records its source text +
-    folder name under a connector-agnostic key, so a workbook that connects to it as a PUBLISHED
-    datasource can later rebuild its model from this real schema (see ``_attach_workbook_pbip``).
+    When ``ds_claims`` is given, every input claims its names even if its own model fails to
+    build. Only successful builds supply data to consumers; a failed twin cannot make another
+    datasource the unambiguous owner of a shared name.
     """
     name = source.asset_name(ds_id)
     detail = {"name": name, "source_id": str(ds_id)}
     if physical_name is not None:
         detail["physical_name"] = physical_name
 
+    claim = {"name": name, "source_id": str(ds_id)}
+    text = None
     try:
         text = source.read_datasource(ds_id)
         descriptor = parse_tds(text)
     except Exception as exc:  # unreadable / malformed asset -> isolate it, keep the estate going
         detail.update(status="error", error=f"{type(exc).__name__}: {exc}")
         return detail
+    finally:
+        if ds_claims is not None:
+            _record_datasource_claim(ds_claims, claim, text)
 
     connector = descriptor.get("connection_class") or None
     calcs, skipped_calcs, dim_calcs = extract_calculations(text, include_dimensions=True)
@@ -1172,31 +1178,9 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
         detail["parameter_warnings"] = parameter_warnings
     if fanout := report.get("physical_join_fanout"):
         detail["physical_join_fanout"] = fanout
-    if ds_catalog is not None:
-        entry = {"name": name, "text": text, "safe_base": safe_base,
-                 "flatfile_path": flatfile_path,
-                 "table_csv_paths": table_csv_paths}
-        # Index under EVERY name this datasource answers to, not just the one the file happens to be
-        # called. A published datasource travels to a workbook as a ``sqlproxy`` stub whose caption is
-        # the datasource's DISPLAY NAME on the server ("Meridian Sales (Live Snowflake)"), while the
-        # exported ``.tds`` is usually named for the content ("MeridianSales.tds") -- so keying only
-        # the file stem missed a match that was sitting right there, and the workbook was skipped
-        # ("relation 'sqlproxy' has no resolvable columns") even though its datasource had migrated
-        # successfully in the SAME RUN. Measured at 9 of 38 workbooks on a live site (issue #105), and
-        # the fraction GROWS with governance: a shared published datasource is the recommended
-        # Tableau pattern, so a well-run estate is mostly sqlproxy.
-        #
-        # A key that two different datasources both claim is AMBIGUOUS and is withheld rather than
-        # letting whichever migrated last win -- the same rule the field and row-count resolvers use.
-        for alias in _datasource_catalog_aliases(name, text):
-            key = _norm_ds(alias)
-            if not key:
-                continue
-            if key in ds_catalog and ds_catalog[key].get("name") != name:
-                ds_catalog[key] = _AMBIGUOUS_CATALOG_ENTRY
-            elif key not in ds_catalog or ds_catalog[key] is _AMBIGUOUS_CATALOG_ENTRY:
-                ds_catalog[key] = entry
-        ds_catalog[_norm_ds(name)] = entry      # the file's own name always wins for itself
+    if ds_claims is not None:
+        claim.update(text=text, safe_base=safe_base, flatfile_path=flatfile_path,
+                     table_csv_paths=table_csv_paths)
     return detail
 
 
@@ -5559,6 +5543,10 @@ def _view_referenced_calc_ids(root):
     return refs
 
 
+def _is_published_datasource(datasource):
+    return (datasource.get("connection_class") or "").strip().lower() == "sqlproxy"
+
+
 def _workbook_binding_signal(twb_text, ir):
     """Additive per-workbook binding decision record (records a SIGNAL; changes no routing today).
 
@@ -5578,7 +5566,7 @@ def _workbook_binding_signal(twb_text, ir):
     if not inventory:
         return None
     primary, secondaries = _rank_primary_datasource(inventory, ir)
-    is_published = (primary.get("connection_class") or "").strip().lower() == "sqlproxy"
+    is_published = _is_published_datasource(primary)
     # Which SECONDARIES are themselves published (#174). ``is_published`` above is deliberately
     # about the PRIMARY -- that is what ``kind`` describes -- but a workbook can have an EMBEDDED
     # primary and a PUBLISHED secondary, and that shape used to be invisible: ``secondary_datasources``
@@ -5592,7 +5580,7 @@ def _workbook_binding_signal(twb_text, ir):
     secondary_published = [
         s.get("label") or s.get("caption") or s.get("name")
         for s in secondaries
-        if (s.get("connection_class") or "").strip().lower() == "sqlproxy"
+        if _is_published_datasource(s)
     ]
     label = primary.get("label") or primary.get("caption") or primary.get("name")
 
@@ -5808,7 +5796,7 @@ def _norm_ds(name):
 _AMBIGUOUS_CATALOG_ENTRY = {"__ambiguous__": True}
 
 
-def _datasource_catalog_aliases(name, text):
+def _datasource_catalog_aliases(name, text, *, root=None):
     """Every name a migrated datasource can legitimately be looked up by.
 
     A published datasource is referenced from a workbook by its DISPLAY NAME on the server, which is
@@ -5820,10 +5808,11 @@ def _datasource_catalog_aliases(name, text):
     Best-effort and never raises: a ``.tds`` that will not parse contributes only its file name.
     """
     aliases = [name]
-    try:
-        root = ET.fromstring((text or "").lstrip("\ufeff"))
-    except Exception:
-        return [a for a in aliases if a]
+    if root is None:
+        try:
+            root = ET.fromstring((text or "").lstrip("\ufeff"))
+        except ET.ParseError:
+            return [a for a in aliases if a]
     els = [root] if _local(root.tag) == "datasource" else []
     els += [d for d in root.iter() if _local(d.tag) == "datasource"]
     for el in els[:8]:
@@ -5832,6 +5821,17 @@ def _datasource_catalog_aliases(name, text):
             if val and val not in aliases:
                 aliases.append(val)
     return [a for a in aliases if a]
+
+
+def _record_datasource_claim(claims, entry, text=None, *, root=None):
+    keys = {_norm_ds(alias) for alias in _datasource_catalog_aliases(entry["name"], text, root=root)}
+    for key in sorted(keys - {""}):
+        claims.setdefault(key, []).append(entry)
+
+
+def _resolved_datasource_catalog(claims):
+    return {key: _AMBIGUOUS_CATALOG_ENTRY if len(entries) > 1 else entries[0]
+            for key, entries in claims.items() if len(entries) > 1 or "safe_base" in entries[0]}
 
 
 def _rebuild_from_published_match(detail, twb_text, model_safe, ds_catalog, approved_calc_dax=None):
@@ -6779,6 +6779,11 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
         # exactly one non-ambiguous entry. It returns None otherwise and the honest skip below
         # stands. A caller-side condition the callee never asked for is a second predicate that can
         # disagree with the first -- the same shape as a gate keyed on a proxy.
+        published_name = (wb_detail.get("binding_signal") or {}).get("published_ds_name")
+        if (ds_catalog or {}).get(_norm_ds(published_name)) is _AMBIGUOUS_CATALOG_ENTRY:
+            warns.append(_PBIP_WARN + f"multiple datasource exports match {published_name!r}; "
+                         "keep only the intended export and re-run -- workbook .pbip not bound")
+            return
         recovered = _rebuild_from_published_match(wb_detail, twb_text,
                                                   model_display_name or model_safe, ds_catalog,
                                                   approved_calc_dax=approved_calc_dax)
@@ -8414,17 +8419,18 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
     viz = _resolve_viz_stage(viz_stage, layout=layout)
     used_folders = set()
 
-    ds_catalog = {}
+    ds_claims = {}
     if names is None:
         ds_ids = source.list_datasources()
         wb_ids = source.list_workbooks()
     ds_details = [_migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir,
-                                          ds_catalog=ds_catalog,
+                                          ds_claims=ds_claims,
                                           approved_calc_dax=approved_calc_dax,
                                           storage_decisions=storage_decisions,
                                           **({"physical_name": names[("datasource", str(ds_id))]}
                                              if names is not None else {}))
                   for ds_id in ds_ids]
+    ds_catalog = _resolved_datasource_catalog(ds_claims)
     wb_details = [migrate_workbook(source, write_to=output_dir, wb_id=wb_id, viz_stage=viz,
                                    approved_calc_dax=approved_calc_dax, viz_advice=viz_advice,
                                    pbip=pbip, ds_catalog=ds_catalog, used_folders=used_folders,
@@ -9726,53 +9732,95 @@ def _load_authored(path):
     return data or None
 
 
+_SCAN_READ_ERRORS = (OSError, ValueError, ET.ParseError, zipfile.BadZipFile, RuntimeError)
+
+
+def _scan_xml(text, expected_tag):
+    root = ET.fromstring(text.lstrip("\ufeff"))
+    if _local(root.tag) != expected_tag:
+        raise ValueError(f"expected Tableau <{expected_tag}> XML, found <{_local(root.tag)}>")
+    return root
+
+
 def scan_estate(source):
-    """Read-only pre-build discovery -- the datasource-before-workbook gate.
+    """Read-only intake gate: check exports and uniquely resolve every published dependency.
 
-    For every workbook in ``source``, report whether it binds to a PUBLISHED Tableau datasource (and
-    name it), and flag any published datasource that is NOT yet present in the input scope. This lets
-    the runbook fetch a workbook's published datasource FIRST, so the workbook is never built before
-    its datasource is in scope (which would rebind to nothing and ship an empty report).
-
-    Presence is computed with the SAME ``_norm_ds`` key the build uses to populate ``ds_catalog``
-    (keyed by each datasource's file stem via :meth:`asset_name`), so ``datasource_present`` means
-    exactly "the build will find it and rebind the workbook to it". No build, no network, no creds.
-
-    Returns::
-
-        {"datasources_present": [names],
-         "workbooks": [{"name", "kind", "published_ds_name", "datasource_present"}],
-         "missing_published_datasources": [names]}
+    The build and scan share the filename/XML alias index. ``ready`` only means that inputs were
+    readable and that each dependency identifies one export; it is not a build or refresh verdict.
     """
-    ds_present = {}
-    for ds_id in source.list_datasources():
-        nm = source.asset_name(ds_id)
-        ds_present[_norm_ds(nm)] = nm
+    datasource_ids, workbook_ids = source.list_datasources(), source.list_workbooks()
+    claims, readable_names, issues = {}, [], []
+    if not datasource_ids and not workbook_ids:
+        issues.append({"code": "empty_input",
+                       "message": "No Tableau exports found. Add .twb, .twbx, .tds, or .tdsx files."})
+
+    for ds_id in datasource_ids:
+        asset = {"name": source.asset_name(ds_id), "source_id": str(ds_id)}
+        try:
+            root = _scan_xml(source.read_datasource(ds_id), "datasource")
+        except _SCAN_READ_ERRORS as exc:
+            issues.append(dict(asset, code="unreadable_datasource", message=f"{type(exc).__name__}: {exc}"))
+            _record_datasource_claim(claims, dict(asset, readable=False))
+            continue
+        readable_names.append(asset["name"])
+        _record_datasource_claim(claims, dict(asset, readable=True), root=root)
 
     workbooks = []
     missing = {}
-    for wb_id in source.list_workbooks():
+    for wb_id in workbook_ids:
         entry = {"name": source.asset_name(wb_id), "kind": None,
-                 "published_ds_name": None, "datasource_present": None}
-        try:
-            signal = _workbook_binding_signal(source.read_workbook(wb_id), None)
-        except Exception:
-            signal = None
-        if signal:
-            entry["kind"] = signal.get("kind")
-            pub = signal.get("published_ds_name")
-            entry["published_ds_name"] = pub
-            if signal.get("kind") == "published" and pub:
-                present = _norm_ds(pub) in ds_present
-                entry["datasource_present"] = present
-                if not present:
-                    missing[_norm_ds(pub)] = pub
+                 "published_ds_name": None, "datasource_present": None,
+                 "source_id": str(wb_id), "published_dependencies": []}
         workbooks.append(entry)
+        asset = {"name": entry["name"], "source_id": entry["source_id"]}
+        try:
+            text = source.read_workbook(wb_id)
+            _scan_xml(text, "workbook")
+            inventory = list_workbook_datasources(text)
+        except _SCAN_READ_ERRORS as exc:
+            issues.append(dict(asset, code="unreadable_workbook", message=f"{type(exc).__name__}: {exc}"))
+            continue
+        if not inventory:
+            issues.append(dict(asset, code="no_workbook_datasource",
+                               message="No datasource was found in the workbook. Supply the original workbook export."))
+            continue
+        primary_published = _is_published_datasource(inventory[0])
+        entry["kind"] = "published" if primary_published else "embedded"
+        for i, ds in enumerate(inventory):
+            if not _is_published_datasource(ds):
+                continue
+            name = ds.get("label") or ds.get("caption") or ds.get("name")
+            key = _norm_ds(name)
+            matches = claims.get(key, [])
+            if not key:
+                status = "unidentified"
+                message = f"Cannot identify published datasource {name!r} from this export."
+            elif not matches:
+                status = "missing"
+                missing[key] = name
+                message = f"Add the published datasource export for {name!r} and re-scan."
+            elif len(matches) > 1:
+                status = "ambiguous"
+                paths = ", ".join(candidate["source_id"] for candidate in matches)
+                message = f"Multiple exports match {name!r}: {paths}. Keep only the intended export."
+            elif not matches[0]["readable"]:
+                status = "unreadable"
+                message = f"The export for published datasource {name!r} is unreadable. Replace it and re-scan."
+            else:
+                status = "present"
+                message = None
+            entry["published_dependencies"].append({"name": name, "status": status, "candidates": matches})
+            if i == 0:
+                entry.update(published_ds_name=name, datasource_present=status == "present")
+            if message:
+                issues.append(dict(asset, code=f"published_datasource_{status}", message=message))
 
     return {
-        "datasources_present": sorted(ds_present.values()),
+        "datasources_present": sorted(set(readable_names)),
         "workbooks": workbooks,
         "missing_published_datasources": sorted(missing.values()),
+        "status": "blocked" if issues else "ready",
+        "issues": issues,
     }
 
 
@@ -9822,11 +9870,9 @@ def main(argv=None):
                              "for the second-compiler pre-pass; implies --second-compile. Each entry "
                              "is gate-checked and used to seed the cascade so its dependents land too")
     parser.add_argument("--scan", action="store_true",
-                        help="PRE-BUILD DISCOVERY ONLY (no build): report each workbook's datasource "
-                             "binding (embedded/published) and flag any PUBLISHED datasource not yet "
-                             "in the input folder, so it can be fetched FIRST. Writes "
-                             "<output>/scan.json. Exits non-zero when a published datasource is "
-                             "missing (do not build until this exits 0).")
+                        help="PRE-BUILD DISCOVERY ONLY (no build): check that Tableau exports are "
+                             "readable and that each published datasource identifies one export. "
+                             "Writes <output>/scan.json and exits non-zero on blockers.")
     parser.add_argument("--force", "--overwrite", action="store_true", dest="force",
                         help="build even if <output> already holds a prior report.json (overwrite "
                              "in place); the default is to STOP so a new run never silently mixes "
@@ -9906,22 +9952,23 @@ def main(argv=None):
         with open(scan_path, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=2)
         for wb in manifest["workbooks"]:
-            if wb["kind"] == "published":
-                state = "present" if wb["datasource_present"] else "MISSING"
-                print(f"  {wb['name']}: published datasource "
-                      f"{wb['published_ds_name']!r} [{state}]")
-            else:
-                print(f"  {wb['name']}: {wb['kind'] or 'no datasource detected'}")
+            print(f"  {wb['name']}: {wb['kind'] or 'no datasource detected'}")
+            for dependency in wb["published_dependencies"]:
+                print(f"    published datasource {dependency['name']!r} [{dependency['status']}]")
+        for issue in manifest["issues"]:
+            subject = f"{issue['source_id']}: " if issue.get("source_id") else ""
+            print(f"[STOP] {subject}{issue['message']}")
         missing = manifest["missing_published_datasources"]
         if missing:
             print(f"[ACTION] Fetch these published datasource(s) into "
                   f"{os.path.abspath(args.input)} BEFORE building, then re-scan: {missing}")
             print('  e.g. python fetch_tds.py --datasource-name "<name>" '
                   "--include-extract --out <input folder>")
-        else:
-            print("[OK] All workbook datasources are in scope -- safe to build (STEP 2).")
+        if manifest["status"] == "ready":
+            print("[OK] Exports are readable and all published datasource names resolve uniquely. "
+                  "Ready for the build (STEP 2).")
         print(f"Scan manifest written to: {os.path.abspath(scan_path)}")
-        return 1 if missing else 0
+        return 0 if manifest["status"] == "ready" else 1
 
     # Fail-loud stale-output guard: refuse a FRESH build into an -o that already holds a prior
     # report.json, so a new migration never silently mixes with a previous run's outputs (the

@@ -2389,6 +2389,60 @@ def test_scan_estate_embedded_workbook_reports_nothing_missing():
     manifest = me.scan_estate(src)
     assert manifest["missing_published_datasources"] == []
     assert manifest["workbooks"][0]["kind"] == "embedded"
+    assert manifest["status"] == "ready"
+
+
+def test_scan_checks_secondary_published_dependencies_and_recognizes_export_aliases(tmp_path):
+    root = me.ET.fromstring(SUPERSTORE_DASHBOARD_TWB)
+    published = me.ET.fromstring(PUBLISHED_DS_WORKBOOK_TWB).find("datasources/datasource")
+    root.find("datasources").append(published)
+    (tmp_path / "Mixed.twb").write_bytes(me.ET.tostring(root, encoding="utf-8"))
+    source = LocalFilesSource(str(tmp_path))
+
+    missing = me.scan_estate(source)
+    [wb] = missing["workbooks"]
+    assert wb["kind"] == "embedded" and wb["published_ds_name"] is None
+    assert wb["published_dependencies"] == [
+        {"name": "Superstore (Published)", "status": "missing", "candidates": []}]
+    assert missing["status"] == "blocked"
+    assert missing["missing_published_datasources"] == ["Superstore (Published)"]
+
+    xml = LIVE_TDS.replace("formatted-name='Orders DS'", "caption='Superstore (Published)'")
+    ds = tmp_path / "Downloaded Content.tdsx"
+    ds.write_bytes(_packaged_zip_bytes("Sales.tds", xml))
+    scan = me.scan_estate(source)
+    assert scan["status"] == "ready" and not scan["issues"]
+    assert scan["missing_published_datasources"] == []
+    assert scan["workbooks"][0]["published_dependencies"] == [{
+        "name": "Superstore (Published)", "status": "present",
+        "candidates": [{"name": "Downloaded Content", "source_id": str(ds), "readable": True}],
+    }]
+
+
+@pytest.mark.parametrize(("filename", "content", "code"), [
+    (None, None, "empty_input"),
+    ("Damaged.twb", "<workbook", "unreadable_workbook"),
+    ("Not a workbook.twb", "<datasource/>", "unreadable_workbook"),
+    ("No source.twb", "<workbook/>", "no_workbook_datasource"),
+    ("Damaged.tdsx", "not a Tableau export", "unreadable_datasource"),
+])
+def test_scan_cli_exits_nonzero_for_unusable_inputs(tmp_path, capsys, filename, content, code):
+    inputs = tmp_path / "in"
+    inputs.mkdir()
+    if filename:
+        (inputs / filename).write_text(content, encoding="utf-8")
+    out = tmp_path / "out"
+    assert me.main(["-i", str(inputs), "-o", str(out), "--scan"]) == 1
+    manifest = json.loads((out / "scan.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "blocked"
+    [issue] = manifest["issues"]
+    assert issue["code"] == code
+    stdout = capsys.readouterr().out
+    assert "[STOP]" in stdout and "[OK]" not in stdout
+    if filename:
+        assert issue["source_id"] == str(inputs / filename)
+        assert filename in stdout
+    assert not (out / "report.json").exists()
 
 
 def test_scan_cli_writes_manifest_and_gates_on_missing(tmp_path):
@@ -3684,8 +3738,11 @@ def test_cli_scan_not_blocked_by_existing_report(fixtures_dir, tmp_path, capsys)
     out = str(tmp_path / "b")
     assert me.main(["-i", fixtures_dir, "-o", out]) == 0
     capsys.readouterr()
-    rc = me.main(["-i", fixtures_dir, "-o", out, "--scan"])
-    assert rc == 0  # fixtures have no missing published datasource
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "Embedded.twb").write_text(SUPERSTORE_DASHBOARD_TWB, encoding="utf-8")
+    rc = me.main(["-i", str(inputs), "-o", out, "--scan"])
+    assert rc == 0
     assert "[STOP]" not in capsys.readouterr().out
     assert os.path.isfile(os.path.join(out, "scan.json"))
 
@@ -5158,29 +5215,41 @@ def test_catalog_aliases_degrade_to_the_file_name_when_the_tds_will_not_parse():
 def test_a_name_two_datasources_both_answer_to_is_withheld_not_resolved():
     # Binding to whichever migrated LAST would attach a model with the wrong schema, and it would
     # render perfectly -- so an ambiguous alias identifies neither and keeps the honest skip.
-    catalog = {}
-
-    def _record(name, text):
-        entry = {"name": name, "text": text, "safe_base": name,
-                 "flatfile_path": None, "table_csv_paths": None}
-        for alias in me._datasource_catalog_aliases(name, text):
-            key = me._norm_ds(alias)
-            if not key:
-                continue
-            if key in catalog and catalog[key].get("name") != name:
-                catalog[key] = me._AMBIGUOUS_CATALOG_ENTRY
-            elif key not in catalog or catalog[key] is me._AMBIGUOUS_CATALOG_ENTRY:
-                catalog[key] = entry
-        catalog[me._norm_ds(name)] = entry
-
+    claims = {}
     shared = _PUB_TDS.replace("federated.mer1", "federated.other")
-    _record("SalesA", _PUB_TDS)
-    _record("SalesB", shared)
+    me._record_datasource_claim(claims, {"name": "SalesA", "safe_base": "A"}, _PUB_TDS)
+    me._record_datasource_claim(claims, {"name": "SalesB", "safe_base": "B"}, shared)
+    catalog = me._resolved_datasource_catalog(claims)
     # both claim the same DISPLAY name -> that key is ambiguous
     assert catalog[me._norm_ds("Meridian Sales (Live Snowflake)")].get("__ambiguous__") is True
     # ...but each file's OWN name still resolves to itself
     assert catalog[me._norm_ds("SalesA")]["name"] == "SalesA"
     assert catalog[me._norm_ds("SalesB")]["name"] == "SalesB"
+
+
+@pytest.mark.parametrize("second_export", [LIVE_TDS, MALFORMED_TDS])
+def test_same_named_exports_cannot_make_a_workbook_bind_to_the_wrong_model(tmp_path, second_export):
+    inputs = tmp_path / "in"
+    paths = [inputs / project / "Superstore (Published).tds" for project in ("A", "B")]
+    for path, content in zip(paths, (LIVE_TDS, second_export)):
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf-8")
+    (inputs / "Consumer.twb").write_text(PUBLISHED_DS_WORKBOOK_TWB, encoding="utf-8")
+    source = LocalFilesSource(str(inputs))
+    scan = me.scan_estate(source)
+    [wb] = scan["workbooks"]
+    [dependency] = wb["published_dependencies"]
+    assert scan["status"] == "blocked"
+    assert not wb["datasource_present"] and dependency["status"] == "ambiguous"
+    assert [c["source_id"] for c in dependency["candidates"]] == list(map(str, paths))
+    assert scan["missing_published_datasources"] == []
+
+    # Calling the build API directly (without scan) must not resurrect last-writer-wins.
+    report = migrate_estate(source, str(tmp_path / "out"))
+    [rebuilt] = report["workbooks"]
+    assert report["summary"]["datasources_migrated"] >= 1
+    assert rebuilt["pbip_status"] != "built"
+    assert any("multiple datasource exports match" in w for w in rebuilt["pbip_warnings"])
 
 
 def test_rebuild_from_published_match_treats_an_ambiguous_alias_as_a_miss():
