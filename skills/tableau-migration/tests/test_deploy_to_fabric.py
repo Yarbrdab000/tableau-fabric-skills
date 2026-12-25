@@ -48,7 +48,9 @@ def test_read_model_folder_empty_raises(tmp_path):
 def test_deploy_pbip_preserves_legacy_name_and_uses_mapped_display_name(
         tmp_path, monkeypatch, mapped, override, expected):
     model = tmp_path / "FolderStem.SemanticModel"
-    model.mkdir()
+    (model / "definition").mkdir(parents=True)
+    (model / "definition" / "model.tmdl").write_text("model Demo", encoding="utf-8")
+    (model / "definition.pbism").write_text('{"version":"4.0"}', encoding="utf-8")
     (model / ".platform").write_text(json.dumps({
         "metadata": {"displayName": "Original Display Name"}}), encoding="utf-8")
     if mapped:
@@ -60,12 +62,14 @@ def test_deploy_pbip_preserves_legacy_name_and_uses_mapped_display_name(
     (report / "definition.pbir").write_text(json.dumps({
         "datasetReference": {"byPath": {"path": "../FolderStem.SemanticModel"}}}),
         encoding="utf-8")
+    (report / "report.json").write_text("{}", encoding="utf-8")
     item_id = "00000000-0000-0000-0000-000000000001"
 
     def model_deploy(parts, *, model_name, **kwargs):
         payload = D.build_create_payload(model_name, parts)
         assert payload["displayName"] == expected
-        assert {p["path"] for p in payload["definition"]["parts"]} == {".platform"}
+        assert {p["path"] for p in payload["definition"]["parts"]} == {
+            ".platform", "definition.pbism", "definition/model.tmdl"}
         return {"item_id": item_id}
 
     def report_deploy(parts, *, report_name, **kwargs):

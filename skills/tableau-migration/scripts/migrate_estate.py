@@ -59,6 +59,7 @@ try:  # works whether imported as a package or run with scripts/ on sys.path
                                  materialize_bundled_flatfile_data, write_model_folder,
                                  write_local_pbip, migrate_datasource, list_workbook_datasources,
                                  _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
+    from .deploy_to_fabric import verify_pbip
     from .parameters import parse_parameters
     from .workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from .workbook_calc_usage import (
@@ -77,6 +78,7 @@ except ImportError:
                                 materialize_bundled_flatfile_data, write_model_folder,
                                 write_local_pbip, migrate_datasource, list_workbook_datasources,
                                 _extract_is_only_data, _win_long_path, PLATFORM_NAME_MARKER)
+    from deploy_to_fabric import verify_pbip
     from parameters import parse_parameters
     from workbook_table_calcs import extract_table_calc_usages, load_workbook_xml
     from workbook_calc_usage import (
@@ -8457,7 +8459,6 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
         "summary": summary,
         "datasources": ds_details,
         "workbooks": wb_details,
-        "definition_of_done": _definition_of_done(wb_details, pbip_dir is not None),
         "pending_gates": _pending_gates(summary),
         "fallbacks": fallbacks,
     }
@@ -8479,6 +8480,7 @@ def migrate_estate(source, output_dir, *, viz_stage=None, pbip=True, rebind_plan
     # here where output_dir is in scope, so the report/summary/stdout can hand the user a REAL path
     # instead of the run-relative pbip/<Name>/<Name>.pbip stored per detail.
     report["openable_outputs"] = _openable_outputs(report, output_dir)
+    report["definition_of_done"] = _definition_of_done(wb_details, pbip_dir is not None)
     # Input identity manifest (additive): proves which local bytes were consumed and surfaces any
     # cross-directory filename collision (a not-clean input folder). Set BEFORE the summary render so
     # its collision banner can fire; written as its own artifact so existing outputs are untouched.
@@ -8956,11 +8958,16 @@ def _definition_of_done(wb_details, pbip_enabled):
     """
     workbooks = []
     for w in wb_details:
-        bound = (w.get("pbip_status") == "built") or any(
-            (e or {}).get("pbip_status") == "built" for e in (w.get("datasource_pbips") or []))
+        outputs = [w, *(e for e in (w.get("datasource_pbips") or []) if e)]
+        link_failure = next((e["pbip_verification_issues"][0]
+                             for e in outputs if e.get("pbip_verification_issues")), None)
+        bound = any(e.get("pbip_status") == "built" and not e.get("pbip_verification_issues")
+                    for e in outputs)
         if not pbip_enabled:
             status = "skipped"
             reason = "openable .pbip projects disabled (--no-pbip)"
+        elif link_failure:
+            status, reason = "failed", f"PBIP bundle verification failed: {link_failure}"
         elif bound:
             openability_fail = _dod_openability_failure(w)
             if openability_fail:
@@ -9191,52 +9198,44 @@ def _pending_gates_banner(gates):
 
 
 def _openable_outputs(report, output_dir):
-    """Absolute, copy-pasteable paths to every openable ``.pbip`` the run produced (plus its project
-    folder and sibling ``.Report`` / ``.SemanticModel``), so the caller can hand the user a REAL path
-    instead of a bare filename or a ``pbip/<Name>/<Name>.pbip`` template. Additive: ``[]`` when no
-    ``.pbip`` was built (e.g. ``--no-pbip``), so a suppressed-pbip run's report/summary head stays
-    byte-identical. Never raises -- a path that can't be resolved or is absent on disk is skipped.
-
-    ``report`` stores each ``pbip_folder`` as a run-relative path (``pbip/<Name>/<Name>.pbip``);
-    joining it onto ``os.path.abspath(output_dir)`` yields the absolute path the user opens. Covers
-    datasource projects, workbook projects, and the per-datasource projects nested under a
-    multi-datasource workbook.
-    """
+    """List project paths whose on-disk links resolve, and record any failed handoff."""
     base_abs = os.path.abspath(output_dir)
     out, seen = [], set()
 
-    def _add(name, kind, rel):
+    def _add(detail, name, kind):
+        rel = detail.get("pbip_folder")
         if not rel:
             return
         pbip_abs = os.path.normpath(os.path.join(base_abs, rel))
-        if pbip_abs in seen or not os.path.exists(pbip_abs):
+        if pbip_abs in seen:
+            return
+        check = verify_pbip(pbip_abs)
+        if not check["ok"]:
+            detail["pbip_verification_issues"] = check["issues"]
+            report.setdefault("pbip_verification_failures", []).append({
+                "name": name, "kind": kind, "pbip": pbip_abs, "issues": check["issues"],
+            })
             return
         seen.add(pbip_abs)
-        proj = os.path.dirname(pbip_abs)
-        entry = {"name": name or "(unnamed)", "kind": kind,
-                 "pbip": pbip_abs, "project_folder": proj}
-        try:
-            for sub in sorted(os.listdir(proj)):
-                full = os.path.join(proj, sub)
-                if not os.path.isdir(full):
-                    continue
-                if sub.endswith(".Report") and "report_folder" not in entry:
-                    entry["report_folder"] = full
-                elif sub.endswith(".SemanticModel") and "model_folder" not in entry:
-                    entry["model_folder"] = full
-        except OSError:
-            pass
-        out.append(entry)
+        out.append({"name": name or "(unnamed)", "kind": kind,
+                    "pbip": pbip_abs, "project_folder": os.path.dirname(pbip_abs),
+                    "report_folder": check["report"]["path"],
+                    "model_folder": check["semantic_model"]["path"]})
 
     for w in report.get("workbooks") or []:
-        _add(w.get("name"), "workbook", w.get("pbip_folder"))
+        _add(w, w.get("name"), "workbook")
         for e in w.get("datasource_pbips") or []:
             base = w.get("name")
             label = f"{base} / {e.get('datasource')}" if base else e.get("datasource")
-            _add(label, "workbook", e.get("pbip_folder"))
+            _add(e, label, "workbook")
     for d in report.get("datasources") or []:
-        _add(d.get("name"), "datasource", d.get("pbip_folder"))
+        _add(d, d.get("name"), "datasource")
     return out
+
+
+def _pbip_verification_messages(report):
+    return [f"{entry['pbip']}: {issue}"
+            for entry in report.get("pbip_verification_failures", []) for issue in entry["issues"]]
 
 
 def _desktop_path_notices(report):
@@ -9322,6 +9321,7 @@ def _render_summary_md(report):
     """Render the human-readable ``summary.md`` from the report dict."""
     s = report["summary"]
     path_notices = _desktop_path_notices(report)
+    link_errors = _pbip_verification_messages(report)
     lines = [
         "# Tableau -> Fabric Estate Migration Report",
         "",
@@ -9333,6 +9333,8 @@ def _render_summary_md(report):
         *_environment_banner(report.get("environment")),
         *_pending_gates_banner(report.get("pending_gates")),
         *_input_collision_banner(report),
+        *(["## PBIP verification failures", "", *(f"- {error}" for error in link_errors), ""]
+          if link_errors else []),
         *_openable_outputs_md(report.get("openable_outputs"), path_notices),
         "## Summary",
         "",
@@ -10030,6 +10032,8 @@ def main(argv=None):
             print(f"  {o['name']} ({o['kind']}): {o['pbip']}")
     for name, notice in path_notices:
         print(f"[WARN] {name}: {notice['message']}")
+    for error in _pbip_verification_messages(report):
+        print(f"[FAIL] PBIP not listed as openable: {error}")
     if s.get("needs_review_total"):
         print(f"Next step: RUN the second-compiler pass automatically (no separate GO prompt) -- "
               f"{s['needs_review_total']} calculation(s) stubbed -> read repair-queue.json, author "

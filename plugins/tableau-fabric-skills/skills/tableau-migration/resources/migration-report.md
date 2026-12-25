@@ -16,6 +16,9 @@ what was approximated, and what they must finish. Emit this in the orchestrator'
 - Datasource name, target Fabric workspace + semantic model name.
 - Storage mode chosen and the one-line `decision["rationale"]`.
 - Counts: tables, columns, relationships, measures (translated vs stubbed), measures verified.
+- `openable_outputs` lists bundles whose `.pbip` pointer and `.pbir` model link resolve on disk.
+  `pbip_verification_failures` identifies bundles withheld from handoff and why, when present.
+  This offline check does not attest Desktop rendering or data availability.
 
 ### 2. Model
 

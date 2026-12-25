@@ -174,8 +174,8 @@ rebind the report `byConnection` to it → create/update the report.
 ```python
 from deploy_to_fabric import acquire_token, deploy_pbip, discover_pbip, rebind_report_byConnection
 
-fabric = acquire_token("https://api.fabric.microsoft.com", use_az=True)
 model_dir, report_dir = discover_pbip(r"out\pbip\Superstore")   # dir or its .pbip file
+fabric = acquire_token("https://api.fabric.microsoft.com", use_az=True)
 summary = deploy_pbip(model_dir, report_dir, workspace="<ws name or GUID>", token=fabric)
 # -> {"model": {..., "item_id": <id>}, "report": {..., "item_id": <id>} | {"status": "skipped", ...}}
 ```
@@ -200,6 +200,10 @@ py scripts\deploy_to_fabric.py --report-dir out\reports\Superstore.Report \
 ```
 
 Both support `--dry-run`. Refresh / gateway bind stay **model-only** (a report has no credentials).
+`--pbip` follows the exact project's report and local model links; it does not choose whichever
+folder happens to be nearby. If a folder contains multiple `.pbip` pointers, pass the one to
+deploy. A missing or mismatched local definition stops a paired upload before Fabric is called.
+Use `--report-dir` with a specific existing model ID to intentionally rebind a report instead.
 
 > **Credential boundary (do not cross):** never write a source password into the model, M, the
 > report, or any file, and never bind it via API on the user's behalf — credentials live on a Fabric

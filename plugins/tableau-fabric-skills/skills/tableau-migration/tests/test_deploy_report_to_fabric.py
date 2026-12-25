@@ -117,13 +117,13 @@ def test_discover_pbip_finds_one_model_and_report(tmp_path):
     bundle = tmp_path / "DemoBundle"
     _write_model_folder(bundle / "DemoModel.SemanticModel")
     _write_report_folder(bundle / "DemoReport.Report")
-    (bundle / "DemoModel.pbip").write_text("{}", encoding="utf-8")
+    (bundle / "DemoModel.pbip").write_text(_VALID_POINTER, encoding="utf-8")
 
     model_dir, report_dir = D.discover_pbip(str(bundle))
     assert model_dir.endswith("DemoModel.SemanticModel")
     assert report_dir.endswith("DemoReport.Report")
 
-    # a .pbip pointer file resolves to its parent bundle
+    # Explicit selection follows the same pointer and model reference.
     m2, r2 = D.discover_pbip(str(bundle / "DemoModel.pbip"))
     assert (m2, r2) == (model_dir, report_dir)
 
@@ -176,6 +176,58 @@ def test_verify_pbip_ok_on_valid_bundle(tmp_path):
     assert v["report"]["has_definition_pbir"] is True
     # resolving via the bundle DIRECTORY is equivalent
     assert D.verify_pbip(str(bundle))["ok"] is True
+
+
+def test_pbip_resolution_follows_both_links_when_extra_folders_exist(tmp_path):
+    pbip = _write_valid_bundle(tmp_path)
+    _write_model_folder(tmp_path / "A-stale.SemanticModel")
+    _write_report_folder(tmp_path / "A-stale.Report")
+    model, report = D.discover_pbip(str(pbip))
+    assert model == str(tmp_path / "DemoModel.SemanticModel")
+    assert report == str(tmp_path / "DemoReport.Report")
+    verdict = D.verify_pbip(tmp_path)
+    assert verdict["ok"] and verdict["report"]["path"] == report
+    assert verdict["semantic_model"]["path"] == model
+
+    (tmp_path / "Other.pbip").write_text(_VALID_POINTER, encoding="utf-8")
+    assert not D.verify_pbip(tmp_path)["ok"]
+    with pytest.raises(RuntimeError, match="exact .pbip file"):
+        D.discover_pbip(tmp_path)
+    assert D.discover_pbip(pbip) == (model, report)
+
+
+@pytest.mark.parametrize("doc", [
+    ["not a pointer object"],
+    {"$schema": None, "artifacts": [{"report": {"path": "DemoReport.Report"}}]},
+    {"$schema": "pbipProperties", "artifacts": None},
+    {"$schema": "pbipProperties", "artifacts": [{"report": {"path": 42}}]},
+])
+def test_malformed_pointer_json_is_a_verdict_not_a_traceback(tmp_path, doc):
+    pbip = _write_valid_bundle(tmp_path)
+    pbip.write_text(json.dumps(doc), encoding="utf-8")
+    verdict = D.verify_pbip(pbip)
+    assert not verdict["ok"] and verdict["pointer"]["kind"] == "json"
+    assert verdict["issues"]
+
+
+def test_broken_pbir_link_is_rejected_even_with_a_healthy_sibling(tmp_path, monkeypatch, capsys):
+    pointer = _write_valid_bundle(tmp_path)
+    definition = tmp_path / "DemoReport.Report" / "definition.pbir"
+    definition.write_text(_PBIR_BYPATH.replace("DemoModel", "Missing"), encoding="utf-8")
+    verdict = D.verify_pbip(pointer)
+    assert not verdict["ok"]
+    assert "definition.pbir" in verdict["issues"][0] and "Missing.SemanticModel" in verdict["issues"][0]
+    with pytest.raises(FileNotFoundError, match="Missing.SemanticModel"):
+        D.discover_pbip(pointer)
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("A bad local project must not request credentials or call Fabric")
+
+    monkeypatch.setattr(D, "acquire_token", unexpected_network)
+    monkeypatch.setattr(D, "_http", unexpected_network)
+    for options in ([], ["--dry-run"]):
+        assert D.main(["--pbip", str(pointer), "--workspace", "Test", *options]) == 1
+        assert "Missing.SemanticModel" in capsys.readouterr().err
 
 
 def test_verify_pbip_flags_zip_clobbered_pointer(tmp_path):
@@ -356,26 +408,27 @@ def test_deploy_pbip_deploys_model_then_rebound_report(tmp_path, monkeypatch, ma
         "byConnection": {"connectionString": f"semanticmodelid={_MODEL_ID}"}}
 
 
-def test_deploy_pbip_skips_report_when_no_pbir(tmp_path, monkeypatch):
+def test_deploy_pbip_rejects_missing_report_definition_before_model_deploy(tmp_path, monkeypatch):
     bundle = tmp_path / "DemoBundle"
-    _write_model_folder(bundle / "DemoModel.SemanticModel")
-    # a report folder with NO definition.pbir -> rebind fails closed -> report skipped
+    model = bundle / "DemoModel.SemanticModel"
+    _write_model_folder(model)
     rep = bundle / "DemoReport.Report"
     rep.mkdir(parents=True)
     (rep / ".platform").write_text('{"metadata": {"type": "Report"}}', encoding="utf-8")
 
     def fake_http(method, url, token, body=None, extra_headers=None, timeout=120):
-        if method == "GET" and url.endswith("/semanticModels"):
-            return 200, {}, {"value": []}
-        if method == "POST" and url.endswith("/semanticModels"):
-            return 201, {}, {"id": _MODEL_ID}
-        raise AssertionError(f"unexpected {method} {url}")  # no /reports call expected
+        pytest.fail(f"Invalid report should stop before any HTTP call: {method} {url}")
 
     monkeypatch.setattr(D, "_http", fake_http)
-    model_dir, report_dir = D.discover_pbip(str(bundle))
+    with pytest.raises(FileNotFoundError, match="definition.pbir"):
+        D.deploy_pbip(str(model), str(rep), workspace=_WS_GUID, token="tok")
 
-    result = D.deploy_pbip(model_dir, report_dir, workspace=_WS_GUID, token="tok")
 
-    assert result["model"]["item_id"] == _MODEL_ID
-    assert result["report"]["status"] == "skipped"
-    assert "definition.pbir" in result["report"]["reason"]
+def test_deploy_pbip_does_not_replace_the_reports_model_with_an_unrelated_folder(tmp_path, monkeypatch):
+    _write_valid_bundle(tmp_path)
+    other = tmp_path / "Other.SemanticModel"
+    _write_model_folder(other)
+    monkeypatch.setattr(D, "deploy_model", lambda *a, **k: pytest.fail("unexpected model deployment"))
+    with pytest.raises(ValueError, match="not the supplied model"):
+        D.deploy_pbip(str(other), str(tmp_path / "DemoReport.Report"),
+                      workspace=_WS_GUID, token="tok")

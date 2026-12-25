@@ -811,10 +811,9 @@ def test_openable_outputs_helper_covers_all_project_kinds(tmp_path):
 
     def _mkpbip(rel):
         p = tmp_path / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text('{"version":"1.0"}', encoding="utf-8")
-        (p.parent / (p.stem + ".Report")).mkdir(exist_ok=True)
-        (p.parent / (p.stem + ".SemanticModel")).mkdir(exist_ok=True)
+        me.write_local_pbip({"definition.pbism": '{"version":"4.0"}',
+                             "definition/model.tmdl": "model Demo"},
+                            str(p.parent), model_name=p.stem)
 
     _mkpbip("pbip/DS/DS.pbip")
     _mkpbip("pbip/WB/WB.pbip")
@@ -843,9 +842,41 @@ def test_openable_outputs_helper_covers_all_project_kinds(tmp_path):
         assert o["model_folder"].endswith(".SemanticModel")
     assert by_name["DS"]["kind"] == "datasource"
     assert by_name["WB2 / Primary"]["kind"] == "workbook"
+    [missing] = report["pbip_verification_failures"]
+    assert missing["name"] == "WB2 / Missing"
+    assert missing["issues"] and "not found" in missing["issues"][0]
     # nothing built -> empty, so a --no-pbip run stays additive-free
     assert me._openable_outputs({"datasources": [], "workbooks": []}, out) == []
     assert me._openable_outputs_md([]) == []
+
+
+def test_estate_withholds_a_broken_project_even_though_the_linked_files_were_written(tmp_path, monkeypatch):
+    write = me.write_local_pbip
+    broken_path = "Old Model.SemanticModel"
+
+    def write_with_stale_link(parts, dest_dir, **kwargs):
+        pointer = write(parts, dest_dir, **kwargs)
+        report_name = kwargs.get("report_name") or kwargs["model_name"]
+        pbir = os.path.join(dest_dir, report_name + ".Report", "definition.pbir")
+        with open(pbir, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        doc["datasetReference"]["byPath"]["path"] = "../" + broken_path
+        with open(pbir, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        return pointer
+
+    monkeypatch.setattr(me, "write_local_pbip", write_with_stale_link)
+    report = migrate_estate(InMemoryTableauSource(workbooks={"Sales": SUPERSTORE_DASHBOARD_TWB}),
+                            str(tmp_path))
+    [wb] = report["workbooks"]
+    assert (tmp_path / wb["pbip_folder"]).is_file()
+    assert list((tmp_path / wb["pbip_folder"]).parent.glob("*.SemanticModel"))
+    assert report["openable_outputs"] == []
+    assert report["definition_of_done"]["status"] == "failed"
+    assert report["definition_of_done"]["reports_bound"] == 0
+    [failure] = report["pbip_verification_failures"]
+    assert broken_path in failure["issues"][0]
+    assert broken_path in (tmp_path / "summary.md").read_text(encoding="utf-8")
 
 
 def test_migrate_estate_no_pbip_suppresses_pbip_tree(fixtures_dir, tmp_path):
@@ -2124,13 +2155,14 @@ def test_pbip_long_path_downgraded_to_warning_still_builds(tmp_path, monkeypatch
     # 1b era: a projected path at/over MAX_PATH no longer FAILS the build -- the writer lifts the limit
     # via ``\\?\`` long-path writes, so the .pbip still builds and only a NON-FATAL warning is recorded
     # (recommending a shorter root so the LOCAL .pbip opens in Power BI Desktop). MAX_PATH is lowered so
-    # any real tmp path trips the guard; the writer is stubbed to a no-op success so no deep tree is cut.
+    # any real tmp path trips the guard; write a real project so the handoff checker sees its links.
     monkeypatch.setattr(me, "MAX_PATH", 50)
     hit = {}
+    write = me.write_local_pbip
 
     def _ok(*a, **k):
         hit["called"] = True
-        return "stub.pbip"
+        return write(*a, **k)
 
     monkeypatch.setattr(me, "write_local_pbip", _ok)
 

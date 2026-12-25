@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.455.0` -> `2.456.0`): Verify Power BI project links before handoff and deploy.**
+  Follow the `.pbip` report pointer and the report's local model link instead of selecting nearby
+  folders. Withhold broken projects from the handoff, report their exact failure, and refuse a
+  mismatched model/report upload before contacting Fabric. Offline verification does not imply
+  that Power BI rendered or refreshed the report.
+
 - **`tableau-migration` (skill `2.454.0` -> `2.455.0`): Make published-datasource intake fail closed.**
   Scan every published dependency, including secondary sources in mixed workbooks, and resolve
   renamed exports using the same Tableau aliases as the build. Empty, unreadable, missing, and

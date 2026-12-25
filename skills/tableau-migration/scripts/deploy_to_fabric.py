@@ -50,6 +50,7 @@ Usage
 import argparse
 import base64
 import json
+import ntpath
 import os
 import re
 import subprocess
@@ -212,10 +213,8 @@ def rebind_report_byConnection(parts, semantic_model_id):
     if not model_id:
         return None
     try:
-        doc = json.loads(parts["definition.pbir"])
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(doc, dict):
+        doc = _pbir_object(parts["definition.pbir"])
+    except ValueError:
         return None
     doc["datasetReference"] = {
         "byConnection": {"connectionString": f"semanticmodelid={model_id}"}
@@ -668,8 +667,8 @@ def _discover_single(dir_path, suffix):
     Raises ``FileNotFoundError`` when none match and ``RuntimeError`` when more than one does.
     """
     want = suffix.lower()
-    matches = [os.path.join(dir_path, name) for name in sorted(os.listdir(dir_path))
-               if name.lower().endswith(want) and os.path.isdir(os.path.join(dir_path, name))]
+    matches = [os.path.join(dir_path, name) for name in sorted(os.listdir(_win_long_path(dir_path)))
+               if name.lower().endswith(want) and os.path.isdir(_win_long_path(os.path.join(dir_path, name)))]
     if not matches:
         raise FileNotFoundError(f"no {suffix} folder found in {dir_path!r}")
     if len(matches) > 1:
@@ -679,19 +678,8 @@ def _discover_single(dir_path, suffix):
 
 
 def discover_pbip(path):
-    """Resolve a produced PBIP bundle to its ``(model_dir, report_dir)`` folders.
-
-    ``path`` may be the bundle DIRECTORY -- the shape ``write_local_pbip`` and ``migrate_estate``
-    emit (``<dir>/{<Model>.SemanticModel, <Report>.Report, <Proj>.pbip}``) -- or the ``.pbip`` pointer
-    file itself (its parent directory is used). Requires exactly one ``.SemanticModel`` and one
-    ``.Report`` folder; raises otherwise so the caller never guesses.
-    """
-    base = path
-    if os.path.isfile(path) and path.lower().endswith(".pbip"):
-        base = os.path.dirname(os.path.abspath(path))
-    if not os.path.isdir(base):
-        raise FileNotFoundError(f"PBIP bundle not found: {path!r}")
-    return _discover_single(base, ".SemanticModel"), _discover_single(base, ".Report")
+    """Resolve a bundle's actual report and local model links, or raise without guessing."""
+    return _resolve_pbip(os.fspath(path), {}, require_pointer=False)
 
 
 # -- Read-only .pbip health check (anti-hallucination ground truth) ----------------------------
@@ -708,16 +696,16 @@ _ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")  # local file / empt
 
 
 def _pbip_pointers_in(base):
-    return [os.path.join(base, n) for n in sorted(os.listdir(base))
-            if n.lower().endswith(".pbip") and os.path.isfile(os.path.join(base, n))]
+    return [os.path.join(base, n) for n in sorted(os.listdir(_win_long_path(base)))
+            if n.lower().endswith(".pbip") and os.path.isfile(_win_long_path(os.path.join(base, n)))]
 
 
 def _classify_pointer(pointer_path):
     """Classify a ``.pbip`` pointer file's on-disk bytes: ``json`` (correct), ``binary-zip``
     (clobbered by zipping), or ``non-json`` (some other non-JSON payload)."""
-    size = os.path.getsize(pointer_path)
-    with open(pointer_path, "rb") as fh:
+    with open(_win_long_path(pointer_path), "rb") as fh:
         raw = fh.read()
+    size = len(raw)
     head = raw[:4]
     if any(raw.startswith(m) for m in _ZIP_MAGICS):
         hexhead = " ".join("%02X" % b for b in head)
@@ -728,7 +716,7 @@ def _classify_pointer(pointer_path):
                           % hexhead)}
     try:
         doc = json.loads(raw.decode("utf-8-sig"))
-    except Exception as exc:  # noqa: BLE001 - any decode/parse failure is a verdict, not a raise
+    except ValueError as exc:
         hexhead = " ".join("%02X" % b for b in head)
         return {"kind": "non-json", "bytes": size, "header_hex": hexhead, "doc": None,
                 "issue": ("the .pbip is not valid JSON (%s; header %s) -- a .pbip must be a small "
@@ -737,89 +725,130 @@ def _classify_pointer(pointer_path):
     return {"kind": "json", "bytes": size, "header_hex": None, "doc": doc, "issue": None}
 
 
-def verify_pbip(path):
-    """Read-only health check of a produced PBIP bundle -- returns a verdict dict, never raises.
+def _pbir_object(part):
+    try:
+        doc = json.loads(part.lstrip("\ufeff") if isinstance(part, str) else part)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"definition.pbir is not readable JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("definition.pbir must contain a JSON object")
+    return doc
 
-    ``path`` may be a ``.pbip`` pointer file OR its bundle directory. The verdict proves, without
-    guessing, that (1) the ``.pbip`` is a small JSON *pointer* and not a ZIP, and (2) the sibling
-    ``<Name>.SemanticModel`` / ``<Name>.Report`` folders it points at are intact. ``ok`` is ``True``
-    only when every checked component is healthy; ``issues`` explains any fault in agent-actionable
-    terms. This exists so an agent CHECKS instead of hallucinating a defect in correct output.
-    """
-    verdict = {"path": path, "ok": False, "pointer": None, "semantic_model": None,
-               "report": None, "issues": []}
-    base = path
-    if os.path.isfile(path) and path.lower().endswith(".pbip"):
-        base = os.path.dirname(os.path.abspath(path))
-    if not os.path.isdir(base):
-        verdict["issues"].append(f"PBIP bundle not found: {path!r}")
-        return verdict
+
+def _relative_link(parent, path, label):
+    if (not isinstance(path, str) or not path.strip() or "\0" in path
+            or ntpath.isabs(path) or ntpath.splitdrive(path)[0]):
+        raise ValueError(f"{label} must specify a nonempty relative path")
+    return os.path.abspath(os.path.join(parent, path.replace("\\", os.sep).replace("/", os.sep)))
+
+
+def _canonical_path(path):
+    return os.path.normcase(os.path.realpath(_win_long_path(path)))
+
+
+def _require_project_link(base, linked, suffix):
+    root = _canonical_path(base)
+    path = _canonical_path(linked)
+    try:
+        within = os.path.commonpath([root, path]) == root
+    except ValueError:
+        within = False
+    if not within or not linked.lower().endswith(suffix.lower()):
+        raise ValueError(f"Expected a {suffix} folder inside the PBIP bundle; found {linked!r}")
+
+
+def _report_model_link(report_dir, part):
+    ref = _pbir_object(part).get("datasetReference")
+    if not isinstance(ref, dict):
+        raise ValueError("definition.pbir has no datasetReference")
+    by_path = ref.get("byPath")
+    if not isinstance(by_path, dict) or ref.get("byConnection") is not None:
+        raise ValueError("definition.pbir must link a local model byPath for a self-contained PBIP")
+    return _relative_link(report_dir, by_path.get("path"), "definition.pbir datasetReference.byPath")
+
+
+def _model_bundle_details(model_dir):
+    definition = _win_long_path(os.path.join(model_dir, "definition"))
+    tables = os.path.join(definition, "tables")
+    return {"folder": os.path.basename(model_dir), "path": model_dir,
+            "has_model_tmdl": os.path.isfile(os.path.join(definition, "model.tmdl"))
+            or os.path.isfile(_win_long_path(os.path.join(model_dir, "definition.bim"))),
+            "has_database_tmdl": os.path.isfile(os.path.join(definition, "database.tmdl")),
+            "has_definition_pbism": os.path.isfile(_win_long_path(os.path.join(model_dir, "definition.pbism"))),
+            "tables": ([n[:-5] for n in sorted(os.listdir(tables)) if n.lower().endswith(".tmdl")]
+                       if os.path.isdir(tables) else [])}
+
+
+def _resolve_pbip(path, verdict, *, require_pointer):
+    path = os.path.abspath(path)
+    if path.lower().endswith(".pbip") and os.path.isfile(_win_long_path(path)):
+        base, pointers = os.path.dirname(path), [path]
+    elif os.path.isdir(_win_long_path(path)):
+        base, pointers = path, _pbip_pointers_in(path)
+    else:
+        raise FileNotFoundError(f"PBIP bundle not found: {path!r}")
     verdict["base"] = base
 
-    # 1. The pointer(s).
-    if os.path.isfile(path) and path.lower().endswith(".pbip"):
-        pointers = [os.path.abspath(path)]
+    if len(pointers) > 1:
+        raise RuntimeError(f"Multiple .pbip pointers in {base!r}; pass the exact .pbip file")
+    if pointers:
+        pointer = pointers[0]
+        ptr = _classify_pointer(pointer)
+        verdict["pointer"] = {"file": pointer, "kind": ptr["kind"], "bytes": ptr["bytes"],
+                              "header_hex": ptr["header_hex"]}
+        if ptr["issue"]:
+            raise ValueError(ptr["issue"])
+        doc = ptr["doc"]
+        if not isinstance(doc, dict):
+            raise ValueError("the .pbip pointer must contain a JSON object")
+        schema = doc.get("$schema")
+        if not isinstance(schema, str) or "pbipproperties" not in schema.lower():
+            raise ValueError("the .pbip JSON has an unexpected $schema (expected pbipProperties)")
+        artifacts = doc.get("artifacts")
+        reports = [a["report"] for a in artifacts if isinstance(a, dict) and "report" in a] \
+            if isinstance(artifacts, list) else []
+        if len(reports) != 1 or not isinstance(reports[0], dict):
+            raise ValueError("the .pbip JSON must name exactly one report artifact")
+        report_rel = reports[0].get("path")
+        report_dir = _relative_link(base, report_rel, "the .pbip report artifact")
+    elif require_pointer:
+        raise FileNotFoundError(f"no .pbip pointer file found in {base!r}")
     else:
-        pointers = _pbip_pointers_in(base)
-    if not pointers:
-        verdict["issues"].append(
-            f"no .pbip pointer file found in {base!r} -- expected a small <Name>.pbip JSON pointer")
-        return verdict
+        # An explicitly supplied definition-only directory is still deployable if the single
+        # report links to its local model. Never use this fallback to repair a bad pointer.
+        report_dir = _discover_single(base, ".Report")
+        report_rel = os.path.basename(report_dir)
 
-    ptr = _classify_pointer(pointers[0])
-    verdict["pointer"] = {"file": pointers[0], "kind": ptr["kind"], "bytes": ptr["bytes"],
-                          "header_hex": ptr["header_hex"]}
-    if ptr["issue"]:
-        verdict["issues"].append(ptr["issue"])
-        return verdict  # a clobbered pointer is the whole story; folders may still be intact but
-        #                 the project cannot open until the pointer is a JSON pointer again.
+    _require_project_link(base, report_dir, ".Report")
+    report_fs = _win_long_path(report_dir)
+    pbir = os.path.join(report_fs, "definition.pbir")
+    verdict["report"] = {"folder": report_rel, "path": report_dir,
+                         "exists": os.path.isdir(report_fs), "has_definition_pbir": os.path.isfile(pbir)}
+    if not verdict["report"]["has_definition_pbir"]:
+        raise FileNotFoundError(f"the report folder {report_rel!r} is missing or has no definition.pbir")
+    if not (os.path.isfile(os.path.join(report_fs, "definition", "report.json"))
+            or os.path.isfile(os.path.join(report_fs, "report.json"))):
+        raise FileNotFoundError(f"the linked report folder {report_rel!r} has no report.json")
+    with open(pbir, encoding="utf-8-sig") as fh:
+        model_dir = _report_model_link(report_dir, fh.read())
+    _require_project_link(base, model_dir, ".SemanticModel")
+    if not os.path.isdir(_win_long_path(model_dir)):
+        raise FileNotFoundError(f"definition.pbir links to a missing semantic-model folder: {model_dir!r}")
+    facts = verdict["semantic_model"] = _model_bundle_details(model_dir)
+    if not facts["has_model_tmdl"] or not facts["has_definition_pbism"]:
+        raise FileNotFoundError(f"the linked semantic-model folder {model_dir!r} requires definition.pbism "
+                                "and definition/model.tmdl (or definition.bim)")
+    return model_dir, report_dir
 
-    doc = ptr["doc"] or {}
-    schema = doc.get("$schema", "")
-    if "pbipproperties" not in schema.lower():
-        verdict["issues"].append(
-            "the .pbip JSON has an unexpected $schema (want '.../pbip/pbipProperties/1.0.0/schema.json')"
-            f": {schema!r}")
-    report_rel = None
-    for art in doc.get("artifacts", []):
-        rep = art.get("report") if isinstance(art, dict) else None
-        if isinstance(rep, dict) and rep.get("path"):
-            report_rel = rep["path"]
-            break
 
-    # 2. The report folder the pointer references.
-    if report_rel:
-        report_dir = os.path.join(base, report_rel)
-        pbir = os.path.join(report_dir, "definition.pbir")
-        rep_ok = os.path.isdir(report_dir) and os.path.isfile(pbir)
-        verdict["report"] = {"folder": report_rel, "exists": os.path.isdir(report_dir),
-                             "has_definition_pbir": os.path.isfile(pbir)}
-        if not rep_ok:
-            verdict["issues"].append(
-                f"the report folder {report_rel!r} the .pbip points at is missing or has no "
-                "definition.pbir")
-    else:
-        verdict["issues"].append("the .pbip JSON names no report artifact path")
-
-    # 3. The sibling semantic-model folder.
+def verify_pbip(path):
+    """Check the on-disk links and required definition files, not Desktop rendering or data."""
+    path = os.fspath(path)
+    verdict = {"path": path, "ok": False, "pointer": None, "semantic_model": None,
+               "report": None, "issues": []}
     try:
-        sm_dir = _discover_single(base, ".SemanticModel")
-        model_tmdl = os.path.join(sm_dir, "definition", "model.tmdl")
-        db = os.path.join(sm_dir, "definition", "database.tmdl")
-        bim = os.path.join(sm_dir, "definition.bim")
-        tables_dir = os.path.join(sm_dir, "definition", "tables")
-        tables = ([n[:-5] for n in sorted(os.listdir(tables_dir)) if n.lower().endswith(".tmdl")]
-                  if os.path.isdir(tables_dir) else [])
-        # A valid TMDL model folder always carries definition/model.tmdl; database.tmdl is standard
-        # too (a .bim is the legacy single-file form). model.tmdl is the robust "this is a real model
-        # folder" signal.
-        has_model = os.path.isfile(model_tmdl) or os.path.isfile(bim)
-        verdict["semantic_model"] = {"folder": os.path.basename(sm_dir), "has_model_tmdl": has_model,
-                                     "has_database_tmdl": os.path.isfile(db), "tables": tables}
-        if not has_model:
-            verdict["issues"].append(
-                f"the semantic-model folder {os.path.basename(sm_dir)!r} has no definition/model.tmdl")
-    except (FileNotFoundError, RuntimeError) as exc:
+        _resolve_pbip(path, verdict, require_pointer=True)
+    except (OSError, ValueError, RuntimeError) as exc:
         verdict["issues"].append(str(exc))
 
     verdict["ok"] = not verdict["issues"]
@@ -831,9 +860,10 @@ def render_pbip_verdict(verdict):
     lines = []
     ptr = verdict.get("pointer") or {}
     if verdict.get("ok"):
-        lines.append("OK  valid PBIP project -- open the .pbip in Power BI Desktop (do NOT zip it)")
+        lines.append("OK  PBIP links checked offline -- open the .pbip in Power BI Desktop "
+                     "(do NOT zip it). Rendering and data were not checked.")
     else:
-        lines.append("PROBLEM  this PBIP bundle is not openable as-is:")
+        lines.append("PROBLEM  this bundle failed local PBIP verification:")
     if ptr:
         kind = ptr.get("kind")
         if kind == "json":
@@ -863,32 +893,51 @@ def render_pbip_verdict(verdict):
 
 def deploy_pbip(model_dir, report_dir, *, workspace, token, base_url=FABRIC_BASE,
                 model_name=None, report_name=None, description=None, timeout=600):
-    """Deploy a PBIP bundle: the semantic model first, then the report rebound ``byConnection`` to it.
+    """Deploy the report and the model it actually links to. Invalid local pairs fail before REST."""
+    model_parts, report_parts = _read_pbip_deploy_parts(model_dir, report_dir)
+    return _deploy_pbip_parts(
+        model_parts, report_parts, workspace=workspace, token=token, base_url=base_url,
+        model_name=model_name or _model_name_from_folder(model_dir),
+        report_name=report_name or _report_name_from_folder(report_dir),
+        description=description, timeout=timeout)
 
-    Returns ``{"model": <deploy_model summary>, "report": <deploy_report summary | skip dict>}``. The
-    report is skipped (never emitted half-bound) with a recorded reason when the model produced no id
-    or the report has no rebindable ``definition.pbir``.
-    """
+
+def _read_report_deploy_parts(report_dir):
+    parts = read_report_folder(report_dir)
+    if "definition.pbir" not in parts:
+        raise FileNotFoundError(f"the report folder {report_dir!r} has no definition.pbir")
+    _pbir_object(parts["definition.pbir"])
+    if "definition/report.json" not in parts and "report.json" not in parts:
+        raise FileNotFoundError(f"the report folder {report_dir!r} has no report.json")
+    return parts
+
+
+def _read_pbip_deploy_parts(model_dir, report_dir):
+    report_parts = _read_report_deploy_parts(report_dir)
+    linked_model = _report_model_link(report_dir, report_parts["definition.pbir"])
+    if _canonical_path(model_dir) != _canonical_path(linked_model):
+        raise ValueError(f"definition.pbir links to {linked_model!r}, not the supplied model {model_dir!r}")
     model_parts = read_model_folder(model_dir)
-    m_name = model_name or _model_name_from_folder(model_dir)
-    model_summary = deploy_model(model_parts, model_name=m_name, workspace=workspace, token=token,
+    if "definition.pbism" not in model_parts or "definition/model.tmdl" not in model_parts:
+        raise ValueError(f"the model folder {model_dir!r} requires definition.pbism and definition/model.tmdl "
+                         "for deployment")
+    return model_parts, report_parts
+
+
+def _deploy_pbip_parts(model_parts, report_parts, *, workspace, token, base_url,
+                       model_name, report_name, description, timeout):
+    model_summary = deploy_model(model_parts, model_name=model_name, workspace=workspace, token=token,
                                  base_url=base_url, description=description, timeout=timeout)
     result = {"model": model_summary}
 
     model_id = model_summary.get("item_id")
-    if not model_id:
+    if not isinstance(model_id, str) or not model_id.strip():
         result["report"] = {"status": "skipped",
                             "reason": "model deploy returned no item id -- cannot rebind the report"}
         return result
 
-    report_parts = rebind_report_byConnection(read_report_folder(report_dir), model_id)
-    if report_parts is None:
-        result["report"] = {"status": "skipped",
-                            "reason": "report has no rebindable definition.pbir -- not deployed"}
-        return result
-
-    r_name = report_name or _report_name_from_folder(report_dir)
-    result["report"] = deploy_report(report_parts, report_name=r_name, workspace=workspace,
+    rebound = rebind_report_byConnection(report_parts, model_id)
+    result["report"] = deploy_report(rebound, report_name=report_name, workspace=workspace,
                                      token=token, base_url=base_url, timeout=timeout)
     return result
 
@@ -939,8 +988,7 @@ def _dry_run(parts, model_name, args):
                   fab=args.base_url, pbi=POWERBI_BASE))
 
 
-def _dry_run_report(report_dir, report_name, args, model_id="<deployed-model-id>"):
-    parts = read_report_folder(report_dir)
+def _dry_run_report(parts, report_name, args, model_id="<deployed-model-id>"):
     print("DRY RUN -- report (no request sent)")
     print(f"  target workspace : {args.workspace}")
     print(f"  report name      : {report_name}")
@@ -1017,25 +1065,30 @@ def _print_deploy_line(kind, name, summary):
 
 def _run_pbip(args):
     """Deploy a PBIP bundle (--pbip): model + report (rebound byConnection), one workspace."""
-    model_dir, report_dir = discover_pbip(args.pbip)
-    model_name = args.model_name or _model_name_from_folder(model_dir)
-    report_name = _report_name_from_folder(report_dir)
+    try:
+        model_dir, report_dir = discover_pbip(args.pbip)
+        model_parts, report_parts = _read_pbip_deploy_parts(model_dir, report_dir)
+        model_name = args.model_name or _model_name_from_folder(model_dir)
+        report_name = _report_name_from_folder(report_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"[STOP] PBIP not deployed: {exc}", file=sys.stderr)
+        return 1
 
     if args.dry_run:
-        _dry_run(read_model_folder(model_dir), model_name, args)
-        _dry_run_report(report_dir, report_name, args)
+        _dry_run(model_parts, model_name, args)
+        _dry_run_report(report_parts, report_name, args)
         return 0
 
     token = acquire_token(FABRIC_RESOURCE, args.token, "FABRIC_TOKEN", args.use_az)
-    summary = deploy_pbip(model_dir, report_dir, workspace=args.workspace, token=token,
-                          base_url=args.base_url, model_name=model_name, report_name=report_name,
-                          description=args.description, timeout=args.timeout)
+    summary = _deploy_pbip_parts(
+        model_parts, report_parts, workspace=args.workspace, token=token, base_url=args.base_url,
+        model_name=model_name, report_name=report_name, description=args.description, timeout=args.timeout)
     _print_deploy_line("semantic model", model_name, summary["model"])
     rep = summary["report"]
     if rep.get("status") == "skipped":
         print(f"[skip] report '{report_name}' not deployed -- {rep.get('reason')}")
-    else:
-        _print_deploy_line("report", report_name, rep)
+        return 1
+    _print_deploy_line("report", report_name, rep)
     _apply_model_post_ops(args, summary["model"])
     return 0
 
@@ -1045,10 +1098,15 @@ def _run_report_only(args):
     if not (args.semantic_model_id or args.semantic_model_name):
         raise SystemExit("--report-dir requires --semantic-model-id or --semantic-model-name")
     report_name = _report_name_from_folder(args.report_dir)
+    try:
+        report_parts = _read_report_deploy_parts(args.report_dir)
+    except (OSError, ValueError) as exc:
+        print(f"[STOP] Report not deployed: {exc}", file=sys.stderr)
+        return 1
 
     if args.dry_run:
         mid = args.semantic_model_id or f"<resolved from name {args.semantic_model_name!r}>"
-        _dry_run_report(args.report_dir, report_name, args, model_id=mid)
+        _dry_run_report(report_parts, report_name, args, model_id=mid)
         return 0
 
     token = acquire_token(FABRIC_RESOURCE, args.token, "FABRIC_TOKEN", args.use_az)
@@ -1061,10 +1119,10 @@ def _run_report_only(args):
             raise SystemExit(f"semantic model {args.semantic_model_name!r} not found in "
                              f"workspace {args.workspace!r}")
 
-    report_parts = rebind_report_byConnection(read_report_folder(args.report_dir), model_id)
+    report_parts = rebind_report_byConnection(report_parts, model_id)
     if report_parts is None:
         print(f"[skip] report '{report_name}' not deployed -- no rebindable definition.pbir")
-        return 0
+        return 1
 
     summary = deploy_report(report_parts, report_name=report_name, workspace=args.workspace,
                             token=token, base_url=args.base_url, description=args.description,
