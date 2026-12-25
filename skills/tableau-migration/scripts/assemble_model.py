@@ -7989,8 +7989,8 @@ def assemble_directlake_model(*, model_name, tables, measures_tmdl, expression_n
 def fabric_definition_payload(parts):
     """Convert a parts dict into the Fabric *Update Definition* request body.
 
-    Each TMDL/JSON part becomes ``{"path": ..., "payload": <base64>, "payloadType":
-    "InlineBase64"}``. Post this as ``{"definition": {"parts": [...]}}`` to
+    Each text or binary definition part becomes ``{"path": ..., "payload": <base64>,
+    "payloadType": "InlineBase64"}``. Post this as ``{"definition": {"parts": [...]}}`` to
     ``POST /v1/workspaces/{ws}/semanticModels`` (createOrUpdate) or the updateDefinition endpoint.
     """
     return {

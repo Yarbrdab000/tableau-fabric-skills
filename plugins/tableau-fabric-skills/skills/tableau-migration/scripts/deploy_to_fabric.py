@@ -76,8 +76,10 @@ except ImportError:
 
 try:  # package or scripts-on-path
     from . import tmdl_generate as T
+    from .pbir_lint import _registered_items
 except ImportError:
     import tmdl_generate as T
+    from pbir_lint import _registered_items
 
 FABRIC_BASE = "https://api.fabric.microsoft.com"
 POWERBI_BASE = "https://api.powerbi.com"
@@ -89,11 +91,8 @@ _GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
 # Files that make up a .SemanticModel definition. All are UTF-8 text.
 _MODEL_EXT = (".tmdl", ".json", ".pbism")
 _MODEL_DOTFILE = (".platform",)
-# Files that make up a .Report (PBIR) definition. All are UTF-8 text; ``.pbir`` is listed so the
-# required ``definition.pbir`` (which ``_MODEL_EXT`` would miss) is captured. The viz stage emits no
-# binary static resources, so a plain text read is faithful.
-_REPORT_EXT = (".pbir", ".json")
-_REPORT_DOTFILE = (".platform",)
+_REPORT_ROOT_PARTS = {".platform", "definition.pbir", "report.json", "semanticModelDiagramLayout.json"}
+_REPORT_DIRECTORIES = {"definition", "StaticResources"}
 
 
 # == pure builders (offline-testable; no network) ============================================
@@ -125,11 +124,13 @@ def read_model_folder(model_dir):
 
     Mirrors ``assemble_model.write_model_folder`` in reverse: every TMDL / JSON / ``.platform`` /
     ``.pbism`` file under ``model_dir`` becomes a part keyed by its POSIX-style relative path (the
-    shape the Fabric definition payload expects). Raises ``FileNotFoundError`` if nothing is found.
+    shape the Fabric definition payload expects). Desktop-only ``.pbi`` files stay local.
+    Raises ``FileNotFoundError`` if nothing is found.
     """
     parts = {}
     walk_root = _win_long_path(model_dir)  # lift MAX_PATH; rel keys computed against this same base
-    for root, _dirs, files in os.walk(walk_root):
+    for root, dirs, files in os.walk(walk_root):
+        dirs[:] = [name for name in dirs if name.lower() != ".pbi"]
         for fname in files:
             if not (fname.endswith(_MODEL_EXT) or fname in _MODEL_DOTFILE):
                 continue
@@ -143,24 +144,23 @@ def read_model_folder(model_dir):
 
 
 def read_report_folder(report_dir):
-    """Read a ``<Name>.Report`` folder into a ``{relative/forward/slash/path: text}`` dict.
-
-    The report twin of :func:`read_model_folder`: every ``.pbir`` / ``.json`` / ``.platform`` file
-    under ``report_dir`` becomes a part keyed by its POSIX-style relative path (the shape the Fabric
-    definition payload expects). The allow-list includes ``.pbir`` so the required ``definition.pbir``
-    -- which ``read_model_folder`` would skip -- is captured. PBIR report parts are all UTF-8 text;
-    the viz stage emits no binary static resources. Raises ``FileNotFoundError`` if nothing is found.
-    """
+    """Read Fabric report definition parts. StaticResources are bytes, not UTF-8 guesses."""
     parts = {}
     walk_root = _win_long_path(report_dir)  # lift MAX_PATH; rel keys computed against this same base
-    for root, _dirs, files in os.walk(walk_root):
+    for root, dirs, files in os.walk(walk_root):
+        if root == walk_root:
+            dirs[:] = [name for name in dirs if name in _REPORT_DIRECTORIES]
+        else:
+            dirs[:] = [name for name in dirs if name.lower() != ".pbi"]
         for fname in files:
-            if not (fname.endswith(_REPORT_EXT) or fname in _REPORT_DOTFILE):
-                continue
             full = os.path.join(root, fname)
             rel = os.path.relpath(full, walk_root).replace(os.sep, "/")
-            with open(full, encoding="utf-8") as fh:
-                parts[rel] = fh.read()
+            if rel.startswith("StaticResources/"):
+                with open(full, "rb") as fh:
+                    parts[rel] = fh.read()
+            elif rel in _REPORT_ROOT_PARTS or (rel.startswith("definition/") and fname.lower().endswith(".json")):
+                with open(full, encoding="utf-8") as fh:
+                    parts[rel] = fh.read()
     if not parts:
         raise FileNotFoundError(f"no report (PBIR) parts found under {report_dir!r}")
     return parts
@@ -389,6 +389,7 @@ def deploy_report(parts, *, report_name, workspace, token, base_url=FABRIC_BASE,
     ``poll`` is true. ``parts`` must already be bound ``byConnection`` (see
     :func:`rebind_report_byConnection`) -- a byPath report does not bind in the service.
     """
+    _check_registered_report_resources(parts)
     ws_id = resolve_workspace_id(workspace, token, base_url)
     existing = find_item_id(list_reports(ws_id, token, base_url), report_name)
     if existing:
@@ -725,13 +726,13 @@ def _classify_pointer(pointer_path):
     return {"kind": "json", "bytes": size, "header_hex": None, "doc": doc, "issue": None}
 
 
-def _pbir_object(part):
+def _pbir_object(part, filename="definition.pbir"):
     try:
         doc = json.loads(part.lstrip("\ufeff") if isinstance(part, str) else part)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"definition.pbir is not readable JSON: {exc}") from exc
+        raise ValueError(f"{filename} is not readable JSON: {exc}") from exc
     if not isinstance(doc, dict):
-        raise ValueError("definition.pbir must contain a JSON object")
+        raise ValueError(f"{filename} must contain a JSON object")
     return doc
 
 
@@ -902,6 +903,23 @@ def deploy_pbip(model_dir, report_dir, *, workspace, token, base_url=FABRIC_BASE
         description=description, timeout=timeout)
 
 
+def _check_registered_report_resources(parts):
+    key = "definition/report.json"
+    if key not in parts:
+        return
+    report = _pbir_object(parts[key], key)
+    missing = set()
+    for item in _registered_items(report, package_type="RegisteredResources"):
+        path = item.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f"{key} declares a registered resource with no path: {item.get('name')!r}")
+        part = f"StaticResources/RegisteredResources/{path}"
+        if not parts.get(part):
+            missing.add(part)
+    if missing:
+        raise FileNotFoundError("missing or empty registered report resources: " + ", ".join(sorted(missing)))
+
+
 def _read_report_deploy_parts(report_dir):
     parts = read_report_folder(report_dir)
     if "definition.pbir" not in parts:
@@ -909,6 +927,7 @@ def _read_report_deploy_parts(report_dir):
     _pbir_object(parts["definition.pbir"])
     if "definition/report.json" not in parts and "report.json" not in parts:
         raise FileNotFoundError(f"the report folder {report_dir!r} has no report.json")
+    _check_registered_report_resources(parts)
     return parts
 
 

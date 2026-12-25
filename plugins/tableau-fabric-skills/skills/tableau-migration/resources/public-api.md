@@ -205,6 +205,11 @@ folder happens to be nearby. If a folder contains multiple `.pbip` pointers, pas
 deploy. A missing or mismatched local definition stops a paired upload before Fabric is called.
 Use `--report-dir` with a specific existing model ID to intentionally rebind a report instead.
 
+Uploads preserve the report's `StaticResources` bytes, including images and custom themes.
+`--dry-run` lists the definition parts and rejects missing registered assets before sign-in or
+upload. Desktop-only `.pbi` settings and caches are not sent. See the
+[Fabric report definition](https://learn.microsoft.com/en-us/rest/api/fabric/articles/item-management/definitions/report-definition).
+
 > **Credential boundary (do not cross):** never write a source password into the model, M, the
 > report, or any file, and never bind it via API on the user's behalf — credentials live on a Fabric
 > data connection, not in the model. Editing those credentials needs a **Pro / Fabric per-user**

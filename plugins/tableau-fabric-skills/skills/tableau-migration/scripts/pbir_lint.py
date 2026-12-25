@@ -321,15 +321,15 @@ def _lint_dangling_select_refs(parts):
     return problems
 
 
-def _registered_items(report):
-    """Yield each ``RegisteredResources`` item dict, tolerating both the flat
+def _registered_items(report, *, package_type=None):
+    """Yield resource item dicts, optionally filtered by package type, tolerating both the flat
     ``{name,type,items}`` shape the emitter writes and the wrapped ``{resourcePackage:{...}}`` shape
     some hand-authored reports use."""
     for entry in (report.get("resourcePackages") or []):
         if not isinstance(entry, dict):
             continue
         pkg = entry.get("resourcePackage") if "resourcePackage" in entry else entry
-        if not isinstance(pkg, dict):
+        if not isinstance(pkg, dict) or (package_type and pkg.get("type") != package_type):
             continue
         for item in (pkg.get("items") or []):
             if isinstance(item, dict):

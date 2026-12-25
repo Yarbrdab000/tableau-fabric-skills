@@ -14,6 +14,10 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.456.0` -> `2.457.0`): Preserve report assets in Fabric uploads.**
+  Deploy PBIR images and themes byte-for-byte, exclude Desktop-only `.pbi` metadata, and stop
+  before signing in or uploading if a registered report resource is missing or empty.
+
 - **`tableau-migration` (skill `2.455.0` -> `2.456.0`): Verify Power BI project links before handoff and deploy.**
   Follow the `.pbip` report pointer and the report's local model link instead of selecting nearby
   folders. Withhold broken projects from the handoff, report their exact failure, and refuse a

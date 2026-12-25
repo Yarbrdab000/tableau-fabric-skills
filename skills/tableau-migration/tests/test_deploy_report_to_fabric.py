@@ -10,6 +10,8 @@ import json
 import pytest
 
 import deploy_to_fabric as D
+from test_twb_to_pbir import IMAGE_BUTTON_TWB, _PNG, _PNG2
+from twb_to_pbir import migrate_twb_to_pbir
 
 _WS_GUID = "11111111-2222-3333-4444-555555555555"
 _MODEL_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -38,11 +40,23 @@ def _write_model_folder(root):
     (root / "definition" / "model.tmdl").write_text("model DemoModel", encoding="utf-8")
 
 
+def _write_compiled_image_report(root, model_stem):
+    parts = migrate_twb_to_pbir(
+        IMAGE_BUTTON_TWB, dataset_name=model_stem, report_name="DemoReport",
+        resources={"Image/Logo.png": _PNG, "Image/Icon.png": _PNG2})["parts"]
+    D.write_model_folder(parts, str(root))
+    resources = {name: (root / name).read_bytes() for name in parts if name.startswith("StaticResources/")}
+    assert len(resources) == 3  # The logo, the icon, and the custom theme.
+    assert {data for name, data in resources.items() if name.endswith(".png")} == {_PNG, _PNG2}
+    return resources
+
+
 # -- read_report_folder ---------------------------------------------------------------------
 def test_read_report_folder_captures_pbir_and_posix_keys(tmp_path):
     root = tmp_path / "DemoReport.Report"
     _write_report_folder(root)
     (root / "notes.txt").write_text("skip me", encoding="utf-8")  # non-report file is skipped
+    (root / "notes.json").write_text("{}", encoding="utf-8")
 
     parts = D.read_report_folder(str(root))
 
@@ -367,8 +381,12 @@ def test_deploy_pbip_deploys_model_then_rebound_report(tmp_path, monkeypatch, ma
     }), encoding="utf-8")
     if mapped:
         (model / ".tableau-use-platform-name").touch()
-    _write_report_folder(bundle / "DemoReport.Report",
-                         pbir=_PBIR_BYPATH.replace("DemoModel", model_stem))
+    report_folder = bundle / "DemoReport.Report"
+    expected_resources = _write_compiled_image_report(report_folder, model_stem)
+    for folder in (model, report_folder):
+        private_metadata = folder / ".pbi"
+        private_metadata.mkdir()
+        (private_metadata / "localSettings.json").write_text("{}", encoding="utf-8")
 
     calls = []
 
@@ -398,14 +416,33 @@ def test_deploy_pbip_deploys_model_then_rebound_report(tmp_path, monkeypatch, ma
     assert post_urls[-1].endswith("/reports")
     model_post = next(b for (m, u, b) in calls if m == "POST" and u.endswith("/semanticModels"))
     assert model_post["displayName"] == ("Logical Model" if mapped else "DemoModel")
+    assert not any(p["path"].startswith(".pbi/") for p in model_post["definition"]["parts"])
 
     # the report POST carried a byConnection definition.pbir wired to the deployed model id
     report_post = next(b for (m, u, b) in calls if m == "POST" and u.endswith("/reports"))
-    pbir_part = next(p for p in report_post["definition"]["parts"]
-                     if p["path"] == "definition.pbir")
-    pbir = json.loads(base64.b64decode(pbir_part["payload"]).decode("utf-8"))
+    sent = {p["path"]: base64.b64decode(p["payload"]) for p in report_post["definition"]["parts"]}
+    pbir = json.loads(sent["definition.pbir"])
     assert pbir["datasetReference"] == {
         "byConnection": {"connectionString": f"semanticmodelid={_MODEL_ID}"}}
+    assert {path: data for path, data in sent.items() if path.startswith("StaticResources/")} == expected_resources
+    assert not any(path.startswith(".pbi/") for path in sent)
+
+
+def test_missing_registered_resource_stops_the_upload_before_auth(tmp_path, monkeypatch, capsys):
+    pointer = _write_valid_bundle(tmp_path)
+    report_folder = tmp_path / "DemoReport.Report"
+    resources = _write_compiled_image_report(report_folder, "DemoModel")
+    image = next(path for path in resources if path.endswith(".png"))
+    (report_folder / image).unlink()
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("A missing registered asset must stop before credentials or Fabric requests")
+
+    monkeypatch.setattr(D, "acquire_token", unexpected_request)
+    monkeypatch.setattr(D, "_http", unexpected_request)
+    for mode in ([], ["--dry-run"]):
+        assert D.main(["--pbip", str(pointer), "--workspace", "Test", *mode]) == 1
+        assert image in capsys.readouterr().err
 
 
 def test_deploy_pbip_rejects_missing_report_definition_before_model_deploy(tmp_path, monkeypatch):

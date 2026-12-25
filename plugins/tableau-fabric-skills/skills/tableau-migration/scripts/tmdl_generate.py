@@ -980,7 +980,7 @@ def generate_platform(display_name):
     }, indent=2)
 
 def encode(text):
-    return base64.b64encode(text.encode('utf-8')).decode('utf-8')
+    return base64.b64encode(text.encode("utf-8") if isinstance(text, str) else text).decode("ascii")
 
 
 # == MODEL OBJECT ENRICHMENT ===================================================
