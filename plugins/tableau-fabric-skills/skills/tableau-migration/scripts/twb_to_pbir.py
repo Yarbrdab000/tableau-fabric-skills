@@ -3648,6 +3648,8 @@ def _sort_from_measure_token(token, direction, ds_default, base_cols, instances,
 _NUM_LITERAL_RE = re.compile(r"^[-+]?\d+(\.\d*)?$")
 _PARAM_SWAP_RE = re.compile(r"(?is)\b(?:case|if)\b.*?\[Parameters\]\.")
 _MV_VALUE_TOKENS = ("[Multiple Values]", ":Measure Values]")
+# Fidelity-note marker of the shared-axis grouped bar route in ``_route_measure_values``.
+_MV_SIDE_BY_SIDE = "Tableau side-by-side bars"
 # real chart marks for which Measure Names on an axis means small-multiples-by-measure (M1.2).
 _MV_CHART_MARKS = {"bar", "line", "area", "circle", "square", "shape", "point", "pie", "gantt"}
 
@@ -3708,8 +3710,17 @@ def _mv_shelf_locations(rows_text, cols_text, pane):
     ``values_roles`` additionally reports EVERY role Measure Values occupies, so a caller can see
     that a table is also colour-encoded (and rebuild that as conditional formatting) rather than
     having to choose between the two facts.
+
+    ``names_shelf_pills`` counts the pills on the Measure Names shelf and ``names_innermost`` is
+    True when Measure Names is the LAST of them and nested (``/`` or ``*``) under the pill before it,
+    so every other pill there groups outside it. A ``+`` concatenation draws separate panes instead.
+    ``values_alone`` is True when the Measure Values placeholder is the ONLY pill on its shelf, so
+    that shelf carries one shared value axis and no paning dimension.
     """
-    locs = {"names": None, "values": None, "values_roles": set()}
+    locs = {"names": None, "values": None, "values_roles": set(),
+            "names_shelf_pills": 0, "names_innermost": False, "values_alone": False}
+    shelf_tokens = {"rows": _TOKEN_RE.findall(rows_text or ""),
+                    "cols": _TOKEN_RE.findall(cols_text or "")}
     rank = {"rows": 0, "cols": 0, "text": 1, "label": 1}
 
     def mark(where, col):
@@ -3729,6 +3740,18 @@ def _mv_shelf_locations(rows_text, cols_text, pane):
     if holder is not None:
         for child in list(holder):
             mark(_local(child.tag), child.get("column"))
+    names_tokens = shelf_tokens.get(locs["names"]) or []
+    values_tokens = shelf_tokens.get(locs["values"]) or []
+    locs["names_shelf_pills"] = len(names_tokens)
+    locs["names_innermost"] = bool(names_tokens) and ":Measure Names]" in names_tokens[-1]
+    if locs["names_innermost"] and len(names_tokens) > 1:
+        names_text = rows_text if locs["names"] == "rows" else cols_text
+        before = names_text[:names_text.rindex(names_tokens[-1])]
+        gap = before[before.rindex(names_tokens[-2]) + len(names_tokens[-2]):]
+        locs["names_innermost"] = gap.strip(" ()") in ("/", "*")
+    # ``values`` is a shelf only when that shelf's text carries the placeholder, which Tableau writes
+    # as a qualified ``[ds].[Multiple Values]`` token, so a single token there IS the placeholder.
+    locs["values_alone"] = len(values_tokens) == 1
     return locs
 
 
@@ -4007,15 +4030,43 @@ def _text_member_formats(table, ds_default):
     return out
 
 
+def _mv_marks_split(panes, resolve):
+    """True when the Marks card would split or restyle each Measure Values bar.
+
+    A dimension on ANY Marks-card property (Colour, Size, Label, Detail, Tooltip, Shape, ...) joins
+    the view's level of detail, so Tableau draws several stacked marks per bar. Colour and Size
+    restyle the bar even when they carry a measure. Measure Names and Measure Values are judged by
+    the caller, so they are skipped. Every pane is read. ``resolve`` maps a pill's
+    ``(datasource, token)`` to an IR field; anything other than a resolved aggregated measure (a
+    disaggregated ``none:`` measure adds level of detail too, and a pill that cannot be resolved is
+    unknown) counts as a split, which keeps the existing deferral.
+    """
+    for pane in panes:
+        holder = _first(pane, "encodings")
+        for child in (list(holder) if holder is not None else ()):
+            col = child.get("column") or ""
+            if ":Measure Names]" in col or any(tok in col for tok in _MV_VALUE_TOKENS):
+                continue
+            if _local(child.tag) in ("color", "size"):
+                return True
+            field = resolve(*_split_token_attr(col))
+            if not field or field.get("kind") != "value" or field.get("derivation") == "None":
+                return True
+    return False
+
+
 def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, status,
                           dims_rows, dims_cols, worksheet, warnings, *,
-                          has_model_binding=False):
+                          has_model_binding=False, marks_split=False):
     """Route a Measure Values worksheet to a native visual.
 
     Returns ``(visual_type, inject_shelf, note)`` where ``inject_shelf`` is the IR shelf the
     member measures join as value fields. An unclassifiable or deliberately deferred case
     returns ``VT_UNSUPPORTED`` and appends one specific structured warning (so a handled case
     never carries a generic false "no model binding" warning).
+
+    ``marks_split`` is True when the Marks card splits or restyles each bar independently of
+    Measure Names (see ``_mv_marks_split``).
     """
     m = (mark or "").strip().lower()
     names_at, values_at = locs["names"], locs["values"]
@@ -4090,6 +4141,28 @@ def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, stat
         note = (f"detected Tableau path-mark hack (Line mark + Measure Names on Path){dummy_bit}; "
                 f"no dimension to plot a line, bound {len(members)} measure(s) as a card")
         return VT_CARD, "cols", note
+
+    # Measure Names on one axis shelf with Measure Values ALONE on the opposite shelf is not a
+    # trellis. Every member is drawn against the ONE shared Measure Values axis, so Tableau shows a
+    # grouped bar chart ("side-by-side bars"): one bar per member inside each member of the single
+    # discrete dimension placed before Measure Names on its shelf. A native clustered chart with that
+    # dimension as Category and the members as series draws the same picture (grouped bars on one
+    # axis). The ``+``-concatenated measure trellis is different because each pill there owns its
+    # own axis. Without a dimension Power BI has no category to group by (a clustered chart with no
+    # Category is PBIR_ROLE_REQUIRED_MISSING), so that case keeps the deferral below, as does
+    # anything that panes or splits the marks (a continuous, concatenated or extra pill on the
+    # Measure Names shelf, a split on the Marks card, Measure Values on Colour).
+    if (m == "bar" and not marks_split
+            and "color" not in (locs.get("values_roles") or ())
+            and locs.get("names_innermost") and locs.get("values_alone")
+            and locs.get("names_shelf_pills") == 2):
+        group_dims = dims_cols if names_at == "cols" else dims_rows
+        if group_dims and not _is_continuous_pill(group_dims[0]):
+            note = (f"Measure Values -> {len(members)} measures as grouped bars on one shared "
+                    f"axis ({_MV_SIDE_BY_SIDE})")
+            if names_at == "cols":
+                return VT_COLUMN, "rows", note
+            return VT_BAR, "cols", note
 
     # Measure Names on Rows/Columns against a real chart mark splits the chart into one pane per
     # measure (small multiples) -> deferred to the trellis pass rather than silently flattened.
@@ -6520,6 +6593,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     lollipop_color = None
     mv_color_scales = []
     mv_status = None
+    mv_axis_series = False
     if uses_mv:
         # Measure Values/Names (M1.0): expand [Measure Values] to its ordered member measures in
         # the value well and route by mark + where the (implicit) Measure Names pill sits. The
@@ -6546,7 +6620,17 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         visual_type, inject_shelf, fidelity_note = _route_measure_values(
             mark, locs, members, dummy_count, has_param_swap, mv_status,
             dims_rows, dims_cols, name, warnings,
-            has_model_binding=(measure_binding is not None or column_binding is not None))
+            has_model_binding=(measure_binding is not None or column_binding is not None),
+            marks_split=_mv_marks_split(all_panes, lambda ds, fid: _resolve_field(
+                ds or ds_default, fid, base_cols, instances, index, ds_caption, name, [],
+                warn_special=False, internal_fields=internal_fields, date_binding=date_binding,
+                row_count_binding=row_count_binding, measure_binding=measure_binding,
+                column_binding=column_binding)))
+        # Measure Names on Rows/Columns drew a header label under every side-by-side bar. The
+        # rebuilt clustered chart turns the members into series instead, so the legend is the only
+        # thing left that names each bar (``_legend_objects`` keeps it even without a dashboard
+        # colour legend).
+        mv_axis_series = _MV_SIDE_BY_SIDE in (fidelity_note or "")
         if visual_type != VT_UNSUPPORTED:
             if member_fields and visual_type in (VT_TABLE, VT_MATRIX):
                 formats = _text_member_formats(table, ds_default)
@@ -7391,6 +7475,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "cols": cols,
         "uses_measure_values": uses_mv,
         **({"measure_values_unenumerated": True} if mv_status == "none" else {}),
+        **({"measure_names_axis_series": True} if mv_axis_series else {}),
         "encodings": encodings,
         "filters": filters,
         "non_null_measure_filters": _nn_measure_filters,
@@ -14620,8 +14705,9 @@ def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     worksheet carries a categorical colour Series OR >= 2 visible measures on ``Y`` (which makes
     Power BI draw a legend by default) yet has NO colour zone on this dashboard -- i.e. the author
     hid per-chart legends (often using a single shared legend image instead) -- UNLESS a secondary
-    rows/cols dimension was promoted out of Category into Series, in which case a compact top
-    legend restores the axis member labels that would otherwise vanish.
+    rows/cols dimension was promoted out of Category into Series, or Measure Names left a Rows/Columns
+    shelf to become the series (``measure_names_axis_series``), in which case a compact top legend
+    restores the axis member labels that would otherwise vanish.
     """
     y_projs = [p for p in (((state or {}).get("Y") or {}).get("projections") or [])
                if not p.get("hidden")]
@@ -14631,7 +14717,8 @@ def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     lz = next((z for z in (legend_zones or []) if z["worksheet"] == ws["name"]), None)
     fact = {"kind": "legend"}
     if lz is None:
-        if _has_color_series(ws) and _axis_dim_promoted_to_series(ws, state):
+        if ((_has_color_series(ws) and _axis_dim_promoted_to_series(ws, state))
+                or ws.get("measure_names_axis_series")):
             fact["status"] = "emitted_axis_series_legend"
             fact["position"] = "Top"
             return [{"properties": {

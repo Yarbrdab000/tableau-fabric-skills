@@ -6509,6 +6509,134 @@ def test_measure_values_names_on_rows_with_chart_mark_defers_to_small_multiples(
     assert any("small multiples" in x["reason"] for x in ir["warnings"])
 
 
+_MV_BOTH = _mv_filter(["sum:Sales:qk", "sum:Profit:qk"])
+_MV_NAMES_ON_COLOR = "<encodings><color column='[federated.abc].[:Measure Names]' /></encodings>"
+
+
+@pytest.mark.parametrize("names_shelf, op, encodings, visual_type, pbir_type", [
+    ("cols", "/", _MV_NAMES_ON_COLOR, "column", "clusteredColumnChart"),
+    ("rows", "/", "", "bar", "clusteredBarChart"),
+    ("cols", "/", "<encodings><tooltip column='[federated.abc].[sum:Profit:qk]' />"
+                  "<text column='[federated.abc].[sum:Sales:qk]' /></encodings>",
+     "column", "clusteredColumnChart"),
+    ("cols", "/", "<encodings><text column='[federated.abc].[Multiple Values]' /></encodings>",
+     "column", "clusteredColumnChart"),
+    ("cols", "*", "", "column", "clusteredColumnChart"),
+], ids=["vertical-names-on-colour", "horizontal", "measures-on-tooltip-and-label",
+        "values-on-label", "crossed-with-names"])
+def test_measure_values_alone_against_dimension_then_names_is_grouped_bars(
+        names_shelf, op, encodings, visual_type, pbir_type):
+    # Tableau "side-by-side bars": Measure Values ALONE on one shelf is ONE shared axis, and
+    # (Category / Measure Names) on the other groups one bar per member inside each category. That
+    # is a clustered chart, not a trellis (a trellis needs one axis per pane). An aggregated measure
+    # (or Measure Values itself) on Tooltip or Label adds no level of detail, so it does not split
+    # the bars.
+    grouped = f"([federated.abc].[none:Category:nk] {op} [federated.abc].[:Measure Names])"
+    shelves = {names_shelf: grouped,
+               ("rows" if names_shelf == "cols" else "cols"): "[federated.abc].[Multiple Values]"}
+    ws = _worksheet("Side By Side", "Bar", deps_extra=_INST, encodings=encodings,
+                    filters=_MV_BOTH, **shelves)
+    ir = parse_twb(_workbook(ws))
+    w = ir["worksheets"][0]
+    assert w["visual_type"] == visual_type
+    assert "side-by-side bars" in w["fidelity_note"]
+    assert w["measure_names_axis_series"] is True
+    assert not any("small multiples" in x["reason"] for x in ir["warnings"])
+    [visual] = _visual_parts(emit_pbir(ir)).values()
+    assert visual["visual"]["visualType"] == pbir_type
+    state = _query_state(visual)
+    assert [p["queryRef"] for p in state["Category"]["projections"]] == ["Orders.Category"]
+    assert [p["queryRef"] for p in state["Y"]["projections"]] == [
+        "Sum(Orders.Sales_Amount)", "Sum(Orders.Profit)"]
+
+
+def test_measure_names_axis_series_keeps_a_top_legend_without_a_dashboard_colour_legend():
+    # Tableau names each side-by-side bar with a Measure Names header; Power BI turns the members
+    # into series, so hiding the legend (no dashboard colour-legend zone) would leave coloured bars
+    # that nothing names. Plain multi-measure charts keep the existing hide.
+    from twb_to_pbir import _legend_objects, VT_COLUMN
+
+    y = {"Y": {"projections": [{"queryRef": "Sum(Orders.Sales_Amount)"},
+                               {"queryRef": "Sum(Orders.Profit)"}]}}
+    zone = {"x": 0, "y": 0, "w": 400, "h": 200}
+    leg, fact = _legend_objects({"name": "S", "encodings": {}, "measure_names_axis_series": True},
+                                zone, [], VT_COLUMN, state=y)
+    assert fact["status"] == "emitted_axis_series_legend"
+    assert leg[0]["properties"]["show"]["expr"]["Literal"]["Value"] == "true"
+    assert leg[0]["properties"]["position"]["expr"]["Literal"]["Value"] == "'Top'"
+    leg, fact = _legend_objects({"name": "S", "encodings": {}}, zone, [], VT_COLUMN, state=y)
+    assert fact["status"] == "hidden"
+    assert leg[0]["properties"]["show"]["expr"]["Literal"]["Value"] == "false"
+
+
+_TMN_QK = ("<column-instance column='[Order Date]' derivation='Month-Trunc' "
+           "name='[tmn:Order Date:qk]' pivot='key' type='quantitative' />")
+_NONE_SALES_QK = ("<column-instance column='[Sales]' derivation='None' name='[none:Sales:qk]' "
+                  "pivot='key' type='quantitative' />")
+_SBS_ROWS = "[federated.abc].[Multiple Values]"
+_SBS_COLS = "([federated.abc].[none:Category:nk] / [federated.abc].[:Measure Names])"
+
+
+@pytest.mark.parametrize("mark, rows, cols, encodings", [
+    ("Bar", _SBS_ROWS,
+     "([federated.abc].[:Measure Names] / [federated.abc].[none:Category:nk])", ""),
+    ("Bar", _SBS_ROWS,
+     "([federated.abc].[none:Region:nk] / [federated.abc].[none:Category:nk] / "
+     "[federated.abc].[:Measure Names])", ""),
+    ("Bar", _SBS_ROWS,
+     "([federated.abc].[tmn:Order Date:qk] / [federated.abc].[:Measure Names])", ""),
+    ("Bar", _SBS_ROWS,
+     "([federated.abc].[sum:Profit:qk] / [federated.abc].[:Measure Names])", ""),
+    ("Bar", _SBS_ROWS,
+     "([federated.abc].[none:Category:nk] / [federated.abc].[sum:Profit:qk] / "
+     "[federated.abc].[:Measure Names])", ""),
+    ("Bar", _SBS_ROWS,
+     "([federated.abc].[none:Category:nk] + [federated.abc].[:Measure Names])", ""),
+    ("Bar", "([federated.abc].[none:Region:nk] / [federated.abc].[Multiple Values])", _SBS_COLS, ""),
+    ("Bar", "([federated.abc].[Multiple Values] / [federated.abc].[none:Region:nk])", _SBS_COLS, ""),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><color column='[federated.abc].[none:Region:nk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><lod column='[federated.abc].[none:Region:nk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><tooltip column='[federated.abc].[none:Region:nk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><text column='[federated.abc].[none:Region:nk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><size column='[federated.abc].[sum:Profit:qk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><color column='[federated.abc].[sum:Profit:qk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><tooltip column='[federated.abc].[none:Sales:qk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><tooltip column='[federated.abc].[mn:Order Date:ok]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><tooltip column='[federated.abc].[none:Unknown:nk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "</pane><pane id='1'><mark class='Bar' />"
+     "<encodings><lod column='[federated.abc].[none:Region:nk]' /></encodings>"),
+    ("Bar", _SBS_ROWS, _SBS_COLS,
+     "<encodings><color column='[federated.abc].[Multiple Values]' /></encodings>"),
+    ("Line", _SBS_ROWS, _SBS_COLS, ""),
+], ids=["names-outermost", "two-grouping-dims", "continuous-pill-before-names",
+        "measure-before-names", "measure-between-dimension-and-names",
+        "dimension-concatenated-with-names", "dimension-before-values",
+        "dimension-after-values", "dimension-on-colour", "dimension-on-detail",
+        "dimension-on-tooltip", "dimension-on-label", "measure-on-size", "measure-on-colour",
+        "disaggregated-measure-on-tooltip", "date-part-on-tooltip", "unresolved-pill-on-tooltip",
+        "dimension-on-detail-in-second-pane", "values-on-colour", "line-mark"])
+def test_measure_values_names_shapes_that_pane_or_split_stay_deferred(mark, rows, cols, encodings):
+    # Each shape adds panes or axes, splits or restyles every bar on the Marks card, or uses a
+    # non-bar mark, so it is not the shared-axis grouped bar chart and keeps the deferral.
+    ws = _worksheet("Panes", mark, rows=rows, cols=cols,
+                    deps_extra=_INST + _TMN_QK + _NONE_SALES_QK,
+                    encodings=encodings, filters=_MV_BOTH)
+    ir = parse_twb(_workbook(ws))
+    assert ir["worksheets"][0]["visual_type"] == "unsupported"
+    assert "measure_names_axis_series" not in ir["worksheets"][0]
+    assert any("small multiples" in x["reason"] for x in ir["warnings"])
+
+
 def test_measure_values_member_order_follows_filter_document_order():
     # the filter lists Profit before Sales -> the value well must honour that order
     enc = "<encodings><text column='[federated.abc].[Multiple Values]' /></encodings>"
