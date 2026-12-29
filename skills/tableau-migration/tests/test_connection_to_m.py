@@ -3952,6 +3952,156 @@ def test_locale_dependent_relations_is_silent_for_a_modern_workbook():
     assert _C.locale_dependent_flatfile_relations(d) == []
 
 
+# -- declared text-file locale: Tableau's own parse rule, not a guess from the data --------------
+# A textscan relation records how Tableau parses the file: <columns locale='en_US'
+# character-set='UTF-8'>. Sniffing alone read US thousands-grouped integers ("512,300") as comma
+# decimals and pinned "de-DE", under which 512,300 parses as 512.3 and 2,031,950 is not a number.
+# Fictitious data; the true Sales total is 2,637,850.
+
+_US_GROUPED_CSV = (
+    "Order Date,Region,Sales\n"
+    '1/5/2024 0:00,North,"512,300"\n'
+    '1/6/2024 0:00,South,"86,475"\n'
+    '1/7/2024 0:00,East,"2,031,950"\n'
+    '1/8/2024 0:00,West,"7,125"\n'
+)
+_US_DOT_CSV = (
+    "Order Date,Region,Sales\n"
+    "1/5/2024 0:00,North,512300.00\n"
+    "1/6/2024 0:00,South,86475.00\n"
+    "1/7/2024 0:00,East,2031950.00\n"
+    "1/8/2024 0:00,West,7125.00\n"
+)
+
+_DECLARED_LOCALE_TDS = """<?xml version='1.0' encoding='utf-8' ?>
+<datasource caption='Orders' inline='true' name='federated.repro0001' version='18.1'>
+  <connection class='federated'>
+    <named-connections>
+      <named-connection caption='orders' name='textscan.repro0001'>
+        <connection class='textscan' directory='Data/Orders' filename='orders.csv' server='' />
+      </named-connection>
+    </named-connections>
+    <relation connection='textscan.repro0001' name='orders.csv' table='[orders#csv]' type='table'>
+      <columns character-set='UTF-8' header='yes' locale='en_US' separator=','>
+        <column datatype='datetime' name='Order Date' ordinal='0' />
+        <column datatype='string' name='Region' ordinal='1' />
+        <column datatype='integer' name='Sales' ordinal='2' />
+      </columns>
+    </relation>
+    <metadata-records>
+      <metadata-record class='column'>
+        <remote-name>Order Date</remote-name><local-name>[Order Date]</local-name>
+        <parent-name>[orders.csv]</parent-name><local-type>datetime</local-type>
+      </metadata-record>
+      <metadata-record class='column'>
+        <remote-name>Region</remote-name><local-name>[Region]</local-name>
+        <parent-name>[orders.csv]</parent-name><local-type>string</local-type>
+      </metadata-record>
+      <metadata-record class='column'>
+        <remote-name>Sales</remote-name><local-name>[Sales]</local-name>
+        <parent-name>[orders.csv]</parent-name><local-type>integer</local-type>
+      </metadata-record>
+    </metadata-records>
+  </connection>
+</datasource>"""
+
+
+def test_the_declared_locale_is_the_culture_of_a_user_csv(tmp_path):
+    grouped = _csv(tmp_path, "orders.csv", _US_GROUPED_CSV)
+    assert _C.flatfile_culture(grouped, "Csv.Document", {"declared_locale": "en_US"}) == (
+        "en-US", "declared-locale")
+    # dot-decimal control: the same culture whether declared or sniffed
+    dot = _csv(tmp_path, "orders_dot.csv", _US_DOT_CSV)
+    assert _C.flatfile_culture(dot, "Csv.Document") == ("en-US", "sniffed-dot")
+    assert _C.flatfile_culture(dot, "Csv.Document", {"declared_locale": "en_US"}) == (
+        "en-US", "declared-locale")
+    eu = _csv(tmp_path, "eu.csv", 'A,B\n"1.234,56","7.890,12"\n')
+    assert _C.flatfile_culture(eu, "Csv.Document", {"declared_locale": "de_DE"}) == (
+        "de-DE", "declared-locale")
+
+
+def test_a_single_thousands_group_is_not_comma_decimal_evidence(tmp_path):
+    # "512,300" is equally a US grouped integer and a three-decimal comma number.
+    grouped = _csv(tmp_path, "orders.csv", _US_GROUPED_CSV)
+    assert _C._sniff_csv_decimal_convention(grouped) is None
+    assert _C.flatfile_culture(grouped, "Csv.Document") == (None, "inconclusive")
+    negative = _csv(tmp_path, "neg.csv", 'Region,Sales\nNorth,"-512,300"\nSouth,"-86,475"\n')
+    assert _C._sniff_csv_decimal_convention(negative) is None
+    # ...but a leading zero cannot be a thousands group, so "0,125" is still comma evidence
+    rates = _csv(tmp_path, "rates.csv", 'Region,Rate\nNorth,"1,250"\nSouth,"0,125"\n')
+    assert _C._sniff_csv_decimal_convention(rates) == "comma"
+
+
+def test_a_declared_locale_never_overrides_the_engines_own_csv_or_a_malformed_value(tmp_path):
+    dot = _csv(tmp_path, "x.csv", _US_DOT_CSV)
+    assert _C.flatfile_culture(
+        dot, "Csv.Document", {"engine_written_csv": True, "declared_locale": "de_DE"}) == (
+        "en-US", "engine-written")
+    for bad in ("", "1033", "en_US_POSIX", " en_US ", "en-US", "en_us"):
+        assert _C.flatfile_culture(dot, "Csv.Document", {"declared_locale": bad}) == (
+            "en-US", "sniffed-dot"), bad
+
+
+def test_csv_encoding_follows_only_a_declared_utf8(tmp_path):
+    p = _csv(tmp_path, "x.csv", _US_DOT_CSV)
+    cols = [{"remote_name": "Sales", "model_name": "Sales", "tmdl_type": "double"}]
+    for charset, expected in (("UTF-8", 65001), ("utf-8", 65001), ("UTF-16", 1252),
+                              ("windows-1252", 1252), (None, 1252)):
+        rel = {"kind": "table", "name": "T", "flatfile_path": p, "columns": cols}
+        if charset is not None:
+            rel["declared_character_set"] = charset
+        m = _C.emit_flatfile_source(rel, {"flatfile_path": p}, "textscan")
+        assert f"Encoding={expected}," in m, charset
+
+
+def test_parse_records_the_text_file_format_and_the_emitter_honours_it(tmp_path):
+    d = _C.parse_tds(_DECLARED_LOCALE_TDS)
+    rel = next(r for r in d["relations"] if r["kind"] == "table")
+    assert rel["declared_locale"] == "en_US"
+    assert rel["declared_character_set"] == "UTF-8"
+    landed = _csv(tmp_path, "orders.csv", _US_GROUPED_CSV)
+    m = _C.emit_flatfile_source({**rel, "flatfile_path": landed}, rel.get("connection") or d,
+                                "textscan")
+    assert "[Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]" in m
+    assert '{"Sales", Int64.Type}}, "en-US")' in m
+    assert "de-DE" not in m
+
+
+def _declared(relations):
+    return [(r.get("name"), r.get("declared_locale"), r.get("declared_character_set"))
+            for r in relations if r.get("kind") == "table"]
+
+
+def test_a_union_and_a_duplicated_relation_keep_the_declared_format():
+    member = ("<relation connection='textscan.repro0001' name='{n}' table='[{t}]' type='table'>"
+              "<columns character-set='UTF-8' header='yes' locale='{loc}' separator=','>"
+              "<column datatype='integer' name='Sales' ordinal='0' /></columns></relation>")
+    union = ("<relation all='true' name='orders.csv+' type='union'>"
+             + member.format(n="orders.csv", t="orders#csv", loc="en_US")
+             + member.format(n="orders2.csv", t="orders2#csv", loc="{loc2}")
+             + "</relation>")
+    single = re.search(r"<relation connection=.*?</relation>", _DECLARED_LOCALE_TDS,
+                       re.DOTALL).group(0)
+    union_tds = _DECLARED_LOCALE_TDS.replace(single, union).replace("[orders.csv]", "[orders.csv+]")
+    d = _C.parse_tds(union_tds.replace("{loc2}", "en_US"))
+    assert _declared(d["relations"]) == [("orders.csv+", "en_US", "UTF-8")]
+    # members that disagree declare nothing for the union, so it falls back to the sniff
+    d = _C.parse_tds(union_tds.replace("{loc2}", "de_DE"))
+    assert _declared(d["relations"]) == [("orders.csv+", None, "UTF-8")]
+    # ...and so does a member that declares nothing
+    no_loc2 = union_tds.replace(" locale='{loc2}'", "")
+    assert "{loc2}" not in no_loc2
+    assert _declared(_C.parse_tds(no_loc2)["relations"]) == [("orders.csv+", None, "UTF-8")]
+    # a logical copy WITHOUT <columns> that precedes the physical one must not erase it
+    logical = ("<object-graph><objects><object caption='orders.csv' id='o'><properties context=''>"
+               "<relation connection='textscan.repro0001' name='orders.csv' table='[orders#csv]' "
+               "type='table' /></properties></object></objects></object-graph>")
+    dup_tds = _DECLARED_LOCALE_TDS.replace("  <connection class='federated'>",
+                                           logical + "\n  <connection class='federated'>", 1)
+    assert logical in dup_tds
+    assert _declared(_C.parse_tds(dup_tds)["relations"]) == [("orders.csv", "en_US", "UTF-8")]
+
+
 # -- multi-table extract: type each relation from its OWN parent (issue #104) -------------------
 # A single-table extract COLLAPSES onto its one materialised table. A multi-table extract correctly
 # refuses to collapse -- folding three tables onto one would discard two -- but that refusal used to

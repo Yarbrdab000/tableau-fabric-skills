@@ -7191,6 +7191,19 @@ def _extract_base_key(norm_key):
     return _EXTRACT_GUID_RE.sub("", key)
 
 
+def _rebind_to_local_csv(relation, csv_path):
+    """Point ``relation`` at a local CSV that is NOT the file Tableau parsed.
+
+    The relation's declared locale / character set describe that original file; this CSV is an
+    extract the engine re-rendered (invariant dot-decimal UTF-8) or a file the user brought, so the
+    declaration is dropped and the emitter treats the CSV exactly as before. A relation still bound to
+    its own landed file keeps the declaration.
+    """
+    relation["flatfile_path"] = csv_path
+    relation.pop("declared_locale", None)
+    relation.pop("declared_character_set", None)
+
+
 def _match_csv_path(relation, csv_index, *, single_default=None):
     """Resolve the local CSV path for one relation from a ``{normalized_name: path}`` index.
 
@@ -7801,7 +7814,7 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
         csv_path = _match_csv_path(rel, csv_index, single_default=single_default)
         rel2 = {**rel, "connection": None}  # one CSV connection -> no per-table routing
         if csv_path:
-            rel2["flatfile_path"] = csv_path
+            _rebind_to_local_csv(rel2, csv_path)
             matched.append({"table": disp, "csv_path": csv_path})
             claimed_paths.add(csv_path)
         else:
@@ -7829,7 +7842,7 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
                      if rb else [])
             if len(cands) == 1:
                 nk, p = cands[0]
-                rel2["flatfile_path"] = p
+                _rebind_to_local_csv(rel2, p)
                 claimed_paths.add(p)
                 matched.append({"table": disp, "csv_path": p})
                 extract_guid_fallback.append({"table": disp, "csv_path": p, "hyper_table": nk})

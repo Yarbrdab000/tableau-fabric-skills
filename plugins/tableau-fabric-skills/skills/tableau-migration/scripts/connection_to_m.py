@@ -1795,6 +1795,12 @@ def _union_container_relation(rel, cols, nc_map=None):
         conn = nc_map.get(refs[0])
         if conn:
             entry["connection"] = conn
+    # Likewise the text-file format: only a value every member declares identically is the union's.
+    formats = [_declared_text_format(m) for m in members]
+    for key in ("declared_locale", "declared_character_set"):
+        values = {f.get(key) for f in formats}
+        if len(values) == 1 and None not in values:
+            entry[key] = values.pop()
     return entry
 
 
@@ -1946,6 +1952,12 @@ def _extract_relations(datasource, cols_by_parent, nc_map=None):
                     relations[idx] = entry
                 elif not prev.get("connection") and entry.get("connection"):
                     prev["connection"] = entry["connection"]
+                # Nor the declared text-file format, whichever copy carried it.
+                kept = relations[idx]
+                dropped = prev if kept is entry else entry
+                for fmt_key in ("declared_locale", "declared_character_set"):
+                    if dropped.get(fmt_key) and not kept.get(fmt_key):
+                        kept[fmt_key] = dropped[fmt_key]
                 continue
             table_index[key] = len(relations)
         relations.append(entry)
@@ -2009,8 +2021,26 @@ def _classify_relation(rel, cols_by_parent, nc_map=None):
         }
         if conn:
             entry["connection"] = conn
+        entry.update(_declared_text_format(rel))
         return entry
     return {"kind": "unknown", "name": name, "raw_table": rel.get("table")}
+
+
+def _declared_text_format(rel):
+    """``declared_locale`` / ``declared_character_set`` from a text-file relation's ``<columns>``.
+
+    Tableau records how it PARSES a text file there (``locale='en_US' character-set='UTF-8'``). Kept
+    verbatim so the flat-file emitter can reproduce that parse instead of guessing it from the data.
+    """
+    fmt = next(iter(_children_local(rel, "columns")), None)
+    if fmt is None:
+        return {}
+    out = {}
+    if fmt.get("locale"):
+        out["declared_locale"] = fmt.get("locale")
+    if fmt.get("character-set"):
+        out["declared_character_set"] = fmt.get("character-set")
+    return out
 
 
 def _table_display(rel):
@@ -3614,6 +3644,21 @@ INVARIANT_CSV_CULTURE = "en-US"
 # never a group separator. Anything else in a decimal column means the file was NOT written by us.
 _INVARIANT_DECIMAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _COMMA_DECIMAL_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})*,\d+$|^-?\d+,\d+$")
+# ``512,300`` is a US thousands-grouped integer just as much as a three-decimal comma number, so on
+# its own it says nothing about the convention. (``0,125`` cannot be a thousands group.)
+_AMBIGUOUS_GROUPED_RE = re.compile(r"^-?[1-9]\d{0,2},\d{3}$")
+# A Tableau text-file locale as written on ``<columns locale=...>`` (``en_US``, ``de_DE``).
+_TABLEAU_LOCALE_RE = re.compile(r"^([a-z]{2,3})_([A-Z]{2})$")
+
+
+def _declared_culture(relation):
+    """The M culture for the locale a text-file relation DECLARES (``en_US`` -> ``en-US``), or None.
+
+    Anything that is not a plain ``language_REGION`` pair returns None so the caller falls back to
+    sniffing rather than passing an unknown culture name to Power Query.
+    """
+    m = _TABLEAU_LOCALE_RE.match((relation or {}).get("declared_locale") or "")
+    return f"{m.group(1)}-{m.group(2)}" if m else None
 
 
 def _sniff_csv_decimal_convention(path, sample_bytes=65536):
@@ -3656,7 +3701,7 @@ def _sniff_csv_decimal_convention(path, sample_bytes=65536):
                 continue
             if _INVARIANT_DECIMAL_RE.match(cell) and "." in cell:
                 dot += 1
-            elif _COMMA_DECIMAL_RE.match(cell):
+            elif _COMMA_DECIMAL_RE.match(cell) and not _AMBIGUOUS_GROUPED_RE.match(cell):
                 comma += 1
     if dot and not comma:
         return "dot"
@@ -3678,8 +3723,11 @@ def flatfile_culture(path, connector, relation=None):
 
     * **A CSV this engine wrote** (an extract materialised through ``hyper_reader``) -- rendering is
       ours and is invariant, so ``en-US`` is provably correct and the artifact becomes portable.
-    * **A user's CSV** -- ``Csv.Document`` passes the file's text through unchanged, so the
-      convention is a property of the file and is sniffed from it. A dot-decimal file gets ``en-US``;
+    * **A user's CSV** -- Tableau parses it with the locale the relation declares
+      (``<columns locale='en_US'>``, the Text File Properties locale that "tells Tableau which decimal
+      and thousands separator to use"), so that locale is the culture: ``en_US`` -> ``en-US``. Only
+      when nothing usable is declared is the convention sniffed from the file, because
+      ``Csv.Document`` passes the file's text through unchanged. A dot-decimal file gets ``en-US``;
       a comma-decimal file gets ``de-DE``. An inconclusive sniff yields ``None``.
     * **A legacy ACE workbook** (``.xls``/``.xlsb`` via ``Excel.Workbook``) -- the reader returns
       cells as text ALREADY RENDERED in the host's locale, which is not observable at generation
@@ -3697,6 +3745,9 @@ def flatfile_culture(path, connector, relation=None):
         return None, "not-a-text-source"
     if rel.get("engine_written_csv") or rel.get("materialised_csv"):
         return INVARIANT_CSV_CULTURE, "engine-written"
+    declared = _declared_culture(rel)
+    if declared:
+        return declared, "declared-locale"
     convention = _sniff_csv_decimal_convention(path)
     if convention == "dot":
         return INVARIANT_CSV_CULTURE, "sniffed-dot"
@@ -4309,9 +4360,12 @@ def emit_flatfile_source(relation, conn, cls):
         steps.append(f'Navigation = Source{{[Schema="", Item="{table}"]}}[Data]')
         prev = "Navigation"
     else:  # Csv.Document
+        # 65001 only when the relation declares UTF-8 (Tableau's character set "describes the text
+        # file encoding"); everything else keeps the historical 1252.
+        utf8 = (relation.get("declared_character_set") or "").lower() == "utf-8"
         steps.append(
             f'Source = Csv.Document({contents}, '
-            '[Delimiter=",", Encoding=1252, QuoteStyle=QuoteStyle.Csv])')
+            f'[Delimiter=",", Encoding={65001 if utf8 else 1252}, QuoteStyle=QuoteStyle.Csv])')
         steps.append("Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true])")
         prev = "Promoted"
 

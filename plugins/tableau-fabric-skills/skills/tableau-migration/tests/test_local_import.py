@@ -301,6 +301,87 @@ def test_assemble_local_import_model_directly(tmp_path):
     assert result["report"]["storage_decision"]["connector"] == "Csv.Document"
 
 
+DE_DECLARED_TDS = """<?xml version='1.0' encoding='utf-8' ?>
+<datasource formatted-name='Orders' inline='true' version='18.1'>
+  <connection class='federated'>
+    <named-connections>
+      <named-connection caption='orders' name='textscan.de01'>
+        <connection class='textscan' directory='Data/Orders' filename='orders.csv' />
+      </named-connection>
+    </named-connections>
+    <relation connection='textscan.de01' name='Orders' table='[orders#csv]' type='table'>
+      <columns character-set='UTF-8' header='yes' locale='de_DE' separator=','>
+        <column datatype='string' name='Region' ordinal='0' />
+        <column datatype='real' name='Sales' ordinal='1' />
+      </columns>
+    </relation>
+    <metadata-records>
+      <metadata-record class='column'>
+        <remote-name>Region</remote-name><local-name>[Region]</local-name>
+        <parent-name>[Orders]</parent-name><local-type>string</local-type>
+      </metadata-record>
+      <metadata-record class='column'>
+        <remote-name>Sales</remote-name><local-name>[Sales]</local-name>
+        <parent-name>[Orders]</parent-name><local-type>real</local-type>
+      </metadata-record>
+    </metadata-records>
+  </connection>
+</datasource>"""
+
+
+def _csv_partition_lines(result, table):
+    tmdl = result["parts"][f"definition/tables/{table}.tmdl"]
+    source = next(ln.strip() for ln in tmdl.splitlines() if "Csv.Document(" in ln)
+    typed = next(ln.strip() for ln in tmdl.splitlines() if "Table.TransformColumnTypes(" in ln)
+    return source, typed
+
+
+def test_local_csv_does_not_inherit_the_original_files_declared_format(tmp_path):
+    # The declared locale/charset describe the file Tableau parsed, not the CSV bound here (an
+    # extract hyper_reader re-rendered as invariant dot-decimal UTF-8, or one the user brought).
+    # Pinning the original's de-DE on that CSV would read 261.96 as 26196 (#110).
+    from connection_to_m import parse_tds
+    csv_path = _write_csv(str(tmp_path / "orders.csv"), ["Region", "Sales"], [["West", "261.96"]])
+    other = _write_csv(str(tmp_path / "other.csv"), ["K"], [[1]])
+    guid = "ecfca1fb690a41fe803bc071773ba862"
+    sources = set()
+    # bound by name, and through the extract-GUID fallback (two CSVs, so no single-table default)
+    bindings = ({"Orders": csv_path}, {f'"Extract"."Orders_{guid}"': csv_path, "Other": other})
+    for charset in ("UTF-8", "windows-1252"):
+        desc = parse_tds(DE_DECLARED_TDS.replace("character-set='UTF-8'",
+                                                 f"character-set='{charset}'"))
+        assert [(r.get("declared_locale"), r.get("declared_character_set"))
+                for r in desc["relations"]] == [("de_DE", charset)]
+        for tcp, via_guid in zip(bindings, (False, True)):
+            result = A.assemble_local_import_model(desc, model_name="Orders", table_csv_paths=tcp)
+            li = result["report"]["local_import"]
+            assert li["matched_count"] == 1
+            assert bool(li["extract_guid_fallback"]) is via_guid
+            source, typed = _csv_partition_lines(result, "Orders")
+            assert "orders.csv" in source
+            assert typed.endswith('{{"Region", type text}, {"Sales", type number}}, "en-US")'), typed
+            sources.add(source)
+    # the original file's character set does not decide how this CSV is read
+    assert len(sources) == 1, sources
+
+
+def test_a_relation_still_on_its_own_file_keeps_its_declared_format(tmp_path):
+    # A combined workbook lands each island's ORIGINAL file on its relation before the local CSV
+    # path runs; that relation is not rebound, so Tableau's declaration still applies to it.
+    from connection_to_m import parse_tds
+    desc = parse_tds(DE_DECLARED_TDS.replace("locale='de_DE'", "locale='en_US'"))
+    own = _write_csv(str(tmp_path / "own" / "orders.csv"), ["Region", "Sales"],
+                     [["North", "512,300"], ["South", "86,475"]])
+    desc["relations"][0]["flatfile_path"] = own
+    others = {"IslandA": _write_csv(str(tmp_path / "a.csv"), ["K"], [[1]]),
+              "IslandB": _write_csv(str(tmp_path / "b.csv"), ["K"], [[2]])}
+    result = A.assemble_local_import_model(desc, model_name="Orders", table_csv_paths=others)
+    assert result["report"]["local_import"]["unmatched_tables"] == ["Orders"]
+    source, typed = _csv_partition_lines(result, "Orders")
+    assert "orders.csv" in source and "Encoding=65001," in source
+    assert typed.endswith('"en-US")'), typed
+
+
 # -- extract-GUID fallback: relation <-> Hyper table identity binding ---------------------------
 # A Tableau .hyper names every table ``<sheet>_<32-hex-GUID>``; the Hyper reader surfaces those as
 # schema-qualified identities (``"Extract"."Orders_<guid>"``) and writes ``Extract_Orders_<guid>.csv``.
