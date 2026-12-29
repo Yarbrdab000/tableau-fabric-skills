@@ -5313,6 +5313,99 @@ def test_measure_values_with_names_on_color_binds_all_measures_no_dangling_ref()
     assert "Measure Names" not in blob and "Multiple Values" not in blob
 
 
+_MV_NAMES_TOKEN = "[federated.abc].[:Measure Names]"
+_MV_VALUES_TOKEN = "[federated.abc].[Multiple Values]"
+_MV_CATEGORY_TOKEN = "[federated.abc].[none:Category:nk]"
+
+
+def _shared_axis_bar(*, horizontal=False, operator="/", group=None, value=_MV_VALUES_TOKEN,
+                     marks="", members=None, deps_extra="", pane_extra="", mark="Bar"):
+    group = group or f"({_MV_CATEGORY_TOKEN} {operator} {_MV_NAMES_TOKEN})"
+    rows, cols = (group, value) if horizontal else (value, group)
+    return _worksheet(
+        "Shared scale", mark, rows, cols, deps_extra=_INST_AVG + deps_extra,
+        encodings=f"<encodings>{marks}</encodings>", pane_extra=pane_extra,
+        filters=_mv_filter(members if members is not None else ["sum:Profit:qk", "avg:Sales:qk"]))
+
+
+@pytest.mark.parametrize(("horizontal", "operator", "authored_legend", "vtype"), [
+    (False, "/", True, "clusteredColumnChart"),
+    (True, "*", False, "clusteredBarChart"),
+])
+def test_measure_names_inside_a_dimension_rebuilds_bars_on_one_shared_axis(
+        horizontal, operator, authored_legend, vtype):
+    ws = _shared_axis_bar(
+        horizontal=horizontal, operator=operator,
+        marks=f"<color column='{_MV_NAMES_TOKEN}'/>" if authored_legend else "")
+    zone = _color_zone("Shared scale", 85000, 0, 15000, 100000).replace(
+        "[federated.abc].[none:Region:nk]", _MV_NAMES_TOKEN) if authored_legend else ""
+    wb = _workbook(ws, _legend_dash("Shared scale", zone))
+    alias = ("<column name='[:Measure Names]'><aliases>"
+             "<alias key='&quot;[federated.abc].[avg:Sales:qk]&quot;' value='Mean Sales'/>"
+             "</aliases></column>")
+    res = migrate_twb_to_pbir(wb.replace("</datasource>", alias + "</datasource>", 1))
+    [visual] = _visual_parts(res["parts"]).values()
+    assert visual["visual"]["visualType"] == vtype
+    state = _query_state(visual)
+    assert set(state) == {"Category", "Y"}
+    assert [p["queryRef"] for p in state["Category"]["projections"]] == ["Orders.Category"]
+    y = state["Y"]["projections"]
+    assert [p["queryRef"] for p in y] == ["Sum(Orders.Profit)", "Avg(Orders.Sales_Amount)"]
+    assert [p["field"]["Aggregation"]["Function"] for p in y] == [0, 1]
+    assert y[1]["displayName"] == "Mean Sales"
+    legend = visual["visual"]["objects"]["legend"][0]["properties"]
+    assert legend["show"]["expr"]["Literal"]["Value"] == "true"
+    assert legend["position"]["expr"]["Literal"]["Value"] == ("'Right'" if authored_legend else "'Top'")
+    assert not res["warnings"]
+
+
+def test_clustered_measure_values_keeps_bar_grain_when_a_tooltip_has_an_aggregate():
+    ws = _shared_axis_bar(marks="<tooltip column='[federated.abc].[sum:Sales:qk]'/>")
+    res = migrate_twb_to_pbir(_workbook(ws))
+    [visual] = _visual_parts(res["parts"]).values()
+    assert set(_query_state(visual)) == {"Category", "Y"}
+    assert any("mark fields on tooltip were not rebuilt" in w["reason"] for w in res["warnings"])
+
+
+@pytest.mark.parametrize(("variant", "reason"), [
+    ({"operator": "+"}, "small multiples"),
+    ({"group": f"({_MV_NAMES_TOKEN} / {_MV_CATEGORY_TOKEN})"}, "small multiples"),
+    ({"value": f"({_MV_VALUES_TOKEN} / [federated.abc].[none:Region:nk])"}, "small multiples"),
+    ({"group": _MV_NAMES_TOKEN}, "small multiples"),
+    ({"mark": "Line"}, "small multiples"),
+    ({"marks": "<lod column='[federated.abc].[none:Region:nk]'/>"}, "lod encoding"),
+    ({"marks": "<color column='[federated.abc].[sum:Sales:qk]'/>"}, "color encoding"),
+    ({"marks": f"<color column='{_MV_VALUES_TOKEN}'/>"}, "color encoding"),
+    ({"marks": f"<size column='{_MV_VALUES_TOKEN}'/>"}, "size encoding"),
+    ({"marks": f"<size column='{_MV_NAMES_TOKEN}'/>"}, "size encoding"),
+    ({"group": f"([federated.abc].[none:Category:qk] / {_MV_NAMES_TOKEN})",
+      "deps_extra": _CI_CAT.replace("none:Category:nk", "none:Category:qk")}, "discrete dimension"),
+    ({"pane_extra": "</pane><pane><mark class='Bar'/>"}, "more than one mark pane"),
+    ({"members": ["sum:Profit:qk", "avg:Sales:qk", "sum:Missing:qk"]}, "all Measure Values members"),
+])
+def test_clustered_measure_values_does_not_flatten_a_pane_or_drop_an_encoding(variant, reason):
+    res = migrate_twb_to_pbir(_workbook(_shared_axis_bar(**variant)))
+    assert _visual_parts(res["parts"]) == {}
+    assert any(reason in w["reason"] for w in res["warnings"])
+
+
+def test_clustered_measure_values_does_not_plot_the_raw_value_of_a_view_calculation():
+    pct = ("<column-instance column='[Sales]' derivation='Sum' name='[pcto:sum:Sales:qk]' "
+           "pivot='key' type='quantitative'><table-calc type='PctTotal' ordering-type='Columns'/>"
+           "</column-instance>")
+    res = migrate_twb_to_pbir(_workbook(_shared_axis_bar(
+        members=["sum:Sales:qk", "pcto:sum:Sales:qk"], deps_extra=pct)))
+    assert _visual_parts(res["parts"]) == {}
+    assert any("without view-level calculations" in w["reason"] for w in res["warnings"])
+
+
+def test_clustered_measure_values_does_not_collapse_two_members_at_the_model_rebind():
+    wb = _workbook(_shared_axis_bar(members=["sum:Sales:qk", "sum:Profit:qk"]))
+    res = migrate_twb_to_pbir(wb, field_map={"Profit": {"entity": "Orders", "property": "Sales_Amount"}})
+    assert _visual_parts(res["parts"]) == {}
+    assert any("lost distinct Measure Values bindings" in w["reason"] for w in res["warnings"])
+
+
 def test_measure_values_path_hack_keeps_line_drops_dummy_defers_bar_reinterpretation():
     # Line mark + Measure Names on Path + a dummy 0 constant member: Tier-1 stays mark-faithful
     # -> drop the constant spacer, bind the one real measure, KEEP the line; line->bar

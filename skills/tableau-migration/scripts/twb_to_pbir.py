@@ -3648,7 +3648,8 @@ def _sort_from_measure_token(token, direction, ds_default, base_cols, instances,
 _NUM_LITERAL_RE = re.compile(r"^[-+]?\d+(\.\d*)?$")
 _PARAM_SWAP_RE = re.compile(r"(?is)\b(?:case|if)\b.*?\[Parameters\]\.")
 _MV_VALUE_TOKENS = ("[Multiple Values]", ":Measure Values]")
-# real chart marks for which Measure Names on an axis means small-multiples-by-measure (M1.2).
+_MV_VALUE_IDS = {"Multiple Values", ":Measure Values"}
+# Chart marks whose unhandled Measure Names shelf layouts remain deferred.
 _MV_CHART_MARKS = {"bar", "line", "area", "circle", "square", "shape", "point", "pie", "gantt"}
 
 
@@ -3730,6 +3731,54 @@ def _mv_shelf_locations(rows_text, cols_text, pane):
         for child in list(holder):
             mark(_local(child.tag), child.get("column"))
     return locs
+
+
+def _mv_cluster_source(locs, rows_text, cols_text):
+    """Recognize one shared value axis crossed with (dimension / Measure Names), or decline."""
+    texts = {"rows": rows_text, "cols": cols_text}
+    names_at, values_at = locs["names"], locs["values"]
+    if names_at not in texts or values_at not in texts or names_at == values_at:
+        return None
+    category_expr = texts[names_at].strip()
+    if category_expr.startswith("(") and category_expr.endswith(")"):
+        category_expr = category_expr[1:-1].strip()
+    pair = re.fullmatch(rf"({_TOKEN_RE.pattern})\s*[/\*]\s*({_TOKEN_RE.pattern})", category_expr)
+    value = _TOKEN_RE.fullmatch(texts[values_at].strip())
+    if pair is None or value is None:
+        return None
+    ds, category = _split_token(pair[1])
+    names_ds, names = _split_token(pair[2])
+    values_ds, values = _split_token(value[0])
+    if ds == names_ds == values_ds and names == ":Measure Names" and values in _MV_VALUE_IDS:
+        return ds, category
+    return None
+
+
+def _mv_cluster_scalar(field):
+    return (field and field.get("kind") == "value"
+            and field.get("binding") in ("aggregation", "measure")
+            and field.get("derivation") not in (None, "", "None")
+            and not _is_view_level_calc(field))
+
+
+def _mv_cluster_marks(panes, ds, resolve):
+    """Reject alternate mark grain/encodings; identify scalar mark fields outside the axes."""
+    if len(panes) != 1:
+        return None, "more than one mark pane"
+    extra = set()
+    holder = _first(panes[0], "encodings")
+    for enc in (holder if holder is not None else ()):
+        role = _local(enc.tag)
+        match = _TOKEN_RE.fullmatch((enc.get("column") or "").strip())
+        enc_ds, token = _split_token(match[0]) if match else (None, None)
+        if enc_ds == ds and role == "color" and token == ":Measure Names":
+            continue
+        if (enc_ds != ds or role not in ("label", "text", "tooltip", "lod", "detail", "level-of-detail")
+                or (token not in _MV_VALUE_IDS and not _mv_cluster_scalar(resolve(enc_ds, token)))):
+            return None, f"the {role} encoding changes the marks or cannot be bound as a scalar"
+        if token not in _MV_VALUE_IDS:
+            extra.add(role)
+    return extra, None
 
 
 def _placed_instance_ids(rows_text, cols_text, panes):
@@ -3926,7 +3975,7 @@ def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_ca
                             worksheet, warnings, internal_fields=None,
                             measure_binding=None, row_count_binding=None, column_binding=None,
                             date_binding=None, used_instances=None, workbook_root=None,
-                            member_fields_out=None):
+                            member_fields_out=None, require_all=False):
     """Resolve the ordered Measure Values members to value fields.
 
     Drops numeric-literal dummy spacers (the path-hack constant). Returns
@@ -3973,6 +4022,8 @@ def _resolve_measure_values(view, ds_default, base_cols, instances, index, ds_ca
         # it reproduces the source column order instead of scattering the calcs to the end.
         members.sort(key=lambda f: ((f.get("caption") or "").strip().casefold(),
                                     (f.get("caption") or "").strip()))
+    if require_all and not has_param_swap and status in ("ok", "all") and len(members) != len(member_ids):
+        status = "incomplete"
     return members, dummy_count, has_param_swap, status
 
 
@@ -4033,6 +4084,11 @@ def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, stat
     if status == "unbound_selector":
         return VT_UNSUPPORTED, None, None
 
+    if status == "incomplete":
+        warnings.append(_warn("worksheet", worksheet,
+                              "side-by-side bars require all Measure Values members to resolve (skipped)"))
+        return VT_UNSUPPORTED, None, None
+
     if not members:
         detail = "no member list found" if status == "none" else "no listed member resolved to a value"
         warnings.append(_warn(
@@ -4091,8 +4147,8 @@ def _route_measure_values(mark, locs, members, dummy_count, has_param_swap, stat
                 f"no dimension to plot a line, bound {len(members)} measure(s) as a card")
         return VT_CARD, "cols", note
 
-    # Measure Names on Rows/Columns against a real chart mark splits the chart into one pane per
-    # measure (small multiples) -> deferred to the trellis pass rather than silently flattened.
+    # Other axis placements can split the view into measure panes. Do not flatten those into
+    # grouped bars just because their Measure Values members are available.
     if names_at in ("rows", "cols") and m in _MV_CHART_MARKS and not values_on_text:
         warnings.append(_warn(
             "worksheet", worksheet,
@@ -6520,11 +6576,14 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
     lollipop_color = None
     mv_color_scales = []
     mv_status = None
+    mv_axis_series = False
     if uses_mv:
         # Measure Values/Names (M1.0): expand [Measure Values] to its ordered member measures in
         # the value well and route by mark + where the (implicit) Measure Names pill sits. The
         # member value fields join the IR shelves so the existing emitter binds them unchanged.
         locs = _mv_shelf_locations(rows_text, cols_text, pane)
+        cluster = (_mv_cluster_source(locs, rows_text, cols_text)
+                   if (mark or "").strip().lower() == "bar" else None)
         member_fields = []
         members, dummy_count, has_param_swap, mv_status = _resolve_measure_values(
             view, ds_default, base_cols, instances, index, ds_caption, name, warnings,
@@ -6542,12 +6601,51 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
             # being mistaken for a displayed Measure Values column.
             used_instances=_placed_instance_ids(rows_text, cols_text, all_panes),
             workbook_root=workbook_root,
-            member_fields_out=member_fields if locs["values"] in ("text", "label") else None)
-        visual_type, inject_shelf, fidelity_note = _route_measure_values(
-            mark, locs, members, dummy_count, has_param_swap, mv_status,
-            dims_rows, dims_cols, name, warnings,
-            has_model_binding=(measure_binding is not None or column_binding is not None))
+            member_fields_out=member_fields if cluster or locs["values"] in ("text", "label") else None,
+            require_all=cluster is not None)
+        if cluster and not has_param_swap and mv_status in ("ok", "all") and members:
+            cluster_ds, category = cluster
+            dims = dims_cols if locs["names"] == "cols" else dims_rows
+            reason = None
+            if (len(rows) + len(cols) != 1 or len(dims) != 1 or dims[0].get("instance") != category
+                    or dims[0].get("role") != "dimension" or _pill_role_code(dims[0]) not in ("nk", "ok")
+                    or dims[0].get("hierarchy")):
+                reason = "expected one discrete dimension outside Measure Names"
+            elif len(members) < 2:
+                reason = "expected at least two measures"
+            elif any(ds != cluster_ds or not _mv_cluster_scalar(f)
+                     or (f.get("datatype") not in _NUMERIC_TYPES
+                        and f.get("aggregation") not in ("Count", "Cnt", "CntD", "CountD"))
+                     for (ds, _), f in member_fields):
+                reason = "expected numeric measures from the same datasource without view-level calculations"
+            else:
+                extra, reason = _mv_cluster_marks(all_panes, cluster_ds, lambda ds, fid: _resolve_field(
+                    ds, fid, base_cols, instances, index, ds_caption, name, [],
+                    warn_special=False, internal_fields=internal_fields, date_binding=date_binding,
+                    row_count_binding=row_count_binding, measure_binding=measure_binding,
+                    column_binding=column_binding))
+            if reason:
+                visual_type = VT_UNSUPPORTED
+                warnings.append(_warn("worksheet", name, f"side-by-side bars not rebuilt: {reason} (skipped)"))
+            else:
+                mv_axis_series = True
+                inject_shelf = locs["values"]
+                visual_type = VT_COLUMN if inject_shelf == "rows" else VT_BAR
+                fidelity_note = "Measure Values shares one axis; the legend replaces the Measure Names headers"
+                if extra:
+                    warnings.append(_warn("worksheet", name,
+                                          "side-by-side bars use the native series values; additional "
+                                          f"mark fields on {', '.join(sorted(extra))} were not rebuilt"))
+        else:
+            visual_type, inject_shelf, fidelity_note = _route_measure_values(
+                mark, locs, members, dummy_count, has_param_swap, mv_status,
+                dims_rows, dims_cols, name, warnings,
+                has_model_binding=(measure_binding is not None or column_binding is not None))
         if visual_type != VT_UNSUPPORTED:
+            if mv_axis_series:
+                for key, f in member_fields:
+                    if alias := (measure_aliases or {}).get(key):
+                        f["display_name"] = alias
             if member_fields and visual_type in (VT_TABLE, VT_MATRIX):
                 formats = _text_member_formats(table, ds_default)
                 for key, f in member_fields:
@@ -7390,6 +7488,7 @@ def _parse_worksheet(ws, index, ds_caption, warnings, internal_fields=None, date
         "rows": rows,
         "cols": cols,
         "uses_measure_values": uses_mv,
+        **({"measure_names_axis_series": True} if mv_axis_series else {}),
         **({"measure_values_unenumerated": True} if mv_status == "none" else {}),
         "encodings": encodings,
         "filters": filters,
@@ -9940,6 +10039,14 @@ def _build_query_state(ws, model_table, field_map, warnings, month_trunc_binding
         if val:
             state["Y"] = {"projections": _role_projections(
                 val, model_table, field_map, used_refs)}
+        if ws.get("measure_names_axis_series"):
+            projected = (state.get("Y") or {}).get("projections", [])
+            fields = {json.dumps(p["field"], sort_keys=True) for p in projected
+                      if {"Aggregation", "Measure"} & p["field"].keys()}
+            if len(fields) != len(values(rows) + values(cols)):
+                warnings.append(_warn("worksheet", ws["name"],
+                                      "side-by-side bars lost distinct Measure Values bindings (skipped)"))
+                return {}
         if series:
             state["Series"] = {"projections": _role_projections(
                 series, model_table, field_map, used_refs)}
@@ -14620,8 +14727,8 @@ def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     worksheet carries a categorical colour Series OR >= 2 visible measures on ``Y`` (which makes
     Power BI draw a legend by default) yet has NO colour zone on this dashboard -- i.e. the author
     hid per-chart legends (often using a single shared legend image instead) -- UNLESS a secondary
-    rows/cols dimension was promoted out of Category into Series, in which case a compact top
-    legend restores the axis member labels that would otherwise vanish.
+    rows/cols dimension or Measure Names became series, in which case a compact top legend
+    restores the axis member labels that would otherwise vanish.
     """
     y_projs = [p for p in (((state or {}).get("Y") or {}).get("projections") or [])
                if not p.get("hidden")]
@@ -14631,7 +14738,8 @@ def _legend_objects(ws, ws_zone, legend_zones, vtype, state=None):
     lz = next((z for z in (legend_zones or []) if z["worksheet"] == ws["name"]), None)
     fact = {"kind": "legend"}
     if lz is None:
-        if _has_color_series(ws) and _axis_dim_promoted_to_series(ws, state):
+        if ((multi_measure_series and ws.get("measure_names_axis_series"))
+                or (_has_color_series(ws) and _axis_dim_promoted_to_series(ws, state))):
             fact["status"] = "emitted_axis_series_legend"
             fact["position"] = "Top"
             return [{"properties": {

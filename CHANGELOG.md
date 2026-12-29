@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.457.0` -> `2.458.0`): Rebuild Tableau's side-by-side Measure Values bars (proposal #207).**
+  A single discrete dimension outside Measure Names and a shared Measure Values axis now emit
+  a native clustered bar or column chart. Measure projections retain their source aggregates and
+  order; a legend replaces the per-bar measure headers. Shapes that require a different grain,
+  view-level calculation, or unsupported mark encoding are not coerced into clustered bars.
+
 - **`tableau-migration` (skill `2.456.0` -> `2.457.0`): Preserve report assets in Fabric uploads.**
   Deploy PBIR images and themes byte-for-byte, exclude Desktop-only `.pbi` metadata, and stop
   before signing in or uploading if a registered report resource is missing or empty.

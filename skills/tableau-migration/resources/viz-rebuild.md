@@ -253,17 +253,21 @@ The notice is not a data visual. Routing depends on the mark and where the (impl
 | Tableau pattern                                                        | Result                                  |
 | ---------------------------------------------------------------------- | --------------------------------------- |
 | `Measure Names` on **Color** (bar/line/automatic)                      | measures as the **Series** (`column`/`bar`/`line`) |
+| **Side-by-side bars**: one discrete dimension followed by `Measure Names` (`/` or `*`), with `Measure Values` alone on the opposite shelf | `clusteredColumnChart` or `clusteredBarChart`, with the ordered measures sharing one axis |
 | Measures as columns in a text **crosstab** (names on rows/cols, values on text) | `matrix` (native measures-as-columns) |
 | Multiple measures with **no** dimension                                | `multiRowCard`                         |
 | **Path-mark hack** (Line mark + `Measure Names` on **Path**, usually padded by a dummy `0` constant member) | reduced to a faithful `bar`/`column` of the real measure(s); the numeric-literal spacer is dropped |
 
-Two sub-cases are deliberately **deferred** (warn, never a wrong visual):
+For side-by-side bars, the native legend replaces Tableau's per-bar measure headers. The
+dashboard's legend position is preserved when there is a colour legend zone; otherwise a
+compact top legend identifies the measures. Power BI can use distinct series colours even when
+Tableau used a single default colour. Additional scalar mark fields that are not displayed are
+reported; mark encodings that split or resize the bars are not flattened into a simpler chart.
 
-- **`Measure Names` on Rows/Columns against a chart mark** splits the chart into one pane per
-  measure — that is *small multiples* (trellis), handled by a later pass — so it degrades to a
-  warning rather than being silently flattened into one chart.
-- **Parameter-driven swap members** (a `CASE`/`IF` over `[Parameters]`) are a field-parameter
-  pattern; a faithful field-parameter rebuild is deferred and the worksheet warns.
+- **Other `Measure Names` axis layouts**, including multiple dimensions, separate measure panes
+  and dimension-free bars, stay deferred rather than guessing a category or changing the mark grain.
+- **Parameter-driven swap members** (a `CASE`/`IF` over `[Parameters]`) follow the separate
+  Field Parameter or selector-measure path. When no live binding can be confirmed, the worksheet warns.
 
 ### Table/matrix background colour scale (conditional formatting)
 
