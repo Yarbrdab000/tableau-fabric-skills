@@ -128,6 +128,18 @@ relation kind:
 | `textscan` / `csv` | `Csv.Document` | Flat file (needs path) |
 | anything else | — | Fall back to land-to-Delta |
 
+**Delimited text imports.** The original file is read with the relation's Tableau Text File
+Properties: the locale (for example `en_US` becomes `en-US`), the declared single-character
+separator, and UTF-8 when declared. Header matching uses the same separator and encoding as
+Power Query. When no usable locale is declared, the sample can distinguish grouped integers
+and decimals only if the spelling is unambiguous. For example, `512,300` alone does not establish
+whether the comma groups thousands or separates decimals. Inconclusive samples leave the culture
+unset; set the locale in Tableau and re-export if the model otherwise depends on the refresh
+environment. Unrecognized or missing character-set declarations keep the legacy Windows-1252
+default. CSVs generated from Hyper use UTF-8 and invariant `en-US` instead of inheriting settings
+from the original text relation. See [Tableau Text File Properties](https://help.tableau.com/current/pro/desktop/en-us/examples_text.htm)
+and [Power Query `Csv.Document`](https://learn.microsoft.com/en-us/powerquery-m/csv-document).
+
 > **All Microsoft TDS-protocol sources bind through `Sql.Database`.** Azure SQL Database
 > (`azure_sqldb`), Azure Synapse Analytics — dedicated SQL pool (`azure_sql_dw`), **Azure SQL
 > Managed Instance**, and the **Microsoft Fabric** Warehouse / Lakehouse SQL endpoint

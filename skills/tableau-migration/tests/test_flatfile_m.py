@@ -6,6 +6,8 @@ read the file, promote headers, and type every column from the Tableau metadata 
 keep their RAW names; each model column binds to that raw name via a (quoted-when-spaced) TMDL
 ``sourceColumn`` instead of a ``Table.RenameColumns`` step, which is fold-safe on the Service.
 """
+import pytest
+
 import connection_to_m as C
 from assemble_model import migrate_tds_to_semantic_model
 
@@ -157,6 +159,56 @@ def test_csv_emits_typed_promoted_partition():
     assert '{"Rep", type text}' in tmdl
     # no spaces in these headers -> no rename step needed
     assert "Table.RenameColumns" not in tmdl
+
+
+_CSV_RELATION = ("<relation connection='textscan.xyz' name='Sales Commission' "
+                 "table='[Sales Commission#csv]' type='table' />")
+
+
+def _csv_relation(locale=None, separator=","):
+    settings = f" locale='{locale}'" if locale else ""
+    return (_CSV_RELATION[:-3] + f"><columns header='yes' character-set='UTF-8' separator='{separator}'"
+            f"{settings} /></relation>")
+
+
+@pytest.mark.parametrize(("locale", "delimiter", "data", "culture"), [
+    ("en_US", ",", '"512,300"', "en-US"),
+    ("de_DE", ";", "1.234,56", "de-DE"),
+])
+def test_original_csv_declarations_govern_m_and_physical_header_resolution(
+        tmp_path, locale, delimiter, data, culture):
+    p = tmp_path / "Sales.csv"
+    p.write_text(f"R\u00e9gion{delimiter}Commission\nZ\u00fcrich{delimiter}{data}\n", encoding="utf-8")
+    xml = CSV_DS.replace(_CSV_RELATION, _csv_relation(locale, delimiter))
+    result = migrate_tds_to_semantic_model(xml, model_name="Sales", flatfile_path=str(p))
+    tmdl = result["parts"]["definition/tables/Sales Commission.tmdl"]
+    assert f'Delimiter="{delimiter}", Encoding=65001' in tmdl
+    assert 'sourceColumn: "R\u00e9gion"' in tmdl or "sourceColumn: R\u00e9gion" in tmdl
+    expected_cast = ('Table.TransformColumnTypes(Promoted, '
+                     '{{"R\u00e9gion", type text}, {"Commission", type number}}, '
+                     f'"{culture}")')
+    assert expected_cast in tmdl
+    assert result["report"]["openability_selfcheck"]["ok"]
+
+
+def test_duplicate_csv_relations_preserve_uncontested_declarations():
+    duplicate = "\n".join((_CSV_RELATION, _csv_relation("en_US"), _csv_relation("de_DE"),
+                           _csv_relation("en_US")))
+    [table] = C.parse_tds(CSV_DS.replace(_CSV_RELATION, duplicate))["relations"]
+    assert table["csv_format"] == {"character-set": "UTF-8", "separator": ","}
+    [table] = C.parse_tds(CSV_DS.replace(_CSV_RELATION, _CSV_RELATION + _csv_relation("en_US")))["relations"]
+    assert table["csv_format"]["locale"] == "en_US"
+
+
+def test_union_keeps_csv_settings_only_where_its_members_agree():
+    members = (_csv_relation("en_US").replace("Sales Commission", "East")
+               + _csv_relation("de_DE").replace("Sales Commission", "West"))
+    union = f"<relation type='union' name='Sales Commission#csv'>{members}</relation>"
+    [table] = C.parse_tds(CSV_DS.replace(_CSV_RELATION, union))["relations"]
+    assert table["union_of"] == ["East", "West"]
+    assert table["csv_format"] == {"character-set": "UTF-8", "separator": ","}
+    [table] = C.parse_tds(CSV_DS.replace(_CSV_RELATION, union.replace("de_DE", "en_US")))["relations"]
+    assert table["csv_format"]["locale"] == "en_US"
 
 
 # =============================================================================

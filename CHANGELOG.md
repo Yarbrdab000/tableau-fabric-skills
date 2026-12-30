@@ -14,6 +14,12 @@ own `VERSION` stamp (`skills/<name>/VERSION`).
 
 ### Added
 
+- **`tableau-migration` (skill `2.458.0` -> `2.459.0`): Preserve Tableau CSV parsing settings (#208).**
+  Use the original text relation's locale, UTF-8 declaration, and field separator for the import.
+  Header matching and numeric sampling read the same CSV dialect. An ambiguous single thousands
+  group no longer triggers a locale by itself, and generated Hyper CSVs use UTF-8 and `en-US`
+  independently of the original file settings.
+
 - **`tableau-migration` (skill `2.457.0` -> `2.458.0`): Rebuild Tableau's side-by-side Measure Values bars (proposal #207).**
   A single discrete dimension outside Measure Names and a shared Measure Values axis now emit
   a native clustered bar or column chart. Measure projections retain their source aggregates and

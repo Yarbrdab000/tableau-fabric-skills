@@ -3888,11 +3888,35 @@ def test_sniff_is_fail_closed_when_the_file_shows_both_or_neither(tmp_path):
     assert _C.flatfile_culture(dates, "Csv.Document") == (None, "inconclusive")
 
 
+@pytest.mark.parametrize(("values", "convention"), [
+    (["512,300", "-86,475"], None),
+    (["512.300", "-86.475"], None),
+    (["512,300", "2,031,950"], "dot"),
+    (["512.300", "2.031.950"], "comma"),
+    (["1,234.56", "-7,890.12"], "dot"),
+    (["0,125"], "comma"),
+])
+def test_decimal_sniff_votes_only_when_grouping_and_decimal_are_distinguishable(
+        tmp_path, values, convention):
+    p = _csv(tmp_path, "money.csv", "Amount\n" + "".join(f'"{v}"\n' for v in values))
+    assert _C._sniff_csv_decimal_convention(p) == convention
+
+
+def test_csv_sniff_reads_the_separator_but_does_not_vote_on_numeric_looking_text(tmp_path):
+    p = _csv(tmp_path, "sales.csv", "Version;Sales\n2,5;12.12\n3,5;19.19\n")
+    relation = {"csv_format": {"locale": "1033", "separator": ";"},
+                "columns": [{"remote_name": "Version", "tmdl_type": "string"},
+                            {"remote_name": "Sales", "tmdl_type": "double"}]}
+    assert _C.flatfile_culture(p, "Csv.Document", relation) == ("en-US", "sniffed-dot")
+
+
 def test_a_csv_this_engine_wrote_gets_the_invariant_culture(tmp_path):
     # hyper_reader.write_rows_csv renders every cell with Python str() -- invariant by construction --
     # so en-US is PROVEN, not assumed, and the artifact becomes portable.
     p = _csv(tmp_path, "x.csv", "A\n1\n")
-    assert _C.flatfile_culture(p, "Csv.Document", {"engine_written_csv": True}) == (
+    assert _C.flatfile_culture(p, "Csv.Document", {
+        "engine_written_csv": True, "csv_format": {"locale": "de_DE"},
+    }) == (
         "en-US", "engine-written")
 
 

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import os
 import re
 
 try:  # package or scripts-on-path
@@ -216,7 +217,7 @@ def _gate_flatfile_headers(descriptor, flatfile_path=None):
             path = rel.get("flatfile_path") or flatfile_path
             if not path:
                 continue
-            hs = read_flatfile_headers(path, sheet=rel.get("excel_sheet"))
+            hs = read_flatfile_headers(path, sheet=rel.get("excel_sheet"), relation=rel)
             if hs:
                 headers[_table_display(rel)] = hs
     except Exception:
@@ -7214,6 +7215,19 @@ def _match_csv_path(relation, csv_index, *, single_default=None):
     return single_default
 
 
+def _bind_local_csv(relation, path, *, from_extract=False):
+    original = relation.get("flatfile_path")
+    if (from_extract or not original
+            or os.path.normcase(os.path.abspath(original)) != os.path.normcase(os.path.abspath(path))):
+        # A replacement file need not use the format of the text file Tableau originally opened.
+        relation.pop("csv_format", None)
+        relation.pop("engine_written_csv", None)
+        relation.pop("materialised_csv", None)
+    if from_extract:
+        relation["engine_written_csv"] = True
+    relation["flatfile_path"] = path
+
+
 _INVARIANT_REAL = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
 
@@ -7289,7 +7303,7 @@ def _reconcile_local_csv_columns(relations, matched, *, is_extract=False):
         if not path or not cols:
             out.append(rel)
             continue
-        headers = read_flatfile_headers(path)  # local CSV -> no sheet argument
+        headers = read_flatfile_headers(path, relation=rel)
         if not headers:
             out.append(rel)  # fail-safe: header unknown -> keep every column
             continue
@@ -7599,6 +7613,10 @@ def _materialize_physical_join_trees(descriptor, relations, matched, filt_rels, 
                 "columns": merged_cols,
                 "connection": None,
                 "flatfile_path": joined_csv_path,
+                "csv_format": {"character-set": "UTF-8"},
+                # The join copies cells, so the numbers are invariant only if the leaves were.
+                "engine_written_csv": all(rel_by_name[leaf].get("engine_written_csv")
+                                          for leaf in leaf_names),
                 **({"source_datasource": first_rel["source_datasource"]}
                    if first_rel.get("source_datasource") is not None else {}),
                 "materialized_physical_join": True,
@@ -7768,7 +7786,7 @@ def _splice_harvest_calc_columns(parts, harvest_calc_columns):
 
 
 def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calcs=None,
-                                dim_calcs=None, source_xml=None, **kwargs):
+                                dim_calcs=None, source_xml=None, from_extract=False, **kwargs):
     """Assemble a LOCAL Import semantic model whose tables read from on-disk CSV files.
 
     This is the proof-of-concept landing path: instead of land-to-Delta + DirectLake (which needs a
@@ -7781,7 +7799,8 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
 
     ``table_csv_paths`` maps a (schema-insensitive) table name to an absolute CSV path. A table with
     no matching CSV is still emitted (as a clearly-flagged path scaffold) and recorded under the
-    additive ``report["local_import"]`` key, so nothing is silently dropped. Returns the same
+    additive ``report["local_import"]`` key, so nothing is silently dropped. ``from_extract``
+    identifies a mapping produced by Hyper extraction, not arbitrary supplied CSVs. Returns the same
     ``{"parts", "report"}`` shape as ``assemble_import_model`` plus that key.
     """
     csv_index = {_normalize_match_key(k): v for k, v in (table_csv_paths or {}).items()}
@@ -7801,7 +7820,8 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
         csv_path = _match_csv_path(rel, csv_index, single_default=single_default)
         rel2 = {**rel, "connection": None}  # one CSV connection -> no per-table routing
         if csv_path:
-            rel2["flatfile_path"] = csv_path
+            _bind_local_csv(rel2, csv_path,
+                            from_extract=from_extract or csv_path == rel.get("extract_csv_path"))
             matched.append({"table": disp, "csv_path": csv_path})
             claimed_paths.add(csv_path)
         else:
@@ -7829,7 +7849,7 @@ def assemble_local_import_model(descriptor, *, model_name, table_csv_paths, calc
                      if rb else [])
             if len(cands) == 1:
                 nk, p = cands[0]
-                rel2["flatfile_path"] = p
+                _bind_local_csv(rel2, p, from_extract=from_extract)
                 claimed_paths.add(p)
                 matched.append({"table": disp, "csv_path": p})
                 extract_guid_fallback.append({"table": disp, "csv_path": p, "hyper_table": nk})
@@ -8761,27 +8781,26 @@ def _extract_local_csv(source, model_name, write_to):
 
 
 def _resolve_local_csv_paths(local_data, *, source, model_name, write_to):
-    """Resolve the ``local_data`` opt-in to a ``{table_name: csv_path}`` mapping.
+    """Resolve ``local_data`` to ``({table_name: csv_path}, extracted_by_engine)``.
 
     ``local_data`` may be a dict (used as-is), a directory of ``*.csv`` (keyed by file stem), a
     single ``.csv`` path, a ``.hyper`` / ``.tdsx`` / ``.twbx`` path (auto-extracted), or ``True`` to
     auto-extract the ``source`` argument's embedded ``.hyper``.
     """
-    import os
     if isinstance(local_data, dict):
-        return dict(local_data)
+        return dict(local_data), False
     if local_data is True:
-        return _extract_local_csv(source, model_name, write_to)
+        return _extract_local_csv(source, model_name, write_to), True
     if isinstance(local_data, (str, os.PathLike)):
         path = os.fspath(local_data)
         low = path.lower()
         if os.path.isdir(path):
-            return {os.path.splitext(f)[0]: os.path.abspath(os.path.join(path, f))
-                    for f in sorted(os.listdir(path)) if f.lower().endswith(".csv")}
+            return ({os.path.splitext(f)[0]: os.path.abspath(os.path.join(path, f))
+                     for f in sorted(os.listdir(path)) if f.lower().endswith(".csv")}, False)
         if low.endswith(".csv"):
-            return {os.path.splitext(os.path.basename(path))[0]: os.path.abspath(path)}
+            return {os.path.splitext(os.path.basename(path))[0]: os.path.abspath(path)}, False
         if low.endswith((".hyper", ".tdsx", ".twbx")):
-            return _extract_local_csv(path, model_name, write_to)
+            return _extract_local_csv(path, model_name, write_to), True
     raise ValueError(
         "local_data must be a {table: csv} dict, a directory of CSVs, a .csv path, a "
         ".hyper/.tdsx/.twbx path, or True to auto-extract the source's embedded .hyper")
@@ -9159,6 +9178,7 @@ def migrate_datasource(source, *, model_name, write_to=None, as_pbip=False, data
                        descriptor=None,
                        calcs=None, dim_calcs=None, approved_calc_dax=None, date_range=None,
                        local_data=None, packaged_source=None, flatfile_dest_dir=None,
+                       local_data_from_extract=False,
                        storage_decision=None, **kwargs):
     """**One call** from a downloaded datasource to everything needed to land it in Fabric.
 
@@ -9277,6 +9297,7 @@ def migrate_datasource(source, *, model_name, write_to=None, as_pbip=False, data
                     descriptor, _ff_mat.get("connection_paths"))
             elif _ff_mat.get("kind") == "csv":
                 local_data = _ff_mat.get("table_csv_paths")
+                local_data_from_extract = True
 
     # Honest record of how bundled data was (or was not) landed -- computed once so the fail-closed
     # fallback below carries it too (the normal path stamps it onto ``result`` further down).
@@ -9332,13 +9353,13 @@ def migrate_datasource(source, *, model_name, write_to=None, as_pbip=False, data
                 kwargs["row_count_tables"] = extract_implicit_count_tables(tds_text)
             except Exception:
                 pass
-        table_csv_paths = _resolve_local_csv_paths(
+        table_csv_paths, extracted_by_engine = _resolve_local_csv_paths(
             local_data, source=source, model_name=model_name, write_to=write_to)
         result = assemble_local_import_model(
             descriptor, model_name=model_name, calcs=calcs, dim_calcs=dim_calcs,
             table_csv_paths=table_csv_paths, approved_calc_dax=approved_calc_dax,
             date_range=date_range, storage_decision=storage_decision,
-            source_xml=tds_text, **kwargs)
+            source_xml=tds_text, from_extract=local_data_from_extract or extracted_by_engine, **kwargs)
     elif decision.get("mode") is None or decision.get("import_from_extract"):
         # Genuinely-undoable shape -> needs-storage-decision hand-off (no parts) rather than raising.
         # An extract-backed SaaS source (import_from_extract) whose .hyper did NOT materialize also

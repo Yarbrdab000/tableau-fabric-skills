@@ -274,16 +274,18 @@ def test_multi_table_unmatched_is_reported_not_dropped(tmp_path):
 
 # -- helper resolution --------------------------------------------------------------------------
 def test_resolve_local_csv_paths_dict_passthrough():
-    m = A._resolve_local_csv_paths({"T": "/x/y.csv"}, source=None, model_name="M", write_to=None)
+    m, generated = A._resolve_local_csv_paths({"T": "/x/y.csv"}, source=None, model_name="M", write_to=None)
     assert m == {"T": "/x/y.csv"}
+    assert not generated
 
 
 def test_resolve_local_csv_paths_directory(tmp_path):
     _write_csv(str(tmp_path / "a.csv"), ["c"], [[1]])
     _write_csv(str(tmp_path / "b.csv"), ["c"], [[2]])
-    m = A._resolve_local_csv_paths(str(tmp_path), source=None, model_name="M", write_to=None)
+    m, generated = A._resolve_local_csv_paths(str(tmp_path), source=None, model_name="M", write_to=None)
     assert set(m) == {"a", "b"}
     assert all(os.path.isabs(p) for p in m.values())
+    assert not generated
 
 
 def test_resolve_local_csv_paths_rejects_garbage():
@@ -330,6 +332,41 @@ def test_extract_guid_fallback_binds_hyper_identity_keys(tmp_path):
     orders = result["parts"]["definition/tables/Orders.tmdl"]
     assert "Csv.Document" in orders
     assert "#table(type table [], {})" not in orders  # no column-less stub
+
+
+@pytest.mark.parametrize("guid_fallback", [False, True])
+def test_replacement_csv_does_not_inherit_the_original_files_settings(tmp_path, guid_fallback):
+    from connection_to_m import parse_tds
+    desc = parse_tds(TWO_TABLE_TDS)
+    [orig] = [r for r in desc["relations"] if r["name"] == "Orders"]
+    orig["csv_format"] = {"locale": "de_DE", "character-set": "UTF-8", "separator": ";"}
+    path = _write_csv(str(tmp_path / "replacement.csv"), ["OrderId"], [[19]])
+    key = f'"Extract"."Orders_{_GUID_A}"' if guid_fallback else "Orders"
+    regions = _write_csv(str(tmp_path / "regions.csv"), ["RegionName"], [["West"]])
+    result = A.assemble_local_import_model(
+        desc, model_name="Orders", table_csv_paths={key: path, "Regions": regions})
+    part = result["parts"]["definition/tables/Orders.tmdl"]
+    assert 'Delimiter=",", Encoding=1252' in part
+    assert '"de-DE"' not in part
+    assert bool(result["report"]["local_import"]["extract_guid_fallback"]) is guid_fallback
+    assert orig["csv_format"]["locale"] == "de_DE"
+
+
+def test_original_csv_keeps_its_settings_when_reused_as_local_data(tmp_path):
+    from connection_to_m import parse_tds
+    desc = parse_tds(PENDING_TDS)
+    [table] = desc["relations"]
+    path = tmp_path / "source.csv"
+    path.write_text("Region;PendingJobs;SnapshotDate\nZ\u00fcrich;1.234;31.01.2024\n", encoding="utf-8")
+    table.update(flatfile_path=str(path), csv_format={
+        "locale": "de_DE", "character-set": "UTF-8", "separator": ";",
+    })
+    result = A.assemble_local_import_model(
+        desc, model_name="Pending", table_csv_paths={"PendingJobSnapshot": str(path)})
+    tmdl = result["parts"]["definition/tables/PendingJobSnapshot.tmdl"]
+    assert 'Delimiter=";", Encoding=65001' in tmdl
+    assert '{"PendingJobs", Int64.Type}, {"SnapshotDate", type datetime}}, "de-DE")' in tmdl
+    assert result["report"]["local_import"]["column_reconcile"]["dropped"] == []
 
 
 def test_extract_guid_fallback_ambiguous_not_guessed(tmp_path):

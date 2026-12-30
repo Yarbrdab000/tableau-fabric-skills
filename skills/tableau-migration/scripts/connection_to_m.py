@@ -20,9 +20,12 @@ written to the output.
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 import xml.etree.ElementTree as ET
+from itertools import islice
 
 try:  # works whether imported as a package or run with scripts/ on sys.path
     from .tmdl_generate import (clean_col, generate_column_tmdl, q, tableau_default_format_to_pbi,
@@ -1764,6 +1767,27 @@ def _union_containers_to_promote(datasource, cols_by_parent):
     return promote, member_ids
 
 
+_CSV_ATTRIBUTES = ("locale", "character-set", "separator")
+
+
+def _relation_csv_format(rel):
+    columns = next(iter(_children_local(rel, "columns")), None)
+    if columns is None:
+        return {}
+    return {key: value for key in _CSV_ATTRIBUTES if (value := columns.get(key))}
+
+
+def _agreed_csv_format(formats, *, require_declarations=False):
+    agreed = {}
+    for key in _CSV_ATTRIBUTES:
+        values = {fmt.get(key) for fmt in formats}
+        if not require_declarations:
+            values.discard(None)
+        if len(values) == 1 and None not in values:
+            agreed[key] = values.pop()
+    return agreed
+
+
 def _union_container_relation(rel, cols, nc_map=None):
     """Descriptor for a ``union``/``batch-union`` container surfaced as the one table it is.
 
@@ -1795,6 +1819,11 @@ def _union_container_relation(rel, cols, nc_map=None):
         conn = nc_map.get(refs[0])
         if conn:
             entry["connection"] = conn
+    # One parser setting for the union is justified only if every input declares it.
+    csv_format = _agreed_csv_format([_relation_csv_format(member) for member in members],
+                                    require_declarations=True)
+    if csv_format:
+        entry["csv_format"] = csv_format
     return entry
 
 
@@ -1920,6 +1949,7 @@ def _extract_relations(datasource, cols_by_parent, nc_map=None):
 
     relations = []
     table_index = {}  # dedupe key -> index into `relations`
+    csv_format_copies = {}
     for entry in candidates:
         if entry["kind"] in ("table", "custom_sql"):
             if has_live_table and _is_extract_cache_relation(entry):
@@ -1939,6 +1969,8 @@ def _extract_relations(datasource, cols_by_parent, nc_map=None):
             if key in table_index:
                 idx = table_index[key]
                 prev = relations[idx]
+                csv_format_copies.setdefault(idx, [prev.get("csv_format", {})]).append(
+                    entry.get("csv_format", {}))
                 if not prev.get("columns") and entry.get("columns"):
                     # Upgrade a column-less duplicate, but never lose a connection either copy had.
                     if not entry.get("connection") and prev.get("connection"):
@@ -1949,6 +1981,13 @@ def _extract_relations(datasource, cols_by_parent, nc_map=None):
                 continue
             table_index[key] = len(relations)
         relations.append(entry)
+    for idx, copies in csv_format_copies.items():
+        # A declaration on just one physical/logical copy is useful; conflicting ones identify
+        # no winner, even if a later copy happens to repeat one of them.
+        if csv_format := _agreed_csv_format(copies):
+            relations[idx]["csv_format"] = csv_format
+        else:
+            relations[idx].pop("csv_format", None)
     return relations
 
 
@@ -2007,6 +2046,8 @@ def _classify_relation(rel, cols_by_parent, nc_map=None):
             "item": item,
             "columns": cols,
         }
+        if csv_format := _relation_csv_format(rel):
+            entry["csv_format"] = csv_format
         if conn:
             entry["connection"] = conn
         return entry
@@ -3610,59 +3651,74 @@ def _unquote_tableau_identifier(raw):
 # explicitly is what makes the artifact locale-PROOF rather than merely correct on the build host.
 INVARIANT_CSV_CULTURE = "en-US"
 
-# A decimal value as our own exporter writes it: optional sign, digits, optional ``.`` fraction, and
-# never a group separator. Anything else in a decimal column means the file was NOT written by us.
-_INVARIANT_DECIMAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
-_COMMA_DECIMAL_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})*,\d+$|^-?\d+,\d+$")
+_DOT_CSV_NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.[0-9]+)?")
+_COMMA_CSV_NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+|[1-9][0-9]{0,2}(?:\.[0-9]{3})+)(?:,[0-9]+)?")
+_TABLEAU_CSV_LOCALE_RE = re.compile(r"([a-zA-Z]{2,3})[-_]([a-zA-Z]{2})")
+_CSV_NUMERIC_TYPES = {"int64", "double", "decimal"}
 
 
-def _sniff_csv_decimal_convention(path, sample_bytes=65536):
-    """Classify a landed CSV's decimal convention as ``"dot"`` / ``"comma"`` / ``None``.
+def _is_engine_csv(relation):
+    return bool(relation.get("engine_written_csv") or relation.get("materialised_csv"))
 
-    ``Csv.Document`` hands Power Query the file's TEXT verbatim -- it does not render anything -- so
-    the decimal convention is a property of the FILE and can be read off it deterministically. That
-    matters because ``Table.TransformColumnTypes`` with no culture parses that text with the
-    REFRESHING machine's locale, so a dot-decimal file silently becomes garbage on a comma-decimal
-    host (measured: ``261.96`` read as ``26196``, and an inflation ratio of ``10^decimals`` that
-    differs per column -- issue #110).
 
-    Parsed with the ``csv`` module rather than split on commas, because a comma-decimal file writes
-    its numbers QUOTED (``"1.234,56"``) -- naive splitting tears that into ``1.234`` and ``56``, and
-    the leading fragment then reads as a dot-decimal, classifying a European file as American: the
-    exact inversion this function exists to prevent.
+def _csv_file_options(relation):
+    """The same separator and encoding for M, header reconciliation, and numeric sampling."""
+    rel = relation or {}
+    if _is_engine_csv(rel):
+        return ",", 65001, "utf-8-sig"
+    settings = rel.get("csv_format") or {}
+    separator = settings.get("separator") or ","
+    if len(separator) != 1 or separator in '\r\n\0"':
+        separator = ","
+    charset = (settings.get("character-set") or "").strip().lower().replace("-", "")
+    if charset in ("utf8", "65001"):
+        return separator, 65001, "utf-8-sig"
+    return separator, 1252, "cp1252"
 
-    Fail-closed by design: a file that shows BOTH conventions, or neither, returns ``None`` and the
-    emitter omits the culture exactly as before rather than guessing a locale onto the user's data.
+
+def _sniff_csv_decimal_convention(path, sample_bytes=65536, *, relation=None):
+    """Look for unambiguous dot- or comma-decimal evidence in a bounded CSV sample.
+
+    A spelling accepted under both conventions (e.g. ``512,300`` or ``512.300``) is not
+    evidence. Multiple thousands groups or both separators in a grouped decimal can
+    distinguish the conventions. Mixed evidence returns ``None``.
     """
+    if not path:
+        return None
+    delimiter, _, encoding = _csv_file_options(relation)
     try:
         with open(path, "rb") as fh:
-            raw = fh.read(sample_bytes)
-    except OSError:
+            raw = fh.read(sample_bytes + 1)
+        text = raw[:sample_bytes].decode(encoding, errors="replace")
+    except (OSError, ValueError):
         return None
-    text = raw.decode("utf-8-sig", "replace")
-    lines = text.splitlines()
-    if len(lines) < 2:
-        return None
-    dot = comma = 0
+    if len(raw) > sample_bytes:
+        # A partial last cell must not vote (e.g. reading just ``1.2`` from ``1.234,56``).
+        text = text[:max(text.rfind("\n"), text.rfind("\r"), 0)]
+    columns = (relation or {}).get("columns") or ()
+    numeric = {col.get("remote_name") or col.get("model_name") for col in columns
+               if col.get("tmdl_type") in _CSV_NUMERIC_TYPES}
+    conventions = set()
     try:
-        import csv as _csv
-        rows = list(_csv.reader(lines[1:201]))
-    except Exception:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        headers = next(reader, ())
+        if not headers:
+            return None
+        sample_cols = {i for i, label in enumerate(headers) if label in numeric} if columns else None
+        for row in islice(reader, 200):
+            for i, cell in enumerate(row):
+                if sample_cols is not None and i not in sample_cols:
+                    continue
+                cell = cell.strip()
+                dot = _DOT_CSV_NUMBER_RE.fullmatch(cell) is not None
+                comma = _COMMA_CSV_NUMBER_RE.fullmatch(cell) is not None
+                if dot != comma:
+                    conventions.add("dot" if dot else "comma")
+                    if len(conventions) > 1:
+                        return None
+    except csv.Error:
         return None
-    for row in rows:
-        for cell in row:
-            cell = (cell or "").strip()
-            if not cell:
-                continue
-            if _INVARIANT_DECIMAL_RE.match(cell) and "." in cell:
-                dot += 1
-            elif _COMMA_DECIMAL_RE.match(cell):
-                comma += 1
-    if dot and not comma:
-        return "dot"
-    if comma and not dot:
-        return "comma"
-    return None
+    return next(iter(conventions), None)
 
 
 def flatfile_culture(path, connector, relation=None):
@@ -3674,13 +3730,14 @@ def flatfile_culture(path, connector, relation=None):
     inflated by orders of magnitude (issue #110 measured ``SUM(Sales)`` at 1,131,591,720 against a
     true 2,297,200.86, with 25/75 numeric oracle checks passing and every structural gate green).
 
-    Three cases, and only the ones we can PROVE get a culture:
+    Keep the provenance of the culture decision explicit:
 
     * **A CSV this engine wrote** (an extract materialised through ``hyper_reader``) -- rendering is
       ours and is invariant, so ``en-US`` is provably correct and the artifact becomes portable.
-    * **A user's CSV** -- ``Csv.Document`` passes the file's text through unchanged, so the
-      convention is a property of the file and is sniffed from it. A dot-decimal file gets ``en-US``;
-      a comma-decimal file gets ``de-DE``. An inconclusive sniff yields ``None``.
+    * **A user's CSV** -- Use the locale Tableau declared on the text relation, including for
+      dates. If there is no usable declaration, sample the file for a decimal convention. A
+      dot-decimal file gets ``en-US``; a comma-decimal file gets ``de-DE``. An inconclusive
+      sample yields ``None``.
     * **A legacy ACE workbook** (``.xls``/``.xlsb`` via ``Excel.Workbook``) -- the reader returns
       cells as text ALREADY RENDERED in the host's locale, which is not observable at generation
       time and not observable from within M either (``Culture.Current`` returns the model's
@@ -3695,9 +3752,13 @@ def flatfile_culture(path, connector, relation=None):
         return None, "legacy-ace-host-rendered"
     if connector != "Csv.Document":
         return None, "not-a-text-source"
-    if rel.get("engine_written_csv") or rel.get("materialised_csv"):
+    if _is_engine_csv(rel):
         return INVARIANT_CSV_CULTURE, "engine-written"
-    convention = _sniff_csv_decimal_convention(path)
+    declared = ((rel.get("csv_format") or {}).get("locale") or "").strip()
+    if match := _TABLEAU_CSV_LOCALE_RE.fullmatch(declared):
+        language, region = match.groups()
+        return f"{language.lower()}-{region.upper()}", "declared-locale"
+    convention = _sniff_csv_decimal_convention(path, relation=rel)
     if convention == "dot":
         return INVARIANT_CSV_CULTURE, "sniffed-dot"
     if convention == "comma":
@@ -4012,11 +4073,11 @@ def _is_zip_readable_excel_path(path):
         return False
 
 
-def read_flatfile_headers(path, *, sheet=None):
+def read_flatfile_headers(path, *, sheet=None, relation=None):
     """Ordered physical column headers of a landed flat file, or ``None`` if it can't be read.
 
-    For an ``.xlsx``/``.xlsm`` pass the ``sheet`` name (the bare Excel sheet, e.g. ``People``); for a
-    ``.csv``/``.txt`` the first line is split on commas. Fail-closed -- never raises; returns ``None``
+    For an ``.xlsx``/``.xlsm`` pass the     ``sheet`` name (the bare Excel sheet, e.g. ``People``); for a
+    ``.csv``/``.txt`` the first record is read with the relation's CSV settings. Returns ``None``
     when the file is missing/unreadable (so reconciliation simply no-ops and emission is unchanged).
     """
     import os as _os
@@ -4036,13 +4097,11 @@ def read_flatfile_headers(path, *, sheet=None):
         if len(sheets) == 1:
             return next(iter(sheets.values()))
         return sheets.get(sheet)
+    delimiter, _, encoding = _csv_file_options(relation)
     try:
-        import csv as _csv
-        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
-            for row in _csv.reader(fh):
-                return list(row)
-        return []
-    except Exception:
+        with open(path, "r", encoding="utf-8-sig" if relation is None else encoding, newline="") as fh:
+            return next(csv.reader(fh, delimiter=delimiter, strict=True), [])
+    except (OSError, ValueError, csv.Error):
         return None
 
 
@@ -4092,7 +4151,7 @@ def reconcile_flatfile_headers(descriptor):
         if not path:
             continue
         sheet = _excel_sheet_name(rel) if _is_zip_readable_excel_path(path) else None
-        headers = read_flatfile_headers(path, sheet=sheet)
+        headers = read_flatfile_headers(path, sheet=sheet, relation=rel)
         if not headers:
             continue
         header_set = set(headers)
@@ -4309,9 +4368,10 @@ def emit_flatfile_source(relation, conn, cls):
         steps.append(f'Navigation = Source{{[Schema="", Item="{table}"]}}[Data]')
         prev = "Navigation"
     else:  # Csv.Document
+        delimiter, encoding, _ = _csv_file_options(relation)
         steps.append(
             f'Source = Csv.Document({contents}, '
-            '[Delimiter=",", Encoding=1252, QuoteStyle=QuoteStyle.Csv])')
+            f'[Delimiter="{escape_m_string(delimiter)}", Encoding={encoding}, QuoteStyle=QuoteStyle.Csv])')
         steps.append("Promoted = Table.PromoteHeaders(Source, [PromoteAllScalars=true])")
         prev = "Promoted"
 
@@ -4335,12 +4395,8 @@ def emit_flatfile_source(relation, conn, cls):
         steps.append(f"NumericText = Table.TransformColumns({prev}, {{{', '.join(recovered)}}})")
         prev = "NumericText"
     if type_pairs:
-        # CULTURE. Without a third argument, Table.TransformColumnTypes parses with the AMBIENT
-        # locale -- of whichever machine refreshes the model -- so a dot-decimal source silently
-        # becomes garbage on a comma-decimal host (issue #110: SUM(Sales) 1,131,591,720 against a
-        # true 2,297,200.86, every structural gate green). Pinned only where the rendering can be
-        # PROVEN; an unprovable case emits exactly what it did before rather than guessing a locale
-        # onto the user's data, which would corrupt a genuinely European file the other way.
+        # Without a third argument Power Query uses the ambient culture. Prefer an actual file
+        # declaration over inferring from number spellings, which can differ by a factor of 1,000.
         culture, _reason = flatfile_culture(path, connector, relation)
         culture_arg = f', "{escape_m_string(culture)}"' if culture else ""
         steps.append(

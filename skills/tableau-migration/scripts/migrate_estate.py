@@ -1056,6 +1056,7 @@ def _migrate_one_datasource(source, ds_id, sm_dir, used_folders, pbip_dir=None, 
             out = assemble_local_import_model(descriptor, model_name=name,
                                               table_csv_paths=table_csv_paths, calcs=calcs,
                                               dim_calcs=dim_calcs, parameters=parameters,
+                                              from_extract=True,
                                               approved_calc_dax=approved_calc_dax)
         else:
             out = assemble_import_model(descriptor, model_name=name, calcs=calcs, dim_calcs=dim_calcs,
@@ -6706,6 +6707,7 @@ def _build_datasource_pbip(entry, wb_detail, twb_text, result, ds, *, label, mod
                                  approved_calc_dax=approved_calc_dax,
                                  packaged_source=wb_id, flatfile_dest_dir=_ff_dest,
                                  flatfile_path=ff_path, local_data=local_data,
+                                 local_data_from_extract=local_data is not None,
                                  # Composite grain keys for any scatter Tableau grains by 2+ Detail
                                  # dimensions. Read from the FIRST viz pass's IR, so the model emits
                                  # the key column before the second pass binds it. Empty (and the

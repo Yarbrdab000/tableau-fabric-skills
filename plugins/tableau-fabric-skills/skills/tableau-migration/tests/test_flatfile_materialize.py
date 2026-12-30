@@ -568,7 +568,7 @@ def test_migrate_datasource_routes_saas_extract_to_csv_import(tmp_path, monkeypa
     })
     monkeypatch.setattr(hr, "extract_to_csv",
                         _fake_extract_to_csv({"Account": (["Id", "AnnualRevenue"],
-                                                          [["001", 100.0]])}))
+                                                          [["Z\u00fcrich", 100]])}))
     dest = tmp_path / "data"
     res = A.migrate_datasource(SALESFORCE_EXTRACT_DS, model_name="M", packaged_source=arc,
                                flatfile_dest_dir=str(dest))
@@ -576,7 +576,8 @@ def test_migrate_datasource_routes_saas_extract_to_csv_import(tmp_path, monkeypa
     assert ffd["landed"] is True and ffd["kind"] == "csv"
     assert res["report"].get("local_import")
     blob = "\n".join(res["parts"].values())
-    assert "Csv.Document" in blob
+    assert 'Delimiter=",", Encoding=65001' in blob
+    assert '{"AnnualRevenue", type number}}, "en-US")' in blob
 
 
 def test_migrate_datasource_saas_extract_no_hyper_fails_closed(tmp_path):
